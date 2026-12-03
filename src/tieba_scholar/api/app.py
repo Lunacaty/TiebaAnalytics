@@ -74,23 +74,40 @@ INDEX_HTML = """<!DOCTYPE html>
   </div>
 </div>
 <script>
-async function runForum() {
+async function callApi(url, body) {
   const out = document.getElementById('out');
-  out.textContent = '采集中，请稍候...';
-  const r = await fetch('/api/v1/forums/analyze', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({forum_name: document.getElementById('fname').value, strategy: document.getElementById('strategy').value, pages: Number(document.getElementById('pages').value)})
+  try {
+    const r = await fetch(url, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      out.textContent = 'HTTP ' + r.status + '\n' + text;
+      return;
+    }
+    try {
+      out.textContent = JSON.stringify(JSON.parse(text), null, 2);
+    } catch (e) {
+      out.textContent = text;
+    }
+  } catch (e) {
+    out.textContent = '请求失败: ' + e;
+  }
+}
+async function runForum() {
+  document.getElementById('out').textContent = '采集中，请稍候...';
+  await callApi('/api/v1/forums/analyze', {
+    forum_name: document.getElementById('fname').value,
+    strategy: document.getElementById('strategy').value,
+    pages: Number(document.getElementById('pages').value)
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
 }
 async function runUser() {
-  const out = document.getElementById('out');
-  out.textContent = '采集用户历史与 AI 画像中...';
-  const r = await fetch('/api/v1/users/analyze', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({identifier: document.getElementById('uid').value})
+  document.getElementById('out').textContent = '采集用户历史与 AI 画像中...';
+  await callApi('/api/v1/users/analyze', {
+    identifier: document.getElementById('uid').value
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
 }
 </script>
 </body>

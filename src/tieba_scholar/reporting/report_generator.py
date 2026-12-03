@@ -306,7 +306,7 @@ def generate_forum_markdown_report(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
-        f"# {report.meta.forum_name}吧 — 多维度社区成分统计报告",
+        f"# {_md_cell(report.meta.forum_name)}吧 — 多维度社区成分统计报告",
         "",
         f"- 快照 ID: `{report.meta.snapshot_id}`",
         f"- 采样策略: `{report.meta.sampling_strategy}`（准出 ≥ Lv.{report.meta.level_to_out}，准入 ≥ Lv.{report.meta.level_to_valid}）",
@@ -345,9 +345,9 @@ def generate_user_markdown_report(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
-        f"# {report.profile.display_name} — 用户行为与画像分析报告",
+        f"# {_md_cell(report.profile.display_name)} — 用户行为与画像分析报告",
         "",
-        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP `{report.profile.ip_location or '未知'}`",
+        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP `{_md_cell(report.profile.ip_location or '未知')}`",
         f"- 关注结构: 关注 `{report.followed_forum_count}` 个吧（兴趣熵 `{report.forum_interest_entropy:.3f} bits`，经验 Gini `{report.forum_exp_gini:.3f}`）",
         f"- 时间动力学: 主题帖 `{report.total_collected_threads}` · 回复 `{report.total_collected_posts}` · 峰值 `{report.peak_hour_cst:02d}:00` · 熬夜率 `{report.nocturnal_ratio:.1%}` · Burstiness `{report.burstiness:.3f}`",
         f"- 社交资本: 粉丝 `{report.follower_count}` / 关注 `{report.following_count}`（粉关比 `{report.follower_following_ratio:.2f}`，互关率 `{report.reciprocity_rate:.1%}`）",
@@ -357,9 +357,9 @@ def generate_user_markdown_report(
         lines += [
             "## AI 用户画像结论",
             "",
-            f"- **角色定位**: {ai_analysis.get('community_role', '')}（置信度 {ai_analysis.get('confidence_score', '')}）",
-            f"- **摘要**: {ai_analysis.get('executive_summary', '')}",
-            f"- **时间行为**: {ai_analysis.get('temporal_behavior_insight', '')}",
+            f"- **角色定位**: {_md_cell(ai_analysis.get('community_role', ''))}（置信度 {ai_analysis.get('confidence_score', '')}）",
+            f"- **摘要**: {_md_cell(ai_analysis.get('executive_summary', ''))}",
+            f"- **时间行为**: {_md_cell(ai_analysis.get('temporal_behavior_insight', ''))}",
             "",
         ]
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")

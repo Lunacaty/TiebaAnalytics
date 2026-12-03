@@ -241,6 +241,8 @@ class CollectionService:
                     f"uid:{entry['user_id']}" if entry["user_id"]
                     else (f"un:{entry['user_name']}" if entry["user_name"] else "")
                 )
+                if not key:
+                    continue
                 loaded = self.db.load_profile_and_follows(key)
                 if loaded is not None:
                     profile, follows = loaded

@@ -62,13 +62,19 @@ class UserProfile:
     fetched_at: str = field(default_factory=utc_now_iso)
 
     @property
+    def has_identity(self) -> bool:
+        return bool(self.portrait or self.user_id or self.user_name)
+
+    @property
     def canonical_key(self) -> str:
-        """Stable unique key across endpoints (prefers portrait, falls back to user_id/user_name)."""
+        """Stable unique key across endpoints (portrait > user_id > user_name)."""
         if self.portrait:
             return self.portrait
         if self.user_id:
             return f"uid:{self.user_id}"
-        return f"un:{self.user_name}"
+        if self.user_name:
+            return f"un:{self.user_name}"
+        raise ValueError("UserProfile has no identity (portrait/user_id/user_name are all empty)")
 
     @property
     def display_name(self) -> str:

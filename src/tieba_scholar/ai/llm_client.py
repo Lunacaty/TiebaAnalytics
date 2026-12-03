@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -49,6 +50,28 @@ class AsyncLLMClient:
             return await self._call_gemini(system_prompt, user_prompt)
         return await self._call_openai_compatible(system_prompt, user_prompt)
 
+    async def _post_with_retry(self, url: str, *, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(0.5 * (2 ** attempt))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict):
+                    raise ValueError("LLM 响应不是 JSON 对象")
+                return data
+            except (httpx.HTTPError, ValueError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5 * (2 ** attempt))
+                    continue
+                break
+        raise last_exc or RuntimeError("LLM 请求失败")
+
     async def _call_openai_compatible(
         self, system_prompt: str, user_prompt: str
     ) -> dict[str, Any]:
@@ -66,10 +89,7 @@ class AsyncLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        data = await self._post_with_retry(url, headers=headers, payload=payload)
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
             raise ValueError("LLM 响应缺少 choices")
@@ -97,10 +117,7 @@ class AsyncLLMClient:
                 "responseMimeType": "application/json",
             },
         }
-        async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        data = await self._post_with_retry(url, headers=headers, payload=payload)
         candidates = data.get("candidates") if isinstance(data, dict) else None
         if not isinstance(candidates, list) or not candidates:
             raise ValueError("Gemini 响应缺少 candidates（可能被安全拦截）")

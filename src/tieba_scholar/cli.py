@@ -57,7 +57,7 @@ def _print_rows(rows: list[dict[str, Any]], columns: list[tuple[str, str]], titl
 
 
 def _print_forum_table(report: Any, top_n: int = 15) -> None:
-    table = Table(title=f"{report.meta.forum_name}吧 — Top {top_n} 关联贴吧成分 (有效样本 N={report.valid_user_count})")
+    table = Table(title=f"{escape(str(report.meta.forum_name))}吧 — Top {top_n} 关联贴吧成分 (有效样本 N={report.valid_user_count})")
     table.add_column("排名", justify="right")
     table.add_column("贴吧")
     table.add_column("重合人数", justify="right")
@@ -68,7 +68,7 @@ def _print_forum_table(report: Any, top_n: int = 15) -> None:
     for i, r in enumerate(report.related_forums[:top_n], 1):
         table.add_row(
             str(i),
-            r.fname,
+            escape(str(r.fname)),
             str(r.user_count),
             f"{r.coverage:.1%}",
             f"[{r.ci_low:.1%}, {r.ci_high:.1%}]",

@@ -1,4 +1,4 @@
-"""Matplotlib charts encoded as Base64 PNGs."""
+"""Publication-quality Matplotlib charts encoded as Base64 PNGs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ import io
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.font_manager as font_manager
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 import numpy as np
 
 from ..analytics.forum_stats import ForumAnalyticsReport
@@ -16,23 +17,11 @@ from ..analytics.user_stats import UserAnalyticsReport
 
 
 def _pick_cjk_font() -> str:
-    """Pick the first CJK-capable font actually installed on this machine.
-
-    Naively listing fonts in ``rcParams`` makes Matplotlib still attempt missing
-    weights, which logs "Failed to find font weight normal" and can render CJK
-    glyphs as tofu boxes. Selecting a concrete available family avoids that.
-    """
     available = {f.name for f in font_manager.fontManager.ttflist}
     for name in (
-        "Microsoft YaHei",
-        "SimHei",
-        "PingFang SC",
-        "Noto Sans CJK SC",
-        "Noto Sans SC",
-        "Source Han Sans SC",
-        "WenQuanYi Zen Hei",
-        "Noto Serif CJK SC",
-        "DejaVu Sans",
+        "Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC",
+        "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei",
+        "Noto Serif CJK SC", "DejaVu Sans",
     ):
         if name in available:
             return name
@@ -40,17 +29,16 @@ def _pick_cjk_font() -> str:
 
 
 _CJK_FONT = _pick_cjk_font()
-plt.rcParams["font.sans-serif"] = [_CJK_FONT, "DejaVu Sans"]
-plt.rcParams["axes.unicode_minus"] = False
+matplotlib.rcParams["font.sans-serif"] = [_CJK_FONT, "DejaVu Sans"]
+matplotlib.rcParams["axes.unicode_minus"] = False
 
 
-def _fig_to_b64(fig: plt.Figure) -> str:
+def _fig_to_b64(fig: Figure) -> str:
     buf = io.BytesIO()
     try:
-        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
+        FigureCanvasAgg(fig).print_png(buf)
         return base64.b64encode(buf.getvalue()).decode("ascii")
     finally:
-        plt.close(fig)
         buf.close()
 
 
@@ -58,16 +46,16 @@ def plot_forum_composition_ci(report: ForumAnalyticsReport, top_n: int = 15) -> 
     """Horizontal bar chart of Top-N related forums with 95% Wilson Score CI error bars."""
     if top_n <= 0:
         return ""
-    items = report.related_forums[:top_n]
+    items = list(reversed(report.related_forums[:top_n]))
     if not items:
         return ""
-    items = list(reversed(items))
     labels = [f"{r.fname} (n={r.user_count})" for r in items]
     covs = [r.coverage * 100.0 for r in items]
     err_low = [max(0.0, (r.coverage - r.ci_low) * 100.0) for r in items]
     err_high = [max(0.0, (r.ci_high - r.coverage) * 100.0) for r in items]
 
-    fig, ax = plt.subplots(figsize=(8.6, max(4.0, 0.36 * len(items) + 1.2)))
+    fig = Figure(figsize=(8.6, max(4.0, 0.36 * len(items) + 1.2)))
+    ax = fig.subplots()
     y = np.arange(len(items))
     ax.barh(y, covs, xerr=[err_low, err_high], color="#2563EB", alpha=0.86, ecolor="#1E293B", capsize=3)
     ax.set_yticks(y)
@@ -87,7 +75,8 @@ def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
     levels = sorted(report.level_distribution.keys())
     counts = [report.level_distribution[lv] for lv in levels]
 
-    fig, ax = plt.subplots(figsize=(7.6, 3.6))
+    fig = Figure(figsize=(7.6, 3.6))
+    ax = fig.subplots()
     ax.bar([f"Lv.{lv}" for lv in levels], counts, color="#0D9488", alpha=0.88)
     ax.set_ylabel("Member Count", fontsize=9.5)
     ax.set_title(
@@ -104,9 +93,10 @@ def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
 def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
     """7x24 temporal activity heatmap (CST)."""
     mat = np.asarray(report.heatmap_7x24, dtype=float)
-    if mat.shape != (7, 24) or not np.isfinite(mat).any() or np.nansum(mat) == 0:
+    if mat.shape != (7, 24) or not np.isfinite(mat).any() or float(np.nansum(mat)) == 0.0:
         return ""
-    fig, ax = plt.subplots(figsize=(9.2, 3.2))
+    fig = Figure(figsize=(9.2, 3.2))
+    ax = fig.subplots()
     im = ax.imshow(mat, aspect="auto", cmap="YlGnBu")
     ax.set_yticks(range(7))
     ax.set_yticklabels(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], fontsize=9)
@@ -127,14 +117,14 @@ def plot_user_top_forums(report: UserAnalyticsReport, top_n: int = 12) -> str:
     """Horizontal bar chart of a user's top followed forums by effective experience."""
     if top_n <= 0:
         return ""
-    items = report.top_followed_forums[:top_n]
+    items = list(reversed(report.top_followed_forums[:top_n]))
     if not items:
         return ""
-    items = list(reversed(items))
     labels = [f"{x['fname']} (Lv.{x['level']})" for x in items]
     exps = [x["exp"] for x in items]
 
-    fig, ax = plt.subplots(figsize=(8.2, max(3.4, 0.34 * len(items) + 1.0)))
+    fig = Figure(figsize=(8.2, max(3.4, 0.34 * len(items) + 1.0)))
+    ax = fig.subplots()
     y = np.arange(len(items))
     ax.barh(y, exps, color="#4F46E5", alpha=0.86)
     ax.set_yticks(y)

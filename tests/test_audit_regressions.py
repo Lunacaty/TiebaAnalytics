@@ -15,6 +15,18 @@ from tieba_scholar.analytics.metrics import gini_coefficient, shannon_entropy
 from tieba_scholar.config import AppConfig
 from tieba_scholar.models import FollowForumRecord, ForumMemberSample, ForumSnapshotMeta, UserProfile
 from tieba_scholar.reporting.report_generator import generate_forum_html_report
+from tieba_scholar.storage.database import ScholarDatabase
+
+
+class TestIdentityAndPaging(unittest.TestCase):
+    def test_empty_identity_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = UserProfile().canonical_key
+
+    def test_page_clamp(self) -> None:
+        self.assertEqual(ScholarDatabase._page(-5, -2), (0, 0))
+        self.assertEqual(ScholarDatabase._page(10**9, 3), (10000, 3))
+        self.assertEqual(ScholarDatabase._page("x", "y"), (50, 0))
 
 
 class TestConfigHardening(unittest.TestCase):

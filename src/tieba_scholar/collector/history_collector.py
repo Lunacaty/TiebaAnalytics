@@ -233,6 +233,8 @@ class ForumHistoryCollector:
             user_name = str(getattr(member, "user_name", "") or "")
             level = int(getattr(member, "level", 0) or 0)
             ident: str | int = portrait or user_name
+            if not ident:
+                return None
             profile = UserProfile(portrait=portrait, user_name=user_name, nick_name=user_name)
             try:
                 enriched = await self.user_collector.resolve_profile(ident)
@@ -240,6 +242,8 @@ class ForumHistoryCollector:
                     profile = enriched
             except Exception as exc:  # noqa: BLE001
                 logger.debug("history profile resolve failed for %s: %s", ident, exc)
+            if not profile.has_identity:
+                return None
 
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(

@@ -280,8 +280,14 @@ class ForumActivityHistoryCollector:
             if not posts:
                 break
             stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
-            if max(stamps) < min_start:
-                break  # descending order: rest are older than every period
+            thread_last = int(getattr(thread, "last_time", 0) or 0)
+            if max(stamps) < min_start and (
+                not with_comments or thread_last < min_start
+            ):
+                # Descending order: rest are older. When comments are enabled and
+                # the thread was active recently, keep a few more pages because an
+                # old floor may still carry an in-window 楼中楼.
+                break
             for post in posts:
                 counted += 1
                 pt = int(getattr(post, "create_time", 0) or 0)

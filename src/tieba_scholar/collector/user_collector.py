@@ -360,6 +360,8 @@ class UserCollector:
     ) -> UserDataset:
         """Collect complete user profile, follow forums, threads, posts, and social relations."""
         profile = await self.resolve_profile(identifier)
+        if not profile.has_identity:
+            raise ValueError(f"无法解析用户身份: {identifier!r}")
         id_arg: str | int = profile.user_id or profile.portrait or identifier
         ukey = profile.canonical_key
 

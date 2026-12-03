@@ -210,6 +210,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS user_posts_fts USING fts5(
 class ScholarDatabase:
     """Thread-safe SQLite repository for snapshots, user histories, and AI analysis outputs."""
 
+    @staticmethod
+    def _like(keyword: str) -> str:
+        """Build a LIKE pattern with escaped wildcards (use with ESCAPE '!')."""
+        escaped = str(keyword).replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        return f"%{escaped}%"
+
+    @staticmethod
+    def _page(limit: int, offset: int) -> tuple[int, int]:
+        try:
+            limit_i = int(limit)
+        except (TypeError, ValueError):
+            limit_i = 50
+        try:
+            offset_i = int(offset)
+        except (TypeError, ValueError):
+            offset_i = 0
+        return max(0, min(limit_i, 10000)), max(0, offset_i)
+
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,17 +284,29 @@ class ScholarDatabase:
                 self._maybe_rebuild_fts(conn)
 
     def _maybe_rebuild_fts(self, conn: sqlite3.Connection) -> None:
-        """Rebuild FTS indexes when they are out of sync with the base tables."""
+        """Rebuild FTS indexes when row counts OR text content signatures drift."""
         try:
-            def count(table: str) -> int:
-                row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-                return int(row[0]) if row is not None else 0
+            def sig(base_sql: str, fts_sql: str) -> tuple[int, int]:
+                base = conn.execute(base_sql).fetchone()
+                fts = conn.execute(fts_sql).fetchone()
+                return (
+                    (int(base[0]) if base else 0, int(base[1] or 0) if base else 0),
+                    (int(fts[0]) if fts else 0, int(fts[1] or 0) if fts else 0),
+                )
 
-            if (
-                count("users_fts") != count("users")
-                or count("user_threads_fts") != count("user_threads")
-                or count("user_posts_fts") != count("user_posts")
-            ):
+            user_sig = sig(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(nick_name,''))+LENGTH(COALESCE(user_name,''))+LENGTH(COALESCE(sign,''))),0) FROM users",
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(nick_name,''))+LENGTH(COALESCE(user_name,''))+LENGTH(COALESCE(sign,''))),0) FROM users_fts",
+            )
+            thread_sig = sig(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(title,''))+LENGTH(COALESCE(text,''))),0) FROM user_threads",
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(title,''))+LENGTH(COALESCE(text,''))),0) FROM user_threads_fts",
+            )
+            post_sig = sig(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(thread_title,''))+LENGTH(COALESCE(text,''))),0) FROM user_posts",
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(thread_title,''))+LENGTH(COALESCE(text,''))),0) FROM user_posts_fts",
+            )
+            if user_sig[0] != user_sig[1] or thread_sig[0] != thread_sig[1] or post_sig[0] != post_sig[1]:
                 self._rebuild_fts_conn(conn)
         except sqlite3.OperationalError:
             pass
@@ -516,29 +546,34 @@ class ScholarDatabase:
                 (snapshot_id,),
             ).fetchall()
 
+            member_keys = [m["user_key"] for m in member_rows]
+            follows_by_user: dict[str, list[FollowForumRecord]] = {key: [] for key in member_keys}
+            for start in range(0, len(member_keys), 500):
+                chunk = member_keys[start : start + 500]
+                if not chunk:
+                    continue
+                placeholders = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                    f"SELECT * FROM user_follow_forums WHERE user_key IN ({placeholders})", chunk
+                ).fetchall():
+                    follows_by_user[r["user_key"]].append(
+                        FollowForumRecord(
+                            user_key=r["user_key"],
+                            fname=r["fname"],
+                            fid=r["fid"],
+                            level=r["level"],
+                            exp=r["exp"],
+                            source=r["source"],
+                        )
+                    )
+
             samples: list[ForumMemberSample] = []
             for m in member_rows:
-                profile = self._row_to_user(m)
-                ff_rows = conn.execute(
-                    "SELECT * FROM user_follow_forums WHERE user_key = ?",
-                    (m["user_key"],),
-                ).fetchall()
-                follows = [
-                    FollowForumRecord(
-                        user_key=r["user_key"],
-                        fname=r["fname"],
-                        fid=r["fid"],
-                        level=r["level"],
-                        exp=r["exp"],
-                        source=r["source"],
-                    )
-                    for r in ff_rows
-                ]
                 samples.append(
                     ForumMemberSample(
-                        profile=profile,
+                        profile=self._row_to_user(m),
                         target_forum_level=m["target_forum_level"],
-                        followed_forums=follows,
+                        followed_forums=follows_by_user.get(m["user_key"], []),
                         privacy_hidden=bool(m["privacy_hidden"]),
                     )
                 )
@@ -1069,7 +1104,8 @@ class ScholarDatabase:
         return stats
 
     def search_forums(self, keyword: str = "", limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
-        like = f"%{keyword}%"
+        limit, offset = self._page(limit, offset)
+        like = self._like(keyword)
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1084,7 +1120,7 @@ class ScholarDatabase:
                     (SELECT COUNT(*) FROM activity_events e WHERE e.forum_name = n.name) AS activity_events,
                     (SELECT MAX(s.created_at) FROM forum_snapshots s WHERE s.forum_name = n.name) AS last_snapshot
                 FROM names n
-                WHERE (:kw = '' OR n.name LIKE :like)
+                WHERE (:kw = '' OR n.name LIKE :like ESCAPE '!')
                 ORDER BY (snapshots * 10 + followed_by) DESC, n.name
                 LIMIT :limit OFFSET :offset
                 """,
@@ -1101,24 +1137,24 @@ class ScholarDatabase:
                     UNION SELECT fname AS name FROM user_follow_forums
                     UNION SELECT forum_name AS name FROM activity_events
                 )
-                SELECT COUNT(*) FROM names n WHERE (:kw = '' OR n.name LIKE :like)
+                SELECT COUNT(*) FROM names n WHERE (:kw = '' OR n.name LIKE :like ESCAPE '!')
                 """,
-                {"kw": keyword, "like": f"%{keyword}%"},
+                {"kw": keyword, "like": self._like(keyword)},
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
     def _user_where(self, keyword: str, gender: str, ip: str, min_post: int) -> tuple[str, dict[str, Any]]:
         return (
-            "(:kw = '' OR u.user_key LIKE :like OR u.user_name LIKE :like OR u.nick_name LIKE :like OR u.sign LIKE :like) "
+            "(:kw = '' OR u.user_key LIKE :like ESCAPE '!' OR u.user_name LIKE :like ESCAPE '!' OR u.nick_name LIKE :like ESCAPE '!' OR u.sign LIKE :like ESCAPE '!') "
             "AND (:gender = '' OR u.gender = :gender) "
-            "AND (:ip = '' OR u.ip_location LIKE :iplike) "
+            "AND (:ip = '' OR u.ip_location LIKE :iplike ESCAPE '!') "
             "AND u.post_num >= :min_post",
             {
                 "kw": keyword,
-                "like": f"%{keyword}%",
+                "like": self._like(keyword),
                 "gender": gender,
                 "ip": ip,
-                "iplike": f"%{ip}%",
+                "iplike": self._like(ip),
                 "min_post": int(min_post),
             },
         )
@@ -1148,6 +1184,7 @@ class ScholarDatabase:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
+        limit, offset = self._page(limit, offset)
         where, params = self._user_where(keyword, gender, ip, min_post)
         order_sql = self._USER_ORDER.get(order, self._USER_ORDER["fetched_at"])
         params.update({"limit": int(limit), "offset": int(offset)})
@@ -1175,43 +1212,43 @@ class ScholarDatabase:
     _CONTENT_KINDS = ("users", "threads", "posts")
 
     def _like_search(self, kind: str, keyword: str, limit: int, offset: int) -> list[dict[str, Any]]:
-        like = f"%{keyword}%"
+        like = self._like(keyword)
         with self._connect() as conn:
             if kind == "users":
                 rows = conn.execute(
                     "SELECT user_key, nick_name, user_name, sign FROM users "
-                    "WHERE nick_name LIKE ? OR user_name LIKE ? OR sign LIKE ? LIMIT ? OFFSET ?",
+                    "WHERE nick_name LIKE ? ESCAPE '!' OR user_name LIKE ? ESCAPE '!' OR sign LIKE ? ESCAPE '!' LIMIT ? OFFSET ?",
                     (like, like, like, int(limit), int(offset)),
                 ).fetchall()
             elif kind == "threads":
                 rows = conn.execute(
                     "SELECT user_key, tid, fname, title, substr(text, 1, 120) AS snippet FROM user_threads "
-                    "WHERE title LIKE ? OR text LIKE ? ORDER BY create_time DESC LIMIT ? OFFSET ?",
+                    "WHERE title LIKE ? ESCAPE '!' OR text LIKE ? ESCAPE '!' ORDER BY create_time DESC LIMIT ? OFFSET ?",
                     (like, like, int(limit), int(offset)),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT user_key, pid, fname, thread_title, substr(text, 1, 120) AS snippet FROM user_posts "
-                    "WHERE text LIKE ? OR thread_title LIKE ? ORDER BY create_time DESC LIMIT ? OFFSET ?",
+                    "WHERE text LIKE ? ESCAPE '!' OR thread_title LIKE ? ESCAPE '!' ORDER BY create_time DESC LIMIT ? OFFSET ?",
                     (like, like, int(limit), int(offset)),
                 ).fetchall()
             return [dict(r) for r in rows]
 
     def _like_count(self, kind: str, keyword: str) -> int:
-        like = f"%{keyword}%"
+        like = self._like(keyword)
         with self._connect() as conn:
             if kind == "users":
                 row = conn.execute(
-                    "SELECT COUNT(*) FROM users WHERE nick_name LIKE ? OR user_name LIKE ? OR sign LIKE ?",
+                    "SELECT COUNT(*) FROM users WHERE nick_name LIKE ? ESCAPE '!' OR user_name LIKE ? ESCAPE '!' OR sign LIKE ? ESCAPE '!'",
                     (like, like, like),
                 ).fetchone()
             elif kind == "threads":
                 row = conn.execute(
-                    "SELECT COUNT(*) FROM user_threads WHERE title LIKE ? OR text LIKE ?", (like, like)
+                    "SELECT COUNT(*) FROM user_threads WHERE title LIKE ? ESCAPE '!' OR text LIKE ? ESCAPE '!'", (like, like)
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT COUNT(*) FROM user_posts WHERE text LIKE ? OR thread_title LIKE ?", (like, like)
+                    "SELECT COUNT(*) FROM user_posts WHERE text LIKE ? ESCAPE '!' OR thread_title LIKE ? ESCAPE '!'", (like, like)
                 ).fetchone()
             return int(row[0]) if row is not None else 0
 
@@ -1225,6 +1262,7 @@ class ScholarDatabase:
         """
         if kind not in self._CONTENT_KINDS:
             raise ValueError(f"unsupported kind: {kind}")
+        limit, offset = self._page(limit, offset)
         kw = (keyword or "").strip()
         if not kw:
             return []
@@ -1345,18 +1383,19 @@ class ScholarDatabase:
     def search_snapshots(
         self, *, forum: str = "", strategy: str = "", limit: int = 50, offset: int = 0
     ) -> list[dict[str, Any]]:
+        limit, offset = self._page(limit, offset)
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM forum_snapshots
-                WHERE (:forum = '' OR forum_name LIKE :like)
+                WHERE (:forum = '' OR forum_name LIKE :like ESCAPE '!')
                   AND (:strategy = '' OR sampling_strategy = :strategy)
                 ORDER BY created_at DESC
                 LIMIT :limit OFFSET :offset
                 """,
                 {
                     "forum": forum,
-                    "like": f"%{forum}%",
+                    "like": self._like(forum),
                     "strategy": strategy,
                     "limit": int(limit),
                     "offset": int(offset),
@@ -1368,8 +1407,8 @@ class ScholarDatabase:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM forum_snapshots "
-                "WHERE (:forum = '' OR forum_name LIKE :like) AND (:strategy = '' OR sampling_strategy = :strategy)",
-                {"forum": forum, "like": f"%{forum}%", "strategy": strategy},
+                "WHERE (:forum = '' OR forum_name LIKE :like ESCAPE '!') AND (:strategy = '' OR sampling_strategy = :strategy)",
+                {"forum": forum, "like": self._like(forum), "strategy": strategy},
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
@@ -1434,8 +1473,9 @@ class ScholarDatabase:
         limit: int = 200,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
+        limit, offset = self._page(limit, offset)
         clauses = ["1=1"]
-        params: dict[str, Any] = {"limit": int(limit), "offset": int(offset)}
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
         if forum:
             clauses.append("forum_name = :forum")
             params["forum"] = forum
@@ -1466,7 +1506,7 @@ class ScholarDatabase:
                 WHERE (:kind = '' OR kind = :kind)
                 ORDER BY fetched_at DESC LIMIT :limit
                 """,
-                {"kind": kind, "limit": int(limit)},
+                {"kind": kind, "limit": max(0, min(int(limit), 10000))},
             ).fetchall()
             return [dict(r) for r in rows]
 

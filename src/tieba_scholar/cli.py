@@ -23,6 +23,7 @@ from .analytics.user_stats import analyze_user_dataset
 from .collector.forum_collector import ForumCollector
 from .collector.gateway import TiebaGateway
 from .collector.history_collector import ForumHistoryCollector
+from .collector.activity_history import ForumActivityHistoryCollector, build_periods
 from .collector.user_collector import UserCollector
 from .config import AppConfig
 from .reporting.report_generator import (
@@ -419,6 +420,109 @@ def history(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"history_{forum_name}.json"
+        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[green]结果已保存:[/green] {json_path}")
+
+    asyncio.run(_run())
+
+
+@main.command()
+@click.argument("forum_name")
+@click.option("--start", required=True, help="开始日期 YYYY-MM-DD")
+@click.option("--end", required=True, help="结束日期 YYYY-MM-DD")
+@click.option("--segments", default=4, show_default=True, help="把时间区间等分为几段（分代数量）")
+@click.option("--sort", type=click.Choice(["reply", "create"]), default="reply", show_default=True, help="线程排序：reply=按最后回复时间(覆盖更全) / create=按发布时间")
+@click.option("--max-pages", default=200, show_default=True, help="最多扫描线程页数")
+@click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
+@click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
+@click.option("--comment-limit", default=10, show_default=True, help="每层最多抓取楼中楼条数")
+@click.option("--sample", "max_users_per_period", default=120, show_default=True, help="每段最多分析的用户数")
+@click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
+@click.option("--out-dir", default=None)
+@click.pass_obj
+def activity(
+    cfg: AppConfig,
+    forum_name: str,
+    start: str,
+    end: str,
+    segments: int,
+    sort: str,
+    max_pages: int,
+    max_threads: int,
+    with_comments: bool,
+    comment_limit: int,
+    max_users_per_period: int,
+    level_valid: int,
+    out_dir: str | None,
+) -> None:
+    """按真实发帖时间采集吧成分历史（精确时序，覆盖活跃发帖用户）。"""
+    try:
+        periods = build_periods(start, end, segments)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+    async def _run() -> None:
+        async with TiebaGateway(cfg.tieba) as gw:
+            collector = ForumActivityHistoryCollector(gw)
+            dataset = await collector.collect_forum_activity_history(
+                forum_name,
+                periods,
+                sort=sort,
+                max_pages=max_pages,
+                max_threads=max_threads,
+                with_comments=with_comments,
+                comment_limit=comment_limit,
+                max_users_per_period=max_users_per_period,
+            )
+        report = analyze_history(
+            dataset.cohorts,
+            forum_name=forum_name,
+            level_to_valid=level_valid,
+            note=dataset.note,
+        )
+
+        console.print(
+            f"[bold]{forum_name}吧[/bold] 时间段={len(dataset.periods)} 扫描线程={dataset.threads_scanned} "
+            f"扫描楼层={dataset.posts_scanned} 截断={dataset.truncated} 排序={dataset.sort}"
+        )
+        console.print(f"[yellow]说明:[/yellow] {dataset.note}")
+
+        table = Table(title="成分发展历史（真实时间段 · 各段 Top 关联吧覆盖率）")
+        table.add_column("时间段")
+        table.add_column("活跃用户", justify="right")
+        for ctx in report.contexts[:8]:
+            table.add_column(ctx, justify="right")
+        for i, label in enumerate(report.cohort_labels):
+            row = [label, str(report.cohort_member_counts[i])]
+            row += [f"{report.timeline[i][j] * 100:.1f}%" for j in range(min(8, len(report.contexts)))]
+            table.add_row(*row)
+        console.print(table)
+
+        drift_table = Table(title="相邻时间段成分漂移（JSD）")
+        drift_table.add_column("时间段区间")
+        drift_table.add_column("JSD", justify="right")
+        for i, value in enumerate(report.drift):
+            drift_table.add_row(f"{report.cohort_labels[i]} → {report.cohort_labels[i + 1]}", f"{value:.4f}")
+        console.print(drift_table)
+
+        if report.rising:
+            rg = Table(title="升起的关联吧（最早段 → 最新段）")
+            rg.add_column("吧")
+            rg.add_column("最早", justify="right")
+            rg.add_column("最新", justify="right")
+            rg.add_column("Δ", justify="right")
+            for item in report.rising[:10]:
+                rg.add_row(
+                    item["forum"],
+                    f"{item['first_coverage'] * 100:.1f}%",
+                    f"{item['last_coverage'] * 100:.1f}%",
+                    f"{item['delta'] * 100:+.1f}pp",
+                )
+            console.print(rg)
+
+        target_dir = Path(out_dir) if out_dir else cfg.output_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        json_path = target_dir / f"activity_history_{forum_name}.json"
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 

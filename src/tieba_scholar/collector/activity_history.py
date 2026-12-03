@@ -1,0 +1,401 @@
+"""Activity-based forum composition history with real calendar timestamps.
+
+This is the precise "third method": instead of guessing time from member-list
+order, it scans the forum's threads (newest activity first), reads each thread's
+replies and embedded comments, and assigns every author to the calendar period
+in which they actually posted. Threads that cannot contain any post inside the
+requested window are skipped, so the crawl stops as soon as it is provably past
+the window.
+
+Precision vs. coverage
+----------------------
+* Precise in *time* (real ``create_time``), unlike the member-order proxy.
+* Only covers **active posters** (people who posted/replied/commented); purely
+  silent members are invisible in this mode.
+* Comments are the ones embedded by ``get_posts(with_comments=True)`` (up to
+  ``comment_limit`` per floor by default); the remainder can be fetched at
+  higher cost with a larger ``comment_limit``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import random
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from ..analytics.history_stats import CohortData
+from ..models import ForumMemberSample, UserProfile
+from .concurrency import run_bounded
+from .gateway import TiebaGateway
+from .user_collector import UserCollector
+
+logger = logging.getLogger(__name__)
+CST = timezone(timedelta(hours=8))
+
+# ThreadSortType / PostSortType integer values (avoids importing aiotieba here)
+_THREAD_SORT_REPLY = 6
+_THREAD_SORT_CREATE = 1
+_POST_SORT_DESC = 1
+
+
+@dataclass(slots=True)
+class ActivityPeriod:
+    label: str
+    start_ts: int
+    end_ts: int
+
+    def contains(self, ts: int) -> bool:
+        return ts > 0 and self.start_ts <= ts <= self.end_ts
+
+
+@dataclass(slots=True)
+class ActivityHistoryDataset:
+    forum_name: str
+    periods: list[ActivityPeriod]
+    sort: str
+    threads_scanned: int
+    posts_scanned: int
+    truncated: bool
+    note: str
+    cohorts: list[CohortData] = field(default_factory=list)
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "forum_name": self.forum_name,
+            "sort": self.sort,
+            "periods": [
+                {"label": p.label, "start_ts": p.start_ts, "end_ts": p.end_ts}
+                for p in self.periods
+            ],
+            "threads_scanned": self.threads_scanned,
+            "posts_scanned": self.posts_scanned,
+            "truncated": self.truncated,
+            "note": self.note,
+            "cohorts": [c.to_dict() for c in self.cohorts],
+        }
+
+
+def parse_date_to_ts(text: str, *, end_of_day: bool = False) -> int:
+    """Parse ``YYYY-MM-DD`` or ``YYYY-MM-DD HH:MM`` in UTC+8 into a Unix ts."""
+    value = text.strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        if fmt == "%Y-%m-%d" and end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59)
+        return int(dt.replace(tzinfo=CST).timestamp())
+    raise ValueError(f"无法解析日期: {text!r}（应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM）")
+
+
+def build_periods(start_text: str, end_text: str, segments: int) -> list[ActivityPeriod]:
+    """Split ``[start, end]`` into ``segments`` equal calendar periods."""
+    start = parse_date_to_ts(start_text)
+    end = parse_date_to_ts(end_text, end_of_day=True)
+    if end <= start:
+        raise ValueError("结束日期必须晚于开始日期")
+    n = max(1, int(segments))
+    step = (end - start) / n
+    periods: list[ActivityPeriod] = []
+    for k in range(n):
+        s = int(start + step * k)
+        e = int(start + step * (k + 1)) - 1 if k < n - 1 else end
+        sd = datetime.fromtimestamp(s, tz=CST).strftime("%Y-%m-%d")
+        ed = datetime.fromtimestamp(e, tz=CST).strftime("%Y-%m-%d")
+        periods.append(ActivityPeriod(label=f"{sd}~{ed}", start_ts=s, end_ts=e))
+    return periods
+
+
+class ForumActivityHistoryCollector:
+    """Collect composition cohorts from users who actually posted in each period."""
+
+    def __init__(self, gateway: TiebaGateway) -> None:
+        self.gateway = gateway
+        self.user_collector = UserCollector(gateway)
+
+    def _concurrency(self) -> int:
+        return max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
+
+    @staticmethod
+    def _thread_ts(thread: Any, sort: str) -> int:
+        if sort == "reply":
+            return int(getattr(thread, "last_time", 0) or getattr(thread, "create_time", 0) or 0)
+        return int(getattr(thread, "create_time", 0) or 0)
+
+    @staticmethod
+    def _period_index(periods: list[ActivityPeriod], ts: int) -> int | None:
+        for i, period in enumerate(periods):
+            if period.contains(ts):
+                return i
+        return None
+
+    @staticmethod
+    def _overlaps(periods: list[ActivityPeriod], created: int, last: int) -> bool:
+        if created <= 0:
+            return False
+        last = last or created
+        for period in periods:
+            if created <= period.end_ts and last >= period.start_ts:
+                return True
+        return False
+
+    @staticmethod
+    def _add_user(store: dict[str, dict[str, Any]], user: Any) -> None:
+        if user is None:
+            return
+        portrait = str(getattr(user, "portrait", "") or "")
+        uid = int(getattr(user, "user_id", 0) or 0)
+        name = str(getattr(user, "user_name", "") or "")
+        key = portrait or (f"uid:{uid}" if uid else name)
+        if not key:
+            return
+        if key not in store:
+            store[key] = {"user_id": uid, "portrait": portrait, "user_name": name}
+
+    async def _locate_start_page(
+        self, forum_name: str, end_ts: int, sort: str, total_page: int, max_pages: int, rn: int
+    ) -> int | None:
+        """Binary-search the first page whose oldest thread is at/older than ``end_ts``.
+
+        Pages before it are entirely newer than the window and can be skipped
+        without reading. Returns ``None`` when the whole forum is newer than the
+        window.
+        """
+        client = self.gateway.client
+        thread_sort = _THREAD_SORT_REPLY if sort == "reply" else _THREAD_SORT_CREATE
+        upper = min(total_page, max_pages)
+        if upper <= 0:
+            return None
+
+        first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
+        first_objs = list(getattr(first, "objs", []) or [])
+        if not first_objs:
+            return None
+        if min(self._thread_ts(t, sort) for t in first_objs) > end_ts:
+            return None  # even the oldest threads on page 1 are newer than the window
+
+        lo, hi = 1, upper
+        start_page = upper
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            res = await self.gateway.call(client.get_threads, forum_name, pn=mid, rn=rn, sort=thread_sort)
+            objs = list(getattr(res, "objs", []) or [])
+            if not objs:
+                hi = mid - 1
+                continue
+            if min(self._thread_ts(t, sort) for t in objs) <= end_ts:
+                start_page = mid
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        return start_page
+
+    async def _collect_thread_replies(
+        self,
+        thread: Any,
+        periods: list[ActivityPeriod],
+        stores: list[dict[str, dict[str, Any]]],
+        *,
+        with_comments: bool,
+        comment_limit: int,
+        max_reply_pages: int,
+        rn: int,
+    ) -> int:
+        client = self.gateway.client
+        tid = int(getattr(thread, "tid", 0) or 0)
+        if not tid or int(getattr(thread, "reply_num", 0) or 0) <= 0:
+            return 0
+        min_start = periods[0].start_ts
+        counted = 0
+        pn = 1
+        while pn <= max_reply_pages:
+            res = await self.gateway.call(
+                client.get_posts,
+                tid,
+                pn=pn,
+                rn=rn,
+                sort=_POST_SORT_DESC,
+                with_comments=with_comments,
+                comment_rn=comment_limit,
+            )
+            posts = list(getattr(res, "objs", []) or [])
+            if not posts:
+                break
+            stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
+            if max(stamps) < min_start:
+                break  # descending order: rest are older than every period
+            for post in posts:
+                counted += 1
+                pt = int(getattr(post, "create_time", 0) or 0)
+                idx = self._period_index(periods, pt)
+                if idx is not None:
+                    self._add_user(stores[idx], getattr(post, "user", None))
+                for comment in getattr(post, "comments", []) or []:
+                    ct = int(getattr(comment, "create_time", 0) or 0)
+                    cidx = self._period_index(periods, ct)
+                    if cidx is not None:
+                        self._add_user(stores[cidx], getattr(comment, "user", None))
+            if not getattr(res, "has_more", False):
+                break
+            pn += 1
+        return counted
+
+    async def collect_forum_activity_history(
+        self,
+        forum_name: str,
+        periods: list[ActivityPeriod],
+        *,
+        sort: str = "reply",
+        rn: int = 30,
+        max_pages: int = 200,
+        max_threads: int = 400,
+        with_comments: bool = True,
+        comment_limit: int = 10,
+        max_reply_pages: int = 3,
+        max_users_per_period: int = 150,
+        follow_forum_pages: int = 5,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> ActivityHistoryDataset:
+        if not periods:
+            raise ValueError("至少需要一个时间段")
+        periods = sorted(periods, key=lambda p: p.start_ts)
+        min_start = periods[0].start_ts
+        max_end = periods[-1].end_ts
+
+        client = self.gateway.client
+        thread_sort = _THREAD_SORT_REPLY if sort == "reply" else _THREAD_SORT_CREATE
+
+        first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
+        total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
+        start_page = await self._locate_start_page(forum_name, max_end, sort, total_page, max_pages, rn)
+
+        notes = [
+            "本模式按真实发帖时间（线程/回复/楼中楼 create_time）划分时间段，时间精度高于按成员顺序的近似模式；"
+            "但只覆盖在对应时间段内**发过帖/回复/楼中楼**的活跃用户，纯潜水成员不可见。"
+        ]
+        if with_comments:
+            notes.append(f"楼中楼按每层最多 {comment_limit} 条抓取，更多需调大 comment_limit（请求量随之上升）。")
+
+        dataset = ActivityHistoryDataset(
+            forum_name=forum_name,
+            periods=periods,
+            sort=sort,
+            threads_scanned=0,
+            posts_scanned=0,
+            truncated=False,
+            note=" ".join(notes),
+        )
+        if start_page is None:
+            dataset.note += " 该时间段早于本吧最早帖子或无可读线程，结果为空。"
+            dataset.cohorts = [
+                CohortData(label=p.label, member_count=0, samples=[], sampled=0) for p in periods
+            ]
+            return dataset
+
+        stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
+        truncated = False
+        last_page = min(total_page, max_pages)
+        pn = start_page
+        done_threads = 0
+        while pn <= last_page:
+            res = await self.gateway.call(client.get_threads, forum_name, pn=pn, rn=rn, sort=thread_sort)
+            threads = list(getattr(res, "objs", []) or [])
+            if not threads:
+                break
+            if max(self._thread_ts(t, sort) for t in threads) < min_start:
+                break
+            for thread in threads:
+                if done_threads >= max_threads:
+                    truncated = True
+                    break
+                done_threads += 1
+                dataset.threads_scanned += 1
+                created = int(getattr(thread, "create_time", 0) or 0)
+                last = int(getattr(thread, "last_time", 0) or 0)
+                idx = self._period_index(periods, created)
+                if idx is not None:
+                    self._add_user(stores[idx], getattr(thread, "user", None))
+                if self._overlaps(periods, created, last):
+                    dataset.posts_scanned += await self._collect_thread_replies(
+                        thread,
+                        periods,
+                        stores,
+                        with_comments=with_comments,
+                        comment_limit=comment_limit,
+                        max_reply_pages=max_reply_pages,
+                        rn=rn,
+                    )
+                if progress_cb is not None:
+                    progress_cb(done_threads, max_threads)
+                if done_threads >= max_threads:
+                    truncated = True
+                    break
+            if truncated:
+                break
+            pn += 1
+
+        dataset.truncated = truncated
+        if truncated:
+            dataset.note += f" 已达线程预算 {max_threads}，采样可能不完整。"
+        elif last_page < total_page:
+            dataset.note += f" 已到页预算 {max_pages}（全吧共 {total_page} 页），更早时间段可能缺失。"
+
+        # Build samples per period.
+        total_users = sum(len(s) for s in stores)
+        built = 0
+
+        async def _build(entry: dict[str, Any]) -> ForumMemberSample | None:
+            nonlocal built
+            ident: str | int = entry["portrait"] or entry["user_id"] or entry["user_name"]
+            profile = UserProfile(
+                portrait=entry["portrait"],
+                user_id=entry["user_id"],
+                user_name=entry["user_name"],
+                nick_name=entry["user_name"],
+            )
+            try:
+                enriched = await self.user_collector.resolve_profile(ident)
+                if enriched.portrait or enriched.user_id:
+                    profile = enriched
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("activity history profile resolve failed for %s: %s", ident, exc)
+            try:
+                follows, hidden = await self.user_collector.fetch_follow_forums(
+                    profile.canonical_key,
+                    profile.user_id or profile.portrait or ident,
+                    max_pages=follow_forum_pages,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("activity history follow fetch failed for %s: %s", ident, exc)
+                follows, hidden = [], True
+            profile.follow_forums_hidden = hidden
+            built += 1
+            if progress_cb is not None:
+                progress_cb(built, max(1, total_users))
+            return ForumMemberSample(
+                profile=profile,
+                target_forum_level=0,
+                followed_forums=follows,
+                privacy_hidden=hidden,
+            )
+
+        for i, period in enumerate(periods):
+            entries = list(stores[i].values())
+            if len(entries) > max_users_per_period:
+                rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
+                entries = rng.sample(entries, max_users_per_period)
+            samples = await run_bounded(entries, _build, limit=self._concurrency())
+            dataset.cohorts.append(
+                CohortData(
+                    label=period.label,
+                    member_count=len(stores[i]),
+                    samples=[s for s in samples if s is not None],
+                    sampled=len([s for s in samples if s is not None]),
+                )
+            )
+
+        return dataset

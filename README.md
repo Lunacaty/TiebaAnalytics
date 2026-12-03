@@ -19,6 +19,7 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
 - **AI 辅助（可选）**：兼容 OpenAI / DeepSeek / Qwen / Ollama 等 OpenAI 兼容接口及 Gemini；未配置密钥时自动回退为规则化统计结论。
 - **多种交付格式**：SQLite WAL 数据库、自包含 HTML 报告（内嵌图表）、Markdown、CSV 二分边表、GEXF 网络。
 - **查询即建档 / 重复复用**：所有采集过的吧成分与用户（关注/发帖/评论）都写入本地档案；重复查询或后续任何统计，若所需时间段已被归档则直接复用旧数据、不再重复爬取（`--refresh` 强制重采，`--max-age-hours` 控制「当前」数据的有效期）。`activity` 模式还把原始发帖事件按「用户 × 时间 × 类型」归档，因此不同时间段切分可以互相复用。
+- **归档检索与管理（`db` 命令组）**：像数据库一样按吧、用户、快照、时间检索已建档数据，支持分页、过滤、排序、缓存管理、删除与只读 SQL 控制台；并暴露对应的 REST 接口。
 
 ## 二、数据流程
 
@@ -90,6 +91,22 @@ tieba-scholar history bangdream --cohorts 8 --sample 60
 tieba-scholar serve --port 8000
 ```
 
+### 归档检索与管理（类数据库）
+
+```bash
+tieba-scholar db stats                          # 归档总量
+tieba-scholar db forums --keyword 邦 --limit 30 # 检索贴吧档案
+tieba-scholar db users --keyword 祥子 --gender female --order post_num
+tieba-scholar db user tb.1.xxxxxxxx             # 单用户详情（资料/统计/Top关注吧/最近发帖/所属快照）
+tieba-scholar db snapshots --forum 显卡
+tieba-scholar db snapshot snap_xxxxxxxx
+tieba-scholar db events --forum 显卡 --start 2024-01-01 --end 2024-06-30
+tieba-scholar db cache                          # --kind / --clear / --delete KEY
+tieba-scholar db sql "SELECT forum_name, valid_users FROM forum_snapshots ORDER BY valid_users DESC LIMIT 10"
+tieba-scholar db delete-user tb.1.xxxxxxxx --yes
+tieba-scholar db vacuum
+```
+
 ## 五、REST API 与网页控制台
 
 启动服务后访问 `http://127.0.0.1:8000` 使用内置控制台，访问 `/docs` 查看 OpenAPI 文档。
@@ -101,6 +118,13 @@ tieba-scholar serve --port 8000
 | POST | `/api/v1/forums/analyze` | 采集并分析单个贴吧 |
 | POST | `/api/v1/users/analyze` | 采集并分析单个用户 |
 | GET | `/api/v1/compare/{snapshot_a}/{snapshot_b}` | 对比两个快照 |
+| GET | `/api/v1/archive/stats` | 归档统计 |
+| GET | `/api/v1/archive/forums?keyword=` | 检索贴吧档案 |
+| GET | `/api/v1/archive/users?keyword=&gender=&ip=&min_post=` | 检索用户档案（含总数） |
+| GET | `/api/v1/archive/users/{user_key}` | 用户档案详情 |
+| GET | `/api/v1/archive/snapshots?forum=` | 检索快照 |
+| GET | `/api/v1/archive/snapshots/{snapshot_id}` | 快照详情 |
+| GET | `/api/v1/archive/events?forum=&user_key=&start_ts=&end_ts=` | 检索活动事件 |
 
 ## 六、项目结构
 
@@ -112,7 +136,7 @@ tieba-scholar/
 ├── src/tieba_scholar/
 │   ├── config.py                    # 环境变量与 .env 配置管理
 │   ├── models.py                    # 领域数据模型与等级经验映射
-│   ├── storage/database.py          # SQLite WAL 持久化与 CSV 导出
+│   ├── storage/database.py          # SQLite WAL 持久化、CSV 导出与归档检索/管理
 │   ├── collector/
 │   │   ├── gateway.py               # aiotieba.Client 异步网关（限速/并发/重试）
 │   │   ├── concurrency.py           # 受限并发与分页并发抓取

@@ -22,7 +22,7 @@ from .analytics.history_stats import analyze_history
 from .analytics.user_stats import analyze_user_dataset
 from .collector.forum_collector import ForumCollector
 from .collector.gateway import TiebaGateway
-from .collector.activity_history import build_periods
+from .collector.activity_history import build_periods, parse_date_to_ts
 from .collector.cache import CollectionService
 from .config import AppConfig
 from .reporting.report_generator import (
@@ -34,6 +34,15 @@ from .reporting.report_generator import (
 from .storage.database import ScholarDatabase
 
 console = Console()
+
+
+def _print_rows(rows: list[dict[str, Any]], columns: list[tuple[str, str]], title: str) -> None:
+    table = Table(title=title)
+    for key, label in columns:
+        table.add_column(label)
+    for row in rows:
+        table.add_row(*["" if row.get(key) is None else str(row.get(key)) for key, _ in columns])
+    console.print(table)
 
 
 def _print_forum_table(report: Any, top_n: int = 15) -> None:
@@ -564,6 +573,242 @@ def activity(
         console.print(f"[green]结果已保存:[/green] {json_path}")
 
     asyncio.run(_run())
+
+
+@main.group(name="db")
+def db_group() -> None:
+    """归档检索与管理（类数据库）：吧、用户、快照、活动事件、缓存与只读 SQL。"""
+
+
+@db_group.command("stats")
+@click.pass_obj
+def db_stats(cfg: AppConfig) -> None:
+    """查看归档总量统计。"""
+    stats = ScholarDatabase(cfg.db_path).archive_stats()
+    table = Table(title="归档统计")
+    table.add_column("项目")
+    table.add_column("数值", justify="right")
+    for key, value in stats.items():
+        table.add_row(key, f"{value:,}" if isinstance(value, int) else str(value))
+    console.print(table)
+
+
+@db_group.command("forums")
+@click.option("--keyword", "-k", default="", help="按吧名模糊搜索")
+@click.option("--limit", default=50, show_default=True)
+@click.option("--offset", default=0, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="输出 JSON")
+@click.pass_obj
+def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bool) -> None:
+    """检索已建档的贴吧。"""
+    rows = ScholarDatabase(cfg.db_path).search_forums(keyword, limit=limit, offset=offset)
+    if as_json:
+        console.print_json(data=rows)
+        return
+    _print_rows(
+        rows,
+        [("name", "吧名"), ("snapshots", "快照数"), ("followed_by", "关注人数"),
+         ("activity_events", "活动事件"), ("last_snapshot", "最近快照")],
+        f"贴吧档案（{len(rows)} 条）",
+    )
+
+
+@db_group.command("users")
+@click.option("--keyword", "-k", default="", help="按 user_key/用户名/昵称/签名模糊搜索")
+@click.option("--gender", default="", help="male / female / unknown")
+@click.option("--ip", default="", help="IP 属地模糊匹配")
+@click.option("--min-post", default=0, show_default=True, help="最低发帖数")
+@click.option("--order", type=click.Choice(["fetched_at", "post_num", "fan_num", "age", "name"]), default="fetched_at", show_default=True)
+@click.option("--limit", default=50, show_default=True)
+@click.option("--offset", default=0, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="输出 JSON")
+@click.pass_obj
+def db_users(cfg: AppConfig, keyword: str, gender: str, ip: str, min_post: int, order: str, limit: int, offset: int, as_json: bool) -> None:
+    """检索已建档的用户。"""
+    db = ScholarDatabase(cfg.db_path)
+    total = db.count_users(keyword, gender, ip, min_post)
+    rows = db.search_users(keyword, gender=gender, ip=ip, min_post=min_post, order=order, limit=limit, offset=offset)
+    if as_json:
+        console.print_json(data={"total": total, "items": rows})
+        return
+    console.print(f"[cyan]命中 {total} 人，显示 {len(rows)} 人[/cyan]")
+    _print_rows(
+        rows,
+        [("user_key", "user_key"), ("display_name", "昵称"), ("gender", "性别"), ("age", "吧龄"),
+         ("ip_location", "IP"), ("post_num", "发帖"), ("thread_rows", "采集帖"), ("follow_rows", "关注吧数"),
+         ("fetched_at", "建档时间")],
+        "用户档案",
+    )
+
+
+@db_group.command("user")
+@click.argument("user_key")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
+    """查看单个用户档案详情。"""
+    detail = ScholarDatabase(cfg.db_path).get_user_detail(user_key)
+    if detail is None:
+        raise click.ClickException(f"未找到用户档案: {user_key}")
+    if as_json:
+        console.print_json(data=detail)
+        return
+    profile = detail["profile"]
+    console.print(f"[bold]{profile['display_name']}[/bold]  用户ID={profile['user_id']}  user_key={profile['user_key']}")
+    console.print(f"性别={profile['gender']} 吧龄={profile['age']} IP={profile['ip_location'] or '未知'} 建档={profile['fetched_at']}")
+    console.print(f"统计: {detail['counts']}")
+    _print_rows(detail["top_followed_forums"], [("fname", "关注吧"), ("level", "等级"), ("exp", "经验")], "Top 关注吧")
+    _print_rows(detail["recent_threads"], [("tid", "tid"), ("fname", "吧"), ("title", "标题"), ("reply_num", "回复")], "最近主题帖")
+    _print_rows(detail["snapshots"], [("snapshot_id", "快照"), ("forum_name", "吧"), ("created_at", "时间")], "所属快照")
+
+
+@db_group.command("snapshots")
+@click.option("--forum", default="", help="按吧名过滤")
+@click.option("--strategy", default="", help="采样策略")
+@click.option("--limit", default=50, show_default=True)
+@click.option("--offset", default=0, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def db_snapshots(cfg: AppConfig, forum: str, strategy: str, limit: int, offset: int, as_json: bool) -> None:
+    """检索快照。"""
+    rows = ScholarDatabase(cfg.db_path).search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
+    if as_json:
+        console.print_json(data=rows)
+        return
+    _print_rows(
+        rows,
+        [("snapshot_id", "快照ID"), ("forum_name", "吧"), ("sampling_strategy", "策略"),
+         ("total_sampled_users", "采样"), ("valid_users", "有效"), ("created_at", "时间")],
+        f"快照（{len(rows)} 条）",
+    )
+
+
+@db_group.command("snapshot")
+@click.argument("snapshot_id")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def db_snapshot(cfg: AppConfig, snapshot_id: str, as_json: bool) -> None:
+    """查看单个快照详情。"""
+    detail = ScholarDatabase(cfg.db_path).get_snapshot_detail(snapshot_id)
+    if detail is None:
+        raise click.ClickException(f"未找到快照: {snapshot_id}")
+    if as_json:
+        console.print_json(data=detail)
+        return
+    snap = detail["snapshot"]
+    console.print(f"[bold]{snap['forum_name']}吧[/bold] 快照 {snap['snapshot_id']} 策略={snap['sampling_strategy']} 时间={snap['created_at']}")
+    console.print(f"成员 {detail['member_count']}（隐私隐藏 {detail['hidden_members']}）")
+    _print_rows(detail["top_followed_forums"], [("fname", "关联吧"), ("users", "重合人数"), ("max_level", "最高等级")], "Top 关联吧")
+
+
+@db_group.command("events")
+@click.option("--forum", default="")
+@click.option("--user", "user_key", default="")
+@click.option("--start", default="", help="起始日期 YYYY-MM-DD 或 Unix 秒")
+@click.option("--end", default="", help="结束日期 YYYY-MM-DD 或 Unix 秒")
+@click.option("--limit", default=200, show_default=True)
+@click.option("--offset", default=0, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, limit: int, offset: int, as_json: bool) -> None:
+    """检索原始活动事件。"""
+    def _ts(text: str, end_of_day: bool) -> int:
+        if not text:
+            return 0
+        if text.isdigit():
+            return int(text)
+        return parse_date_to_ts(text, end_of_day=end_of_day)
+
+    try:
+        start_ts = _ts(start, False)
+        end_ts = _ts(end, True)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    rows = ScholarDatabase(cfg.db_path).query_activity_events(
+        forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts,
+        limit=limit, offset=offset,
+    )
+    if as_json:
+        console.print_json(data=rows)
+        return
+    _print_rows(rows, [("forum_name", "吧"), ("user_name", "用户"), ("ts", "时间戳"), ("kind", "类型")], f"活动事件（{len(rows)} 条）")
+
+
+@db_group.command("cache")
+@click.option("--kind", default="", help="forum / user / member_history")
+@click.option("--limit", default=100, show_default=True)
+@click.option("--clear", is_flag=True, help="清空（可配合 --kind）")
+@click.option("--delete", "delete_key", default="", help="删除指定 cache_key")
+@click.pass_obj
+def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str) -> None:
+    """查看 / 清理采集缓存。"""
+    db = ScholarDatabase(cfg.db_path)
+    if delete_key:
+        ok = db.delete_cache_entry(delete_key)
+        console.print(f"[green]已删除[/green] {delete_key}" if ok else f"[yellow]未找到[/yellow] {delete_key}")
+        return
+    if clear:
+        n = db.clear_cache(kind)
+        console.print(f"[green]已清空 {n} 条缓存[/green]（kind={kind or '全部'}）")
+        return
+    rows = db.list_cache_entries(kind=kind, limit=limit)
+    _print_rows(rows, [("cache_key", "cache_key"), ("kind", "类型"), ("ref_id", "引用"), ("fetched_at", "抓取时间")], f"缓存（{len(rows)} 条）")
+
+
+@db_group.command("sql")
+@click.argument("sql")
+@click.option("--limit", default=500, show_default=True)
+@click.pass_obj
+def db_sql(cfg: AppConfig, sql: str, limit: int) -> None:
+    """执行只读 SQL（SELECT / WITH / PRAGMA）。"""
+    try:
+        rows = ScholarDatabase(cfg.db_path).run_readonly_query(sql, limit=limit)
+    except (ValueError, Exception) as exc:  # noqa: BLE001
+        raise click.ClickException(str(exc)) from exc
+    if not rows:
+        console.print("[yellow]无结果[/yellow]")
+        return
+    table = Table(title=f"SQL 结果（{len(rows)} 行）")
+    for key in rows[0]:
+        table.add_column(str(key))
+    for row in rows:
+        table.add_row(*["" if row.get(k) is None else str(row.get(k)) for k in rows[0]])
+    console.print(table)
+
+
+@db_group.command("delete-user")
+@click.argument("user_key")
+@click.option("--yes", is_flag=True, help="确认执行删除")
+@click.pass_obj
+def db_delete_user(cfg: AppConfig, user_key: str, yes: bool) -> None:
+    """删除一个用户档案（连同其发帖/关注/活动事件）。"""
+    if not yes:
+        console.print(f"[yellow]将删除用户 {user_key}；加 --yes 确认。[/yellow]")
+        return
+    ok = ScholarDatabase(cfg.db_path).delete_user(user_key)
+    console.print(f"[green]已删除[/green] {user_key}" if ok else f"[yellow]未找到[/yellow] {user_key}")
+
+
+@db_group.command("delete-forum")
+@click.argument("forum_name")
+@click.option("--yes", is_flag=True, help="确认执行删除")
+@click.pass_obj
+def db_delete_forum(cfg: AppConfig, forum_name: str, yes: bool) -> None:
+    """删除一个吧的归档（快照/活动事件/覆盖/缓存）。"""
+    if not yes:
+        console.print(f"[yellow]将删除贴吧 {forum_name} 的归档；加 --yes 确认。[/yellow]")
+        return
+    counts = ScholarDatabase(cfg.db_path).delete_forum(forum_name)
+    console.print(f"[green]已删除[/green] {forum_name}：{counts}")
+
+
+@db_group.command("vacuum")
+@click.pass_obj
+def db_vacuum(cfg: AppConfig) -> None:
+    """压缩数据库文件。"""
+    ScholarDatabase(cfg.db_path).vacuum()
+    console.print("[green]VACUUM 完成[/green]")
 
 
 @main.command()

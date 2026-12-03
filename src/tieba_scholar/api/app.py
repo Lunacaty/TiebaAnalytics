@@ -171,4 +171,61 @@ def create_app(
         rep_b = analyze_forum_snapshot(meta_b, samples_b)
         return compare_forum_snapshots(rep_a, rep_b).to_dict()
 
+    @app.get("/api/v1/archive/stats")
+    async def archive_stats() -> dict[str, Any]:
+        return db.archive_stats()
+
+    @app.get("/api/v1/archive/forums")
+    async def archive_forums(keyword: str = "", limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        return db.search_forums(keyword, limit=limit, offset=offset)
+
+    @app.get("/api/v1/archive/users")
+    async def archive_users(
+        keyword: str = "",
+        gender: str = "",
+        ip: str = "",
+        min_post: int = 0,
+        order: str = "fetched_at",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        total = db.count_users(keyword, gender, ip, min_post)
+        items = db.search_users(
+            keyword, gender=gender, ip=ip, min_post=min_post, order=order, limit=limit, offset=offset
+        )
+        return {"total": total, "items": items}
+
+    @app.get("/api/v1/archive/users/{user_key}")
+    async def archive_user(user_key: str) -> dict[str, Any]:
+        detail = db.get_user_detail(user_key)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"User not found: {user_key}")
+        return detail
+
+    @app.get("/api/v1/archive/snapshots")
+    async def archive_snapshots(
+        forum: str = "", strategy: str = "", limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        return db.search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
+
+    @app.get("/api/v1/archive/snapshots/{snapshot_id}")
+    async def archive_snapshot(snapshot_id: str) -> dict[str, Any]:
+        detail = db.get_snapshot_detail(snapshot_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Snapshot not found: {snapshot_id}")
+        return detail
+
+    @app.get("/api/v1/archive/events")
+    async def archive_events(
+        forum: str = "",
+        user_key: str = "",
+        start_ts: int = 0,
+        end_ts: int = 0,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        return db.query_activity_events(
+            forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts, limit=limit, offset=offset
+        )
+
     return app

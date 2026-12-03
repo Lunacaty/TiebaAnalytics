@@ -142,6 +142,12 @@ CREATE TABLE IF NOT EXISTS ai_analyses (
 CREATE INDEX IF NOT EXISTS idx_follow_forums_fname ON user_follow_forums(fname);
 CREATE INDEX IF NOT EXISTS idx_user_posts_time ON user_posts(user_key, create_time);
 CREATE INDEX IF NOT EXISTS idx_user_threads_time ON user_threads(user_key, create_time);
+CREATE INDEX IF NOT EXISTS idx_users_name ON users(user_name);
+CREATE INDEX IF NOT EXISTS idx_users_nick ON users(nick_name);
+CREATE INDEX IF NOT EXISTS idx_users_ip ON users(ip_location);
+CREATE INDEX IF NOT EXISTS idx_users_gender ON users(gender);
+CREATE INDEX IF NOT EXISTS idx_users_fetched ON users(fetched_at);
+CREATE INDEX IF NOT EXISTS idx_snapshots_forum ON forum_snapshots(forum_name);
 
 -- Generic "already collected" cache: forum compositions, user datasets, history payloads
 CREATE TABLE IF NOT EXISTS collection_cache (
@@ -167,6 +173,7 @@ CREATE TABLE IF NOT EXISTS activity_events (
     PRIMARY KEY (forum_name, user_key, ts, kind)
 );
 CREATE INDEX IF NOT EXISTS idx_activity_events_ts ON activity_events(forum_name, ts);
+CREATE INDEX IF NOT EXISTS idx_activity_events_user ON activity_events(user_key);
 
 -- Covered calendar window per forum for activity-mode archives
 CREATE TABLE IF NOT EXISTS activity_coverage (
@@ -823,6 +830,354 @@ class ScholarDatabase:
                 """,
                 (forum_name, sort, start_ts, end_ts, int(max_users or 0), utc_now_iso()),
             )
+
+    # ------------------------------------------------------------------ #
+    # Archive retrieval / management (database-like query layer)
+    # ------------------------------------------------------------------ #
+    def archive_stats(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            def count(sql: str) -> int:
+                row = conn.execute(sql).fetchone()
+                return int(row[0]) if row is not None else 0
+
+            distinct_forums = count(
+                "SELECT COUNT(*) FROM ("
+                "SELECT forum_name AS n FROM forum_snapshots "
+                "UNION SELECT fname AS n FROM user_follow_forums "
+                "UNION SELECT forum_name AS n FROM activity_events)"
+            )
+            stats = {
+                "users": count("SELECT COUNT(*) FROM users"),
+                "forum_snapshots": count("SELECT COUNT(*) FROM forum_snapshots"),
+                "distinct_forums": distinct_forums,
+                "follow_edges": count("SELECT COUNT(*) FROM user_follow_forums"),
+                "user_threads": count("SELECT COUNT(*) FROM user_threads"),
+                "user_posts": count("SELECT COUNT(*) FROM user_posts"),
+                "user_relations": count("SELECT COUNT(*) FROM user_relations"),
+                "ai_analyses": count("SELECT COUNT(*) FROM ai_analyses"),
+                "activity_events": count("SELECT COUNT(*) FROM activity_events"),
+                "activity_coverage": count("SELECT COUNT(*) FROM activity_coverage"),
+                "cache_entries": count("SELECT COUNT(*) FROM collection_cache"),
+            }
+        stats["db_bytes"] = self.db_path.stat().st_size if self.db_path.exists() else 0
+        return stats
+
+    def search_forums(self, keyword: str = "", limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        like = f"%{keyword}%"
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                WITH names AS (
+                    SELECT forum_name AS name FROM forum_snapshots
+                    UNION SELECT fname AS name FROM user_follow_forums
+                    UNION SELECT forum_name AS name FROM activity_events
+                )
+                SELECT n.name AS name,
+                    (SELECT COUNT(*) FROM forum_snapshots s WHERE s.forum_name = n.name) AS snapshots,
+                    (SELECT COUNT(DISTINCT f.user_key) FROM user_follow_forums f WHERE f.fname = n.name) AS followed_by,
+                    (SELECT COUNT(*) FROM activity_events e WHERE e.forum_name = n.name) AS activity_events,
+                    (SELECT MAX(s.created_at) FROM forum_snapshots s WHERE s.forum_name = n.name) AS last_snapshot
+                FROM names n
+                WHERE (:kw = '' OR n.name LIKE :like)
+                ORDER BY (snapshots * 10 + followed_by) DESC, n.name
+                LIMIT :limit OFFSET :offset
+                """,
+                {"kw": keyword, "like": like, "limit": int(limit), "offset": int(offset)},
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def _user_where(self, keyword: str, gender: str, ip: str, min_post: int) -> tuple[str, dict[str, Any]]:
+        return (
+            "(:kw = '' OR u.user_key LIKE :like OR u.user_name LIKE :like OR u.nick_name LIKE :like OR u.sign LIKE :like) "
+            "AND (:gender = '' OR u.gender = :gender) "
+            "AND (:ip = '' OR u.ip_location LIKE :iplike) "
+            "AND u.post_num >= :min_post",
+            {
+                "kw": keyword,
+                "like": f"%{keyword}%",
+                "gender": gender,
+                "ip": ip,
+                "iplike": f"%{ip}%",
+                "min_post": int(min_post),
+            },
+        )
+
+    _USER_ORDER = {
+        "fetched_at": "u.fetched_at DESC",
+        "post_num": "u.post_num DESC",
+        "fan_num": "u.fan_num DESC",
+        "age": "u.age DESC",
+        "name": "u.nick_name ASC",
+    }
+
+    def count_users(self, keyword: str = "", gender: str = "", ip: str = "", min_post: int = 0) -> int:
+        where, params = self._user_where(keyword, gender, ip, min_post)
+        with self._connect() as conn:
+            row = conn.execute(f"SELECT COUNT(*) FROM users u WHERE {where}", params).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def search_users(
+        self,
+        keyword: str = "",
+        *,
+        gender: str = "",
+        ip: str = "",
+        min_post: int = 0,
+        order: str = "fetched_at",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where, params = self._user_where(keyword, gender, ip, min_post)
+        order_sql = self._USER_ORDER.get(order, self._USER_ORDER["fetched_at"])
+        params.update({"limit": int(limit), "offset": int(offset)})
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT u.*,
+                    (SELECT COUNT(*) FROM user_threads t WHERE t.user_key = u.user_key) AS thread_rows,
+                    (SELECT COUNT(*) FROM user_posts p WHERE p.user_key = u.user_key) AS post_rows,
+                    (SELECT COUNT(*) FROM user_follow_forums f WHERE f.user_key = u.user_key) AS follow_rows
+                FROM users u
+                WHERE {where}
+                ORDER BY {order_sql}
+                LIMIT :limit OFFSET :offset
+                """,
+                params,
+            ).fetchall()
+            result = []
+            for r in rows:
+                item = dict(r)
+                item["display_name"] = item["nick_name"] or item["user_name"] or item["portrait"] or str(item["user_id"])
+                result.append(item)
+            return result
+
+    def get_user_detail(self, user_key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE user_key = ?", (user_key,)).fetchone()
+            if row is None:
+                return None
+            profile = dict(row)
+            profile["display_name"] = (
+                profile["nick_name"] or profile["user_name"] or profile["portrait"] or str(profile["user_id"])
+            )
+
+            def count(sql: str) -> int:
+                r = conn.execute(sql, (user_key,)).fetchone()
+                return int(r[0]) if r is not None else 0
+
+            thread_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT tid, fname, title, reply_num, view_num, create_time FROM user_threads "
+                    "WHERE user_key = ? ORDER BY create_time DESC LIMIT 10",
+                    (user_key,),
+                ).fetchall()
+            ]
+            post_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT pid, fname, thread_title, substr(text, 1, 80) AS snippet, create_time FROM user_posts "
+                    "WHERE user_key = ? ORDER BY create_time DESC LIMIT 10",
+                    (user_key,),
+                ).fetchall()
+            ]
+            top_follows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT fname, level, exp FROM user_follow_forums WHERE user_key = ? "
+                    "ORDER BY exp DESC, level DESC LIMIT 20",
+                    (user_key,),
+                ).fetchall()
+            ]
+            snapshots = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT s.snapshot_id, s.forum_name, s.created_at, sm.target_forum_level "
+                    "FROM snapshot_members sm JOIN forum_snapshots s ON s.snapshot_id = sm.snapshot_id "
+                    "WHERE sm.user_key = ? ORDER BY s.created_at DESC",
+                    (user_key,),
+                ).fetchall()
+            ]
+            return {
+                "profile": profile,
+                "counts": {
+                    "threads": count("SELECT COUNT(*) FROM user_threads WHERE user_key = ?"),
+                    "posts": count("SELECT COUNT(*) FROM user_posts WHERE user_key = ?"),
+                    "followed_forums": count("SELECT COUNT(*) FROM user_follow_forums WHERE user_key = ?"),
+                    "followings": count(
+                        "SELECT COUNT(*) FROM user_relations WHERE user_key = ? AND relation_type = 'following'"
+                    ),
+                    "followers": count(
+                        "SELECT COUNT(*) FROM user_relations WHERE user_key = ? AND relation_type = 'follower'"
+                    ),
+                    "activity_events": count("SELECT COUNT(*) FROM activity_events WHERE user_key = ?"),
+                    "snapshot_memberships": count("SELECT COUNT(*) FROM snapshot_members WHERE user_key = ?"),
+                },
+                "top_followed_forums": top_follows,
+                "recent_threads": thread_rows,
+                "recent_posts": post_rows,
+                "snapshots": snapshots,
+            }
+
+    def search_snapshots(
+        self, *, forum: str = "", strategy: str = "", limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM forum_snapshots
+                WHERE (:forum = '' OR forum_name LIKE :like)
+                  AND (:strategy = '' OR sampling_strategy = :strategy)
+                ORDER BY created_at DESC
+                LIMIT :limit OFFSET :offset
+                """,
+                {
+                    "forum": forum,
+                    "like": f"%{forum}%",
+                    "strategy": strategy,
+                    "limit": int(limit),
+                    "offset": int(offset),
+                },
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_snapshot_detail(self, snapshot_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM forum_snapshots WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
+            if row is None:
+                return None
+            meta = dict(row)
+            counts = conn.execute(
+                "SELECT COUNT(*) AS members, COALESCE(SUM(privacy_hidden), 0) AS hidden "
+                "FROM snapshot_members WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            top_forums = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT f.fname, COUNT(DISTINCT f.user_key) AS users, MAX(f.level) AS max_level "
+                    "FROM user_follow_forums f JOIN snapshot_members sm ON sm.user_key = f.user_key "
+                    "WHERE sm.snapshot_id = ? AND f.fname != ? "
+                    "GROUP BY f.fname ORDER BY users DESC LIMIT 20",
+                    (snapshot_id, meta["forum_name"]),
+                ).fetchall()
+            ]
+            return {
+                "snapshot": meta,
+                "member_count": int(counts["members"] or 0),
+                "hidden_members": int(counts["hidden"] or 0),
+                "top_followed_forums": top_forums,
+            }
+
+    def query_activity_events(
+        self,
+        *,
+        forum: str = "",
+        user_key: str = "",
+        start_ts: int = 0,
+        end_ts: int = 0,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses = ["1=1"]
+        params: dict[str, Any] = {"limit": int(limit), "offset": int(offset)}
+        if forum:
+            clauses.append("forum_name = :forum")
+            params["forum"] = forum
+        if user_key:
+            clauses.append("user_key = :user_key")
+            params["user_key"] = user_key
+        if start_ts:
+            clauses.append("ts >= :start_ts")
+            params["start_ts"] = int(start_ts)
+        if end_ts:
+            clauses.append("ts <= :end_ts")
+            params["end_ts"] = int(end_ts)
+        where = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM activity_events WHERE {where} ORDER BY ts DESC LIMIT :limit OFFSET :offset",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_cache_entries(self, kind: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT cache_key, kind, ref_id, coverage_start_ts, coverage_end_ts, fetched_at,
+                       LENGTH(payload_json) AS payload_bytes
+                FROM collection_cache
+                WHERE (:kind = '' OR kind = :kind)
+                ORDER BY fetched_at DESC LIMIT :limit
+                """,
+                {"kind": kind, "limit": int(limit)},
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_cache_entry(self, cache_key: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM collection_cache WHERE cache_key = ?", (cache_key,))
+            return cur.rowcount > 0
+
+    def clear_cache(self, kind: str = "") -> int:
+        with self._connect() as conn:
+            if kind:
+                cur = conn.execute("DELETE FROM collection_cache WHERE kind = ?", (kind,))
+            else:
+                cur = conn.execute("DELETE FROM collection_cache")
+            return int(cur.rowcount or 0)
+
+    def delete_user(self, user_key: str) -> bool:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM activity_events WHERE user_key = ?", (user_key,))
+            conn.execute("DELETE FROM ai_analyses WHERE target_type = 'user' AND target_key = ?", (user_key,))
+            conn.execute("DELETE FROM collection_cache WHERE kind = 'user' AND ref_id = ?", (user_key,))
+            cur = conn.execute("DELETE FROM users WHERE user_key = ?", (user_key,))
+            return cur.rowcount > 0
+
+    def delete_forum(self, forum_name: str) -> dict[str, int]:
+        with self._connect() as conn:
+            snap_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT snapshot_id FROM forum_snapshots WHERE forum_name = ?", (forum_name,)
+                ).fetchall()
+            ]
+            for sid in snap_ids:
+                conn.execute("DELETE FROM ai_analyses WHERE target_type = 'forum' AND target_key = ?", (sid,))
+            conn.execute("DELETE FROM forum_snapshots WHERE forum_name = ?", (forum_name,))
+            events = conn.execute("DELETE FROM activity_events WHERE forum_name = ?", (forum_name,)).rowcount
+            conn.execute("DELETE FROM activity_coverage WHERE forum_name = ?", (forum_name,))
+            conn.execute(
+                "DELETE FROM collection_cache WHERE params_json LIKE ?", (f'%"{forum_name}"%',)
+            )
+            return {"snapshots": len(snap_ids), "activity_events": int(events or 0)}
+
+    def run_readonly_query(self, sql: str, params: dict[str, Any] | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        text = (sql or "").strip().rstrip(";").strip()
+        if not text:
+            raise ValueError("空查询")
+        lowered = text.lower()
+        if ";" in text:
+            raise ValueError("只允许单条只读语句")
+        if lowered.startswith("pragma"):
+            with self._connect() as conn:
+                rows = conn.execute(text).fetchall()
+                return [dict(r) for r in rows][: int(limit)]
+        if not (lowered.startswith("select") or lowered.startswith("with")):
+            raise ValueError("只允许 SELECT / WITH / PRAGMA 只读查询")
+        wrapped = f"SELECT * FROM ({text}) LIMIT {int(limit)}"
+        with self._connect() as conn:
+            rows = conn.execute(wrapped, params or {}).fetchall()
+            return [dict(r) for r in rows]
+
+    def vacuum(self) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            conn.execute("VACUUM")
+        finally:
+            conn.close()
 
     @staticmethod
     def _row_to_user(row: sqlite3.Row) -> UserProfile:

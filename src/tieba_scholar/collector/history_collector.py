@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..analytics.history_stats import CohortData
+from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
 from .concurrency import run_bounded
 from .gateway import TiebaGateway
@@ -170,7 +171,7 @@ class ForumHistoryCollector:
         forum_name: str,
         *,
         cohorts: int = 8,
-        sample_per_cohort: int = 60,
+        sample_per_cohort: int | None = None,
         max_pages: int = MAX_MEMBER_PAGES,
         follow_forum_pages: int = 5,
         progress_cb: Callable[[int, int], None] | None = None,
@@ -204,6 +205,11 @@ class ForumHistoryCollector:
             return dataset
 
         n_cohorts = max(1, min(cohorts, total_listed))
+        per_cohort = (
+            int(sample_per_cohort)
+            if sample_per_cohort is not None and int(sample_per_cohort) > 0
+            else max(1, DEFAULT_SAMPLE_CAP // n_cohorts)
+        )
         bounds: list[tuple[int, int]] = []
         for k in range(n_cohorts):
             start = (total_listed * k) // n_cohorts
@@ -218,7 +224,7 @@ class ForumHistoryCollector:
             cohort_objs.append(chunk)
             if not chunk:
                 continue
-            take = min(sample_per_cohort, len(chunk))
+            take = min(per_cohort, len(chunk))
             rng = random.Random(f"{forum_name}:{k}")
             chosen = rng.sample(chunk, take) if take < len(chunk) else list(chunk)
             sampled.extend((k, member) for member in chosen)

@@ -170,5 +170,53 @@ class TestTemporalWeight(unittest.TestCase):
         self.assertAlmostEqual(w_burst, 1 + 6.643856, places=3)
 
 
+class TestSampleCaps(unittest.TestCase):
+    def test_defaults_are_7000_and_member_cap_12000(self) -> None:
+        import inspect
+
+        from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
+        from tieba_scholar.collector.forum_collector import ForumCollector
+        from tieba_scholar.collector.history_collector import ForumHistoryCollector
+        from tieba_scholar.config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_SAMPLES
+
+        self.assertEqual(DEFAULT_SAMPLE_CAP, 7000)
+        self.assertEqual(MAX_MEMBER_SAMPLES, 12000)
+        self.assertEqual(
+            inspect.signature(ForumActivityHistoryCollector.collect_forum_activity_history)
+            .parameters["max_users_per_period"].default,
+            7000,
+        )
+        self.assertEqual(
+            inspect.signature(ForumCollector.collect_forum_composition)
+            .parameters["max_members"].default,
+            7000,
+        )
+        self.assertIsNone(
+            inspect.signature(ForumHistoryCollector.collect_forum_history)
+            .parameters["sample_per_cohort"].default
+        )
+
+    def test_member_cap_samples_uniformly(self) -> None:
+        import asyncio
+
+        from tieba_scholar.collector.forum_collector import ForumCollector
+        from tieba_scholar.collector.gateway import TiebaGateway
+        from tieba_scholar.config import TiebaConfig
+        from tests.mock_aiotieba import MockAioTiebaClient
+
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+
+        async def _run():
+            async with TiebaGateway(cfg, client_factory=MockAioTiebaClient) as gw:
+                return await ForumCollector(gw).collect_forum_composition(
+                    "显卡", strategy="member_list", pages=1, level_to_out=4,
+                    level_to_valid=4, max_members=10,
+                )
+
+        meta, samples = asyncio.run(_run())
+        self.assertEqual(len(samples), 10)          # uniformly sampled down to cap
+        self.assertEqual(meta.total_sampled_users, 10)
+
+
 if __name__ == "__main__":
     unittest.main()

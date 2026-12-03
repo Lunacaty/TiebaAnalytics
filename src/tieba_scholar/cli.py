@@ -93,6 +93,7 @@ def main(ctx: click.Context, db: str | None) -> None:
 @click.argument("forum_name")
 @click.option("--strategy", type=click.Choice(["member_list", "rank_list", "active_threads"]), default="member_list")
 @click.option("--pages", default=10, show_default=True, help="采集页数")
+@click.option("--max-members", default=7000, show_default=True, help="最多分析成员数（超出均匀抽样；0=不限，受 12000 硬上限）")
 @click.option("--level-out", default=4, show_default=True, help="目标吧准出等级")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
@@ -105,6 +106,7 @@ def forum(
     forum_name: str,
     strategy: str,
     pages: int,
+    max_members: int,
     level_out: int,
     level_valid: int,
     no_ai: bool,
@@ -124,6 +126,7 @@ def forum(
                 pages=pages,
                 level_to_out=level_out,
                 level_to_valid=level_valid,
+                max_members=(max_members if max_members and max_members > 0 else None),
                 refresh=refresh,
                 max_age_seconds=max_age_hours * 3600,
             )
@@ -283,7 +286,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--discover", "discover_n", default=0, type=click.IntRange(min=0), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
 @click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
 @click.option("--pages", default=3, show_default=True, help="每个吧采集的成员列表页数")
-@click.option("--sample", "sample_per_forum", default=120, show_default=True, help="每个吧最多分析的成员数")
+@click.option("--sample", "sample_per_forum", default=7000, show_default=True, help="每个吧最多分析的成员数（超出均匀抽样）")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
 @click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
@@ -460,7 +463,7 @@ def family(
 @main.command()
 @click.argument("forum_name")
 @click.option("--cohorts", default=8, show_default=True, help="按成员加入顺序划分的批次数量")
-@click.option("--sample", "sample_per_cohort", default=60, show_default=True, help="每批最多分析的成员数")
+@click.option("--sample", "sample_per_cohort", default=0, show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
 @click.option("--max-pages", default=500, show_default=True, help="成员列表最多抓取页数（上限 500）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
@@ -549,7 +552,7 @@ def history(
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
 @click.option("--comment-limit", default=10, show_default=True, help="每层最多抓取楼中楼条数")
 @click.option("--activity-window-hours", default=8.0, show_default=True, help="同人多条发言的对数加权时间窗（小时）")
-@click.option("--sample", "max_users_per_period", default=120, show_default=True, help="每段最多分析的用户数")
+@click.option("--sample", "max_users_per_period", default=7000, show_default=True, help="每段最多分析的用户数（超出均匀抽样）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前/新数据的缓存有效期（小时）")

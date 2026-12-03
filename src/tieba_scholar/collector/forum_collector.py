@@ -17,6 +17,7 @@ from ..models import (
 from .concurrency import fetch_pages, run_bounded
 from .gateway import TiebaGateway
 from .user_collector import UserCollector, _extract_profile
+from ..config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_PAGES, MAX_MEMBER_SAMPLES
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ class ForumCollector:
 
         # Tieba's member/rank list redirects pages > 500 back to page 1.
         if strategy in ("member_list", "rank_list"):
-            pages = min(pages, 500)
+            pages = min(pages, MAX_MEMBER_PAGES)
 
         def _add(prof: UserProfile, lvl: int) -> None:
             nonlocal filtered_low
@@ -117,7 +118,11 @@ class ForumCollector:
         else:
             raise ValueError(f"Unsupported sampling strategy: {strategy}")
 
-        return list(seen.values()), filtered_low
+        members = list(seen.values())
+        if len(members) > MAX_MEMBER_SAMPLES:
+            rng = random.Random(f"{forum_name}:{strategy}:member_cap")
+            members = rng.sample(members, MAX_MEMBER_SAMPLES)
+        return members, filtered_low
 
     async def collect_forum_composition(
         self,
@@ -129,7 +134,7 @@ class ForumCollector:
         level_to_valid: int = 4,
         enrich_profile: bool = True,
         follow_forum_pages: int = 5,
-        max_members: int | None = None,
+        max_members: int | None = DEFAULT_SAMPLE_CAP,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> tuple[ForumSnapshotMeta, list[ForumMemberSample]]:
         """Collect forum members, their demographic profiles, and their followed forums."""
@@ -144,8 +149,8 @@ class ForumCollector:
             forum_name, strategy=strategy, pages=pages, level_to_out=level_to_out
         )
         if max_members is not None:
-            max_members = max(0, int(max_members))
-            if len(qualified) > max_members:
+            max_members = int(max_members)
+            if max_members > 0 and len(qualified) > max_members:
                 rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
                 qualified = rng.sample(qualified, max_members)
         total = len(qualified)

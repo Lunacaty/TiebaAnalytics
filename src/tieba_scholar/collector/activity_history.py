@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from ..analytics.history_stats import CohortData
+from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
 from .concurrency import run_bounded
 from .gateway import TiebaGateway
@@ -334,7 +335,7 @@ class ForumActivityHistoryCollector:
         with_comments: bool = True,
         comment_limit: int = 10,
         max_reply_pages: int = 3,
-        max_users_per_period: int = 150,
+        max_users_per_period: int = DEFAULT_SAMPLE_CAP,
         follow_forum_pages: int = 5,
         activity_window_hours: float = 8.0,
         progress_cb: Callable[[int, int], None] | None = None,

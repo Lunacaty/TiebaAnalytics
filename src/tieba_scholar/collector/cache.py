@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..analytics.history_stats import CohortData
+from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
 from ..storage.database import ScholarDatabase
 from .activity_history import (
@@ -88,7 +89,7 @@ class CollectionService:
         pages: int = 10,
         level_to_out: int = 4,
         level_to_valid: int = 4,
-        max_members: int | None = None,
+        max_members: int | None = DEFAULT_SAMPLE_CAP,
         refresh: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
@@ -311,7 +312,7 @@ class CollectionService:
         with_comments: bool = True,
         comment_limit: int = 10,
         max_reply_pages: int = 3,
-        max_users_per_period: int = 150,
+        max_users_per_period: int = DEFAULT_SAMPLE_CAP,
         follow_forum_pages: int = 5,
         activity_window_hours: float = 8.0,
         refresh: bool = False,

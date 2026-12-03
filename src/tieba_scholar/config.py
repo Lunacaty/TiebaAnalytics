@@ -6,6 +6,12 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Sampling caps (statistics must never silently drop the tail; exceed -> uniform sample).
+DEFAULT_SAMPLE_CAP = 7000
+# Tieba member-list pagination hard limit (~500 pages * 24 members).
+MAX_MEMBER_SAMPLES = 12000
+MAX_MEMBER_PAGES = 500
+
 
 def load_dotenv(dotenv_path: str | Path = ".env") -> None:
     """Load simple KEY=VALUE pairs from a .env file without overriding existing env vars."""

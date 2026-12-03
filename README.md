@@ -13,12 +13,13 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
 - **离线下钻**：基于已保存快照，对同时关注某关联吧的人群做交叉下钻，无需再次请求网络。
 - **家族亲和与成分距离**：用户手动指定一组吧名作为「圈子范围」；把每个吧表示为其成员「关注吧分布」的向量，计算**受众相似度**（TF-IDF 余弦 / JSD / Bhattacharyya）与**成分距离**（Hellinger / Aitchison / JSD），并用对应分析（CA）降维。支持：
   - **手动指定中心吧**（`--center`），否则自动取距离空间重心最近的吧；
-  - **自定义坐标轴降维**（`--axes A吧,B吧`），直接看各衍生吧相对中心对特定吧的亲近/排斥；
+  - **自定义坐标轴降维**（`--axes A吧,B吧,...`，**支持任意多个维度**），直接看各衍生吧相对中心对特定吧的亲近/排斥；
+  - **非降维默认维度数**（`--dims`，0=按圈子规模自动 `2×吧数`）：每个成员吧只统计排行在前的该数内部成分；
   - **稀有成分剔除**（`--min-share` 默认 2%，`--min-count` 可选），降低噪声与计算量；
   - **离心度（centrifugality）**：到组质心距离（对应生态学 PERMDISP/betadisper 的 beta dispersion），用 `median + k·1.4826·MAD` 稳健阈值判定某吧是否可能不属于该圈子（`--centrifugality-k`）。
     注：稀有成分剔除**无统一学术阈值**；微生物/群落生态常用相对丰度 0.1%–1%（个别 5%），本工具默认 2% 可调；统计上也可用卡方期望频数 ≥5 作为替代准则。
 - **成分发展历史（两种时序）**：
-  - `activity` 模式（**推荐，时间精确**）：按线程/回复/楼中楼的真实 `create_time` 划分日历时间段，只纳入在该时段内发过言的用户——时间保证最可靠，但纯潜水成员不可见；
+  - `activity` 模式（**推荐，时间精确**）：按线程/回复/楼中楼的真实 `create_time` 划分日历时间段，只纳入在该时段内发过言的用户——时间保证最可靠，但纯潜水成员不可见；同一用户的多条发帖/评论按**时间窗口对数加权**（`--activity-window-hours`，默认 8h：`1+log2(每条窗口内条数)`），避免短时刷屏/对骂扭曲成分。
   - `history` 模式（近似）：按成员列表加入顺序（新→旧）分代，覆盖面更全，但时间是「序数分代」而非日历时间。
 - **用户分析**：历史主题帖与回复/楼中楼、关注贴吧、关注/粉丝关系；24×7 作息热力图、Burstiness、TTR 词汇丰富度、关键词、互动与社交资本指标。
 - **AI 辅助（可选）**：兼容 OpenAI / DeepSeek / Qwen / Ollama 等 OpenAI 兼容接口及 Gemini；未配置密钥时自动回退为规则化统计结论。
@@ -87,10 +88,10 @@ tieba-scholar family bangdream --forums "邦多利抗压,邦多利黑泥,丰川�
 tieba-scholar family bangdream --discover 8 --match 邦多利
 # 手动中心 + 指定坐标轴 + 噪声过滤 + 离心度阈值
 tieba-scholar family bangdream --forums "mygo,丰川祥子,千早爱音" --center bangdream \
-  --axes "mygo,丰川祥子" --min-share 0.02 --centrifugality-k 3.0
+  --axes "mygo,丰川祥子,若叶睦" --dims 8 --min-share 0.02 --centrifugality-k 3.0
 
 # 7. 成分发展历史 · activity 模式（真实发帖时间，推荐；时间最精确）
-tieba-scholar activity bangdream --start 2023-01-01 --end 2024-06-30 --segments 6
+tieba-scholar activity bangdream --start 2023-01-01 --end 2024-06-30 --segments 6 --activity-window-hours 8
 
 # 7b. 成分发展历史 · history 模式（按成员加入顺序的序数近似，覆盖更全，需 STOKEN）
 tieba-scholar history bangdream --cohorts 8 --sample 60

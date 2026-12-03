@@ -112,13 +112,16 @@ def build_composition_table(
     """
     forums = list(samples_by_forum.keys())
     counters: dict[str, Counter[str]] = {}
-    valid_members: list[int] = []
+    valid_members: list[float] = []
 
     for forum in forums:
         counter: Counter[str] = Counter()
-        valid = 0
+        valid_weight = 0.0
         for sample in samples_by_forum[forum]:
             if getattr(sample, "privacy_hidden", False):
+                continue
+            weight = float(getattr(sample, "weight", 1.0) or 1.0)
+            if weight <= 0:
                 continue
             qualified = [f for f in sample.followed_forums if f.level >= level_to_valid]
             usable = [
@@ -129,11 +132,11 @@ def build_composition_table(
             ]
             if not usable:
                 continue
-            valid += 1
+            valid_weight += weight
             for ff in usable:
-                counter[ff.fname] += 1
+                counter[ff.fname] += weight
         counters[forum] = counter
-        valid_members.append(valid)
+        valid_members.append(valid_weight)
 
     contexts = sorted({name for counter in counters.values() for name in counter})
     counts = np.zeros((len(forums), len(contexts)), dtype=float)
@@ -157,7 +160,37 @@ def build_composition_table(
         forums=forums,
         contexts=contexts,
         counts=counts,
-        valid_members=np.asarray(valid_members, dtype=int),
+        valid_members=np.asarray(valid_members, dtype=float),
+    )
+
+
+def filter_top_components(
+    table: CompositionTable, k: int, *, priority_forums: Sequence[str] | None = None
+) -> CompositionTable:
+    """Keep at most ``k`` context dimensions per analysis.
+
+    Circle members are prioritized, then the highest-coverage external forums,
+    which keeps the dimension count tied to the circle size without dropping
+    the forums that actually define the circle.
+    """
+    if k <= 0 or k >= len(table.contexts):
+        return table
+    overall = table.counts.sum(axis=0)
+    index = {name: j for j, name in enumerate(table.contexts)}
+    priority = [index[name] for name in (priority_forums or []) if name in index]
+    priority_set = set(priority)
+    rest = sorted(
+        [j for j in range(len(table.contexts)) if j not in priority_set],
+        key=lambda j: (float(overall[j]), table.contexts[j]),
+        reverse=True,
+    )
+    keep = priority + rest
+    keep = sorted(set(keep[:k]))
+    return CompositionTable(
+        forums=table.forums,
+        contexts=[table.contexts[j] for j in keep],
+        counts=table.counts[:, keep],
+        valid_members=table.valid_members,
     )
 
 
@@ -600,6 +633,7 @@ def analyze_affinity(
     cluster_threshold: float = 0.25,
     center_forum: str | None = None,
     axes: Sequence[str] | None = None,
+    top_k_components: int | None = None,
     min_component_share: float = 0.02,
     min_component_count: int = 0,
     centrifugality_k: float = 3.0,
@@ -613,6 +647,10 @@ def analyze_affinity(
     )
     if len(table.forums) < 2:
         raise ValueError("至少需要两个贴吧才能计算亲和度")
+    # Default dimension count scales with circle size (2x forums, capped by data).
+    if top_k_components is None or int(top_k_components) <= 0:
+        top_k_components = max(2, min(len(table.contexts), 2 * len(table.forums)))
+    table = filter_top_components(table, int(top_k_components), priority_forums=table.forums)
 
     pairwise = pairwise_affinity(table, weight=weight)
     aff = affinity_matrix(table, weight=weight)

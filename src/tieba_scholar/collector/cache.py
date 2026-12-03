@@ -27,7 +27,12 @@ from typing import Any
 from ..analytics.history_stats import CohortData
 from ..models import ForumMemberSample, UserProfile
 from ..storage.database import ScholarDatabase
-from .activity_history import ActivityHistoryDataset, ActivityPeriod, ForumActivityHistoryCollector
+from .activity_history import (
+    ActivityHistoryDataset,
+    ActivityPeriod,
+    ForumActivityHistoryCollector,
+    temporal_activity_weight,
+)
 from .forum_collector import ForumCollector
 from .gateway import TiebaGateway
 from .history_collector import ForumHistoryDataset, ForumHistoryCollector
@@ -214,14 +219,17 @@ class CollectionService:
         periods: list[ActivityPeriod],
         sort: str,
         max_users_per_period: int,
+        activity_window_hours: float = 8.0,
     ) -> ActivityHistoryDataset:
         events = self.db.get_activity_events(forum_name, periods[0].start_ts, periods[-1].end_ts)
+        period_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
         for ev in events:
             idx = self._period_index(periods, int(ev["ts"]))
             if idx is None:
                 continue
             key = ev["user_key"]
+            period_ts[idx].setdefault(key, []).append(int(ev["ts"]))
             if key not in stores[idx]:
                 stores[idx][key] = {
                     "user_key": key,
@@ -229,6 +237,10 @@ class CollectionService:
                     "portrait": ev.get("portrait", ""),
                     "user_name": ev.get("user_name", ""),
                 }
+        weights = [
+            {key: temporal_activity_weight(ts, activity_window_hours) for key, ts in bucket.items()}
+            for bucket in period_ts
+        ]
 
         cohorts: list[CohortData] = []
         missing = 0
@@ -266,6 +278,7 @@ class CollectionService:
                     ForumMemberSample(
                         profile=profile, target_forum_level=0,
                         followed_forums=follows, privacy_hidden=hidden,
+                        weight=weights[i].get(key, 1.0),
                     )
                 )
             cohorts.append(
@@ -300,6 +313,7 @@ class CollectionService:
         max_reply_pages: int = 3,
         max_users_per_period: int = 150,
         follow_forum_pages: int = 5,
+        activity_window_hours: float = 8.0,
         refresh: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ActivityHistoryDataset:
@@ -322,6 +336,7 @@ class CollectionService:
                 and (not with_comments or int(row.get("comment_limit", 0) or 0) >= comment_limit)
                 and int(row.get("max_reply_pages", 0) or 0) >= max_reply_pages
                 and int(row.get("follow_forum_pages", 0) or 0) >= follow_forum_pages
+                and abs(float(row.get("weight_window", 0) or 0) - float(activity_window_hours)) < 1e-6
             )
 
         covering = next(
@@ -339,7 +354,9 @@ class CollectionService:
         if covered and int(covering["end_ts"]) >= now - 3600:
             covered = self._age_seconds(covering.get("fetched_at", "")) <= max_age_seconds
         if covered and not refresh:
-            return self._dataset_from_events(forum_name, periods, sort, max_users_per_period)
+            return self._dataset_from_events(
+                forum_name, periods, sort, max_users_per_period, activity_window_hours
+            )
 
         dataset = await ForumActivityHistoryCollector(self.gateway).collect_forum_activity_history(
             forum_name,
@@ -353,6 +370,7 @@ class CollectionService:
             max_reply_pages=max_reply_pages,
             max_users_per_period=max_users_per_period,
             follow_forum_pages=follow_forum_pages,
+            activity_window_hours=activity_window_hours,
         )
         self.db.add_activity_events(forum_name, dataset.events)
         items = [
@@ -372,6 +390,7 @@ class CollectionService:
                 comment_limit=comment_limit,
                 max_reply_pages=max_reply_pages,
                 follow_forum_pages=follow_forum_pages,
+                weight_window=activity_window_hours,
             )
         elif not contiguous:
             dataset.note += " 传入时间段不连续，未登记为连续覆盖区间（下次查询将重新抓取）。"

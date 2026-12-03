@@ -287,7 +287,8 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
 @click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
-@click.option("--axes", default="", help="降维坐标轴，逗号分隔，如 A吧,B吧（看相对中心的亲近/排斥）")
+@click.option("--axes", default="", help="降维坐标轴，逗号分隔，如 A吧,B吧（可任意多个）")
+@click.option("--dims", default=0, type=click.IntRange(min=0), show_default=True, help="非降维时保留的维度数（0=按圈子规模自动：2×吧数）")
 @click.option("--min-share", default=0.02, show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
 @click.option("--min-count", default=0, show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
 @click.option("--centrifugality-k", default=3.0, show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
@@ -307,6 +308,7 @@ def family(
     distance_metric: str,
     manual_center: str,
     axes: str,
+    dims: int,
     min_share: float,
     min_count: int,
     centrifugality_k: float,
@@ -373,6 +375,7 @@ def family(
             distance_metric=distance_metric,
             center_forum=manual_center or None,
             axes=axis_list,
+            top_k_components=(dims if dims > 0 else None),
             min_component_share=max(0.0, float(min_share)),
             min_component_count=max(0, int(min_count)),
             centrifugality_k=float(centrifugality_k),
@@ -545,6 +548,7 @@ def history(
 @click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
 @click.option("--comment-limit", default=10, show_default=True, help="每层最多抓取楼中楼条数")
+@click.option("--activity-window-hours", default=8.0, show_default=True, help="同人多条发言的对数加权时间窗（小时）")
 @click.option("--sample", "max_users_per_period", default=120, show_default=True, help="每段最多分析的用户数")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
@@ -562,6 +566,7 @@ def activity(
     max_threads: int,
     with_comments: bool,
     comment_limit: int,
+    activity_window_hours: float,
     max_users_per_period: int,
     level_valid: int,
     refresh: bool,
@@ -587,6 +592,7 @@ def activity(
                 with_comments=with_comments,
                 comment_limit=comment_limit,
                 max_users_per_period=max_users_per_period,
+                activity_window_hours=activity_window_hours,
                 refresh=refresh,
                 max_age_seconds=max_age_hours * 3600,
             )

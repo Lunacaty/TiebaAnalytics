@@ -19,7 +19,9 @@ Precision vs. coverage
 from __future__ import annotations
 
 import logging
+import math
 import random
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -108,6 +110,22 @@ def build_periods(start_text: str, end_text: str, segments: int) -> list[Activit
         ed = datetime.fromtimestamp(e, tz=CST).strftime(fmt)
         periods.append(ActivityPeriod(label=f"{sd}~{ed}", start_ts=s, end_ts=e))
     return periods
+
+
+def temporal_activity_weight(timestamps: list[int], window_hours: float = 8.0) -> float:
+    """Temporal-dampened activity weight.
+
+    Group a user's posts/comments into fixed wall-clock windows (default 8h) and
+    sum ``1 + log2(count)`` per window. A 100-message argument inside one window
+    thus contributes only ~7.6 instead of 100, while sustained activity across
+    many windows keeps accumulating.
+    """
+    valid = [int(ts) for ts in timestamps if ts and ts > 0]
+    if not valid:
+        return 1.0
+    window = max(1.0, float(window_hours)) * 3600.0
+    buckets = Counter(int(ts // window) for ts in valid)
+    return float(sum(1.0 + math.log2(count) for count in buckets.values() if count > 0))
 
 
 class ForumActivityHistoryCollector:
@@ -318,6 +336,7 @@ class ForumActivityHistoryCollector:
         max_reply_pages: int = 3,
         max_users_per_period: int = 150,
         follow_forum_pages: int = 5,
+        activity_window_hours: float = 8.0,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ActivityHistoryDataset:
         if not periods:
@@ -441,7 +460,7 @@ class ForumActivityHistoryCollector:
         built = 0
         remap: dict[str, UserProfile] = {}
 
-        async def _build(entry: dict[str, Any]) -> ForumMemberSample | None:
+        async def _build(entry: dict[str, Any], weight: float) -> ForumMemberSample | None:
             nonlocal built
             ident: str | int = entry["portrait"] or entry["user_id"] or entry["user_name"]
             profile = UserProfile(
@@ -478,7 +497,18 @@ class ForumActivityHistoryCollector:
                 target_forum_level=0,
                 followed_forums=follows,
                 privacy_hidden=hidden,
+                weight=weight,
             )
+
+        period_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
+        for event in events:
+            idx = self._period_index(periods, int(event["ts"]))
+            if idx is not None:
+                period_ts[idx].setdefault(event["user_key"], []).append(int(event["ts"]))
+        weights = [
+            {key: temporal_activity_weight(ts, activity_window_hours) for key, ts in bucket.items()}
+            for bucket in period_ts
+        ]
 
         for i, period in enumerate(periods):
             entries = sorted(
@@ -488,7 +518,11 @@ class ForumActivityHistoryCollector:
             if len(entries) > max_users_per_period:
                 rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
                 entries = rng.sample(entries, max_users_per_period)
-            samples = await run_bounded(entries, _build, limit=self._concurrency())
+            samples = await run_bounded(
+                entries,
+                lambda entry: _build(entry, weights[i].get(self._entry_key(entry), 1.0)),
+                limit=self._concurrency(),
+            )
             dataset.cohorts.append(
                 CohortData(
                     label=period.label,

@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS activity_coverage (
     comment_limit INTEGER DEFAULT 0,
     max_reply_pages INTEGER DEFAULT 0,
     follow_forum_pages INTEGER DEFAULT 0,
+    weight_window REAL DEFAULT 0,
     fetched_at TEXT NOT NULL
 );
 
@@ -215,6 +216,7 @@ CREATE TABLE IF NOT EXISTS activity_coverage_ranges (
     comment_limit INTEGER DEFAULT 0,
     max_reply_pages INTEGER DEFAULT 0,
     follow_forum_pages INTEGER DEFAULT 0,
+    weight_window REAL DEFAULT 0,
     fetched_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_coverage_ranges ON activity_coverage_ranges(forum_name, sort, start_ts, end_ts);
@@ -300,6 +302,7 @@ class ScholarDatabase:
                 ("comment_limit", "ALTER TABLE activity_coverage ADD COLUMN comment_limit INTEGER DEFAULT 0"),
                 ("max_reply_pages", "ALTER TABLE activity_coverage ADD COLUMN max_reply_pages INTEGER DEFAULT 0"),
                 ("follow_forum_pages", "ALTER TABLE activity_coverage ADD COLUMN follow_forum_pages INTEGER DEFAULT 0"),
+                ("weight_window", "ALTER TABLE activity_coverage ADD COLUMN weight_window REAL DEFAULT 0"),
             ):
                 if column not in columns:
                     conn.execute(ddl)
@@ -1101,13 +1104,14 @@ class ScholarDatabase:
             return dict(row) if row is not None else None
 
     @staticmethod
-    def _coverage_depth(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    def _coverage_depth(row: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
         return (
             int(row.get("max_users", 0) or 0),
             int(row.get("with_comments", 0) or 0),
             int(row.get("comment_limit", 0) or 0),
             int(row.get("max_reply_pages", 0) or 0),
             int(row.get("follow_forum_pages", 0) or 0),
+            round(float(row.get("weight_window", 0) or 0), 6),
         )
 
     def get_activity_ranges(self, forum_name: str, sort: str = "") -> list[dict[str, Any]]:
@@ -1136,20 +1140,22 @@ class ScholarDatabase:
         comment_limit: int = 0,
         max_reply_pages: int = 0,
         follow_forum_pages: int = 0,
+        weight_window: float = 0.0,
     ) -> None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             values = (
                 forum_name, sort, start_ts, end_ts, int(max_users or 0),
                 int(with_comments or 0), int(comment_limit or 0),
-                int(max_reply_pages or 0), int(follow_forum_pages or 0), utc_now_iso(),
+                int(max_reply_pages or 0), int(follow_forum_pages or 0),
+                float(weight_window or 0), utc_now_iso(),
             )
             conn.execute(
                 """
                 INSERT INTO activity_coverage_ranges
                     (forum_name, sort, start_ts, end_ts, max_users, with_comments,
-                     comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     comment_limit, max_reply_pages, follow_forum_pages, weight_window, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
@@ -1182,13 +1188,13 @@ class ScholarDatabase:
                     """
                     INSERT INTO activity_coverage_ranges
                         (forum_name, sort, start_ts, end_ts, max_users, with_comments,
-                         comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         comment_limit, max_reply_pages, follow_forum_pages, weight_window, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         forum_name, sort, row["start_ts"], row["end_ts"], row["max_users"],
                         row["with_comments"], row["comment_limit"], row["max_reply_pages"],
-                        row["follow_forum_pages"], row["fetched_at"],
+                        row["follow_forum_pages"], row.get("weight_window", 0), row["fetched_at"],
                     ),
                 )
             # Keep the legacy single-row table as a convenience envelope for the
@@ -1202,8 +1208,8 @@ class ScholarDatabase:
                     """
                     INSERT INTO activity_coverage
                         (forum_name, sort, coverage_start_ts, coverage_end_ts, max_users,
-                         with_comments, comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         with_comments, comment_limit, max_reply_pages, follow_forum_pages, weight_window, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(forum_name) DO UPDATE SET
                         sort = excluded.sort,
                         coverage_start_ts = excluded.coverage_start_ts,
@@ -1213,12 +1219,13 @@ class ScholarDatabase:
                         comment_limit = excluded.comment_limit,
                         max_reply_pages = excluded.max_reply_pages,
                         follow_forum_pages = excluded.follow_forum_pages,
+                        weight_window = excluded.weight_window,
                         fetched_at = excluded.fetched_at
                     """,
                     (
                         forum_name, sort, chosen["start_ts"], chosen["end_ts"], chosen["max_users"],
                         chosen["with_comments"], chosen["comment_limit"], chosen["max_reply_pages"],
-                        chosen["follow_forum_pages"], chosen["fetched_at"],
+                        chosen["follow_forum_pages"], chosen.get("weight_window", 0), chosen["fetched_at"],
                     ),
                 )
 

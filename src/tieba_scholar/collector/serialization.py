@@ -34,6 +34,7 @@ def sample_to_dict(sample: ForumMemberSample) -> dict[str, Any]:
         "profile": profile_to_dict(sample.profile),
         "target_forum_level": sample.target_forum_level,
         "privacy_hidden": sample.privacy_hidden,
+        "weight": sample.weight,
         "followed_forums": [follow_to_dict(f) for f in sample.followed_forums],
     }
 
@@ -44,4 +45,5 @@ def sample_from_dict(data: dict[str, Any]) -> ForumMemberSample:
         target_forum_level=int(data.get("target_forum_level", 0) or 0),
         followed_forums=[follow_from_dict(f) for f in data.get("followed_forums", [])],
         privacy_hidden=bool(data.get("privacy_hidden", False)),
+        weight=float(data.get("weight", 1.0) or 1.0),
     )

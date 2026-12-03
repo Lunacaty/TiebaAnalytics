@@ -122,6 +122,28 @@ class TestAffinity(unittest.TestCase):
         self.assertEqual(len(report.axis_coordinates["A"]), 2)
         self.assertEqual(len(report.center_axis), 2)
 
+    def test_multi_axis_projection(self) -> None:
+        report = analyze_affinity(_dataset(), level_to_valid=1, axes=["X", "Y", "Z"])
+        self.assertEqual(report.axes, ["X", "Y", "Z"])
+        self.assertEqual(len(report.axis_coordinates["A"]), 3)
+
+    def test_default_dimension_filter_scales_with_circle(self) -> None:
+        from tieba_scholar.analytics.affinity import filter_top_components
+
+        table = build_composition_table(_dataset(), level_to_valid=1)
+        filtered = filter_top_components(table, 3, priority_forums=table.forums)
+        self.assertLessEqual(len(filtered.contexts), 3)
+
+    def test_weighted_composition(self) -> None:
+        heavy = _sample(1, {"X": 8, "Y": 8})
+        heavy.weight = 5.0
+        light = _sample(2, {"X": 8, "Y": 8})
+        light.weight = 1.0
+        table = build_composition_table({"A": [heavy, light]}, level_to_valid=1)
+        jx = table.contexts.index("X")
+        self.assertAlmostEqual(float(table.counts[0, jx]), 6.0)  # 5 + 1 weights
+        self.assertAlmostEqual(float(table.valid_members[0]), 6.0)
+
     def test_centrifugality_flags_far_forum(self) -> None:
         report = analyze_affinity(_dataset(), level_to_valid=1, centrifugality_k=1.5)
         rows = {r.forum: r for r in report.centrifugality}

@@ -154,5 +154,21 @@ class TestOllamaDefault(unittest.TestCase):
                     os.environ[k] = v
 
 
+class TestTemporalWeight(unittest.TestCase):
+    def test_burst_damped_vs_spread(self) -> None:
+        from tieba_scholar.collector.activity_history import temporal_activity_weight
+
+        base = 1_700_000_000
+        window = 8 * 3600
+        aligned = (base // window) * window + 100  # safely inside one window
+        burst = [aligned + i for i in range(100)]  # 100 posts in seconds
+        spread = [aligned + i * window for i in range(100)]  # one per 8h window
+        w_burst = temporal_activity_weight(burst, window_hours=8)
+        w_spread = temporal_activity_weight(spread, window_hours=8)
+        self.assertLess(w_burst, 10.0)          # logarithmically damped
+        self.assertGreater(w_spread, w_burst)   # sustained activity weighs more
+        self.assertAlmostEqual(w_burst, 1 + 6.643856, places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

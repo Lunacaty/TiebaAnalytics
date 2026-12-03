@@ -181,6 +181,8 @@ class ForumMemberSample:
     target_forum_level: int
     followed_forums: list[FollowForumRecord] = field(default_factory=list)
     privacy_hidden: bool = False
+    # Contribution weight (e.g. temporal-dampened activity count). 1.0 = one unit.
+    weight: float = 1.0
 
 
 @dataclass(slots=True)

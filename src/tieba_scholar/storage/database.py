@@ -305,34 +305,55 @@ class ScholarDatabase:
             "SELECT rowid, nick_name, user_name, sign FROM users WHERE user_key = ?", (user_key,)
         ).fetchone()
         if row is not None:
+            # A reused base rowid could collide with a stale FTS row.
+            conn.execute("DELETE FROM users_fts WHERE rowid = ?", (row["rowid"],))
             conn.execute(
                 "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
                 (row["rowid"], user_key, row["nick_name"], row["user_name"], row["sign"]),
+            )
+
+    def _fts_refresh_users(self, conn: sqlite3.Connection, user_keys: list[str]) -> None:
+        """Batch refresh for many users (used by snapshot writes)."""
+        if not self._fts_enabled or not user_keys:
+            return
+        keys = list(dict.fromkeys(user_keys))
+        for start in range(0, len(keys), 500):
+            chunk = keys[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM users_fts WHERE user_key IN ({placeholders})", chunk)
+            rows = conn.execute(
+                f"SELECT rowid, user_key, nick_name, user_name, sign FROM users "
+                f"WHERE user_key IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                conn.execute("DELETE FROM users_fts WHERE rowid = ?", (r["rowid"],))
+            conn.executemany(
+                "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
+                [(r["rowid"], r["user_key"], r["nick_name"], r["user_name"], r["sign"]) for r in rows],
             )
 
     def _fts_refresh_contents(self, conn: sqlite3.Connection, user_key: str) -> None:
         if not self._fts_enabled:
             return
         conn.execute("DELETE FROM user_threads_fts WHERE user_key = ?", (user_key,))
-        conn.executemany(
-            "INSERT INTO user_threads_fts(rowid, user_key, tid, fname, title, text) VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (r["rowid"], user_key, r["tid"], r["fname"], r["title"], r["text"])
-                for r in conn.execute(
-                    "SELECT rowid, tid, fname, title, text FROM user_threads WHERE user_key = ?", (user_key,)
-                ).fetchall()
-            ],
-        )
+        for r in conn.execute(
+            "SELECT rowid, tid, fname, title, text FROM user_threads WHERE user_key = ?", (user_key,)
+        ).fetchall():
+            conn.execute("DELETE FROM user_threads_fts WHERE rowid = ?", (r["rowid"],))
+            conn.execute(
+                "INSERT INTO user_threads_fts(rowid, user_key, tid, fname, title, text) VALUES (?, ?, ?, ?, ?, ?)",
+                (r["rowid"], user_key, r["tid"], r["fname"], r["title"], r["text"]),
+            )
         conn.execute("DELETE FROM user_posts_fts WHERE user_key = ?", (user_key,))
-        conn.executemany(
-            "INSERT INTO user_posts_fts(rowid, user_key, pid, fname, thread_title, text) VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (r["rowid"], user_key, r["pid"], r["fname"], r["thread_title"], r["text"])
-                for r in conn.execute(
-                    "SELECT rowid, pid, fname, thread_title, text FROM user_posts WHERE user_key = ?", (user_key,)
-                ).fetchall()
-            ],
-        )
+        for r in conn.execute(
+            "SELECT rowid, pid, fname, thread_title, text FROM user_posts WHERE user_key = ?", (user_key,)
+        ).fetchall():
+            conn.execute("DELETE FROM user_posts_fts WHERE rowid = ?", (r["rowid"],))
+            conn.execute(
+                "INSERT INTO user_posts_fts(rowid, user_key, pid, fname, thread_title, text) VALUES (?, ?, ?, ?, ?, ?)",
+                (r["rowid"], user_key, r["pid"], r["fname"], r["thread_title"], r["text"]),
+            )
 
     def upsert_user(self, profile: UserProfile) -> None:
         with self._connect() as conn:
@@ -422,7 +443,6 @@ class ScholarDatabase:
             for sample in samples:
                 self._upsert_user_cur(conn, sample.profile)
                 ukey = sample.profile.canonical_key
-                self._fts_refresh_user(conn, ukey)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO snapshot_members (
@@ -440,6 +460,7 @@ class ScholarDatabase:
                         """,
                         (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                     )
+            self._fts_refresh_users(conn, [s.profile.canonical_key for s in samples])
 
     def load_forum_snapshot(
         self, snapshot_id: str
@@ -1428,6 +1449,19 @@ class ScholarDatabase:
         if ";" in text:
             raise ValueError("只允许单条只读语句")
         if lowered.startswith("pragma"):
+            allowed = (
+                "pragma table_info",
+                "pragma table_xinfo",
+                "pragma index_info",
+                "pragma index_list",
+                "pragma database_list",
+                "pragma page_count",
+                "pragma page_size",
+                "pragma user_version",
+                "pragma schema_version",
+            )
+            if "=" in text or not any(lowered.startswith(prefix) for prefix in allowed):
+                raise ValueError("仅允许只读 PRAGMA（table_info / index_list / database_list 等）")
             with self._connect() as conn:
                 rows = conn.execute(text).fetchall()
                 return [dict(r) for r in rows][: int(limit)]

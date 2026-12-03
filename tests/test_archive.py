@@ -29,6 +29,7 @@ def _user(uid: int, name: str, nick: str, gender: str, ip: str, post: int) -> Us
         age=5.0,
         ip_location=ip,
         post_num=post,
+        sign="计算社会科学研究",
     )
 
 
@@ -153,10 +154,15 @@ class TestArchive(unittest.TestCase):
     def test_readonly_sql(self) -> None:
         rows = self.db.run_readonly_query("SELECT forum_name FROM forum_snapshots")
         self.assertEqual(rows[0]["forum_name"], "显卡")
+        self.assertTrue(self.db.run_readonly_query("PRAGMA table_info(users)"))
         with self.assertRaises(ValueError):
             self.db.run_readonly_query("DELETE FROM users")
         with self.assertRaises(ValueError):
             self.db.run_readonly_query("SELECT 1; DROP TABLE users")
+        with self.assertRaises(ValueError):
+            self.db.run_readonly_query("PRAGMA writable_schema=1")
+        with self.assertRaises(ValueError):
+            self.db.run_readonly_query("PRAGMA journal_mode=DELETE")
 
     def test_delete_user(self) -> None:
         self.assertTrue(self.db.delete_user("tb.1.u1"))
@@ -176,6 +182,8 @@ class TestArchive(unittest.TestCase):
         self.assertTrue(any(p["pid"] == 10 for p in posts))
         threads = self.db.search_content("threads", "测试主题")
         self.assertTrue(any(t["tid"] == 1 for t in threads))
+        users = self.db.search_content("users", "计算社会")
+        self.assertTrue(any(u["user_key"] == "tb.1.u1" for u in users))
         self.assertGreaterEqual(self.db.count_content("posts", "回复测试"), 1)
 
     def test_like_fallback_short_keyword(self) -> None:

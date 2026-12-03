@@ -311,6 +311,7 @@ class ForumActivityHistoryCollector:
         )
         if start_page is None:
             if total_page > max_pages:
+                dataset.truncated = True
                 dataset.note += (
                     f" 未能在 {max_pages} 页内定位到该时间段（全吧共 {total_page} 页），"
                     "可能需增大 --max-pages；结果为空。"

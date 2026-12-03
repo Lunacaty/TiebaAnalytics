@@ -128,11 +128,12 @@ class AppConfig:
         provider = _env_str("LLM_PROVIDER", "openai_compatible")
         base_url = _env_str("LLM_BASE_URL", "")
         if not base_url:
-            base_url = (
-                "https://generativelanguage.googleapis.com/v1beta"
-                if provider == "gemini"
-                else "https://api.openai.com/v1"
-            )
+            if provider == "gemini":
+                base_url = "https://generativelanguage.googleapis.com/v1beta"
+            elif provider == "ollama":
+                base_url = "http://localhost:11434/v1"
+            else:
+                base_url = "https://api.openai.com/v1"
         return cls(
             tieba=TiebaConfig(
                 bduss=bduss,

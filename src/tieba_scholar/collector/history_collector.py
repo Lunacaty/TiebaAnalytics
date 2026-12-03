@@ -253,7 +253,7 @@ class ForumHistoryCollector:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("history follow fetch failed for %s: %s", ident, exc)
-                follows, hidden = [], True
+                follows, hidden = [], False  # network failure != privacy hidden
             profile.follow_forums_hidden = hidden
 
             done += 1

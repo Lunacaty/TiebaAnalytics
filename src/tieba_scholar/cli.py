@@ -211,7 +211,7 @@ def user(
         slug = _safe_name(dataset.profile.user_id or dataset.profile.canonical_key, "user")[:24]
         html_path = generate_user_html_report(report, target_dir / f"user_{slug}.html", ai_res)
         md_path = generate_user_markdown_report(report, target_dir / f"user_{slug}.md", ai_res)
-        console.print(f"[bold cyan]用户:[/bold cyan] {dataset.profile.display_name} | 关注吧: {report.followed_forum_count} | 主题帖: {report.total_collected_threads} | 回复: {report.total_collected_posts}")
+        console.print(f"[bold cyan]用户:[/bold cyan] {escape(str(dataset.profile.display_name))} | 关注吧: {report.followed_forum_count} | 主题帖: {report.total_collected_threads} | 回复: {report.total_collected_posts}")
         if ai_res:
             console.print(f"[bold magenta]AI 摘要:[/bold magenta] {ai_res.get('executive_summary', '')}")
         console.print(f"[green]报告输出:[/green] {html_path} | {md_path}")
@@ -233,7 +233,7 @@ def compare(cfg: AppConfig, snapshot_a: str, snapshot_b: str) -> None:
         raise click.ClickException(str(exc)) from exc
     comp = compare_forum_snapshots(rep_a, rep_b)
     console.print(
-        f"[bold]{comp.forum_a}[/bold] (N={comp.n_a}) vs [bold]{comp.forum_b}[/bold] (N={comp.n_b}) | "
+        f"[bold]{escape(str(comp.forum_a))}[/bold] (N={comp.n_a}) vs [bold]{escape(str(comp.forum_b))}[/bold] (N={comp.n_b}) | "
         f"Cosine={comp.cosine_similarity:.3f} | JSD={comp.jensen_shannon_divergence:.3f} bits"
     )
     table = Table(title="统计显著差异伴生吧 (BH-FDR)")
@@ -246,7 +246,7 @@ def compare(cfg: AppConfig, snapshot_a: str, snapshot_b: str) -> None:
     table.add_column("显著")
     for item in comp.items[:20]:
         table.add_row(
-            item.fname,
+            escape(str(item.fname)),
             f"{item.rate_a:.1%}",
             f"{item.rate_b:.1%}",
             f"{item.diff_pp:+.1f}",
@@ -340,7 +340,7 @@ def family(
             center_samples = await _collect(center_forum)
             samples_by_forum = {center_forum: center_samples}
 
-            if discover_n and len(names) == 1:
+            if discover_n:
                 counter: Counter[str] = Counter()
                 for s in center_samples:
                     if s.privacy_hidden:
@@ -351,7 +351,8 @@ def family(
                 candidates = [n for n, _ in counter.most_common()]
                 if match:
                     candidates = [n for n in candidates if match in n]
-                names += candidates[:discover_n]
+                extra = [n for n in candidates if n not in names]
+                names += extra[:discover_n]
 
             others = names[1:]
             if others:
@@ -494,16 +495,16 @@ def history(
             note=dataset.note,
         )
 
-        console.print(f"[bold]{forum_name}吧[/bold] 成员页数={dataset.total_pages} 列表成员≈{dataset.total_members_listed} 截断={dataset.truncated}")
+        console.print(f"[bold]{escape(str(forum_name))}吧[/bold] 成员页数={dataset.total_pages} 列表成员≈{dataset.total_members_listed} 截断={dataset.truncated}")
         console.print(f"[yellow]说明:[/yellow] {dataset.note}")
 
         table = Table(title="成分发展历史（各批次 Top 关联吧覆盖率）")
         table.add_column("批次")
         table.add_column("成员数", justify="right")
         for ctx in report.contexts[:8]:
-            table.add_column(ctx, justify="right")
+            table.add_column(escape(str(ctx)), justify="right")
         for i, label in enumerate(report.cohort_labels):
-            row = [label, str(report.cohort_member_counts[i])]
+            row = [escape(str(label)), str(report.cohort_member_counts[i])]
             row += [f"{report.timeline[i][j] * 100:.1f}%" for j in range(min(8, len(report.contexts)))]
             table.add_row(*row)
         console.print(table)
@@ -512,7 +513,7 @@ def history(
         drift_table.add_column("批次区间")
         drift_table.add_column("JSD", justify="right")
         for i, value in enumerate(report.drift):
-            drift_table.add_row(f"{report.cohort_labels[i]} → {report.cohort_labels[i + 1]}", f"{value:.4f}")
+            drift_table.add_row(f"{escape(str(report.cohort_labels[i]))} → {escape(str(report.cohort_labels[i + 1]))}", f"{value:.4f}")
         console.print(drift_table)
 
         if report.rising:
@@ -597,7 +598,7 @@ def activity(
         )
 
         console.print(
-            f"[bold]{forum_name}吧[/bold] 时间段={len(dataset.periods)} 扫描线程={dataset.threads_scanned} "
+            f"[bold]{escape(str(forum_name))}吧[/bold] 时间段={len(dataset.periods)} 扫描线程={dataset.threads_scanned} "
             f"扫描楼层={dataset.posts_scanned} 截断={dataset.truncated} 排序={dataset.sort}"
         )
         console.print(f"[yellow]说明:[/yellow] {dataset.note}")
@@ -606,9 +607,9 @@ def activity(
         table.add_column("时间段")
         table.add_column("活跃用户", justify="right")
         for ctx in report.contexts[:8]:
-            table.add_column(ctx, justify="right")
+            table.add_column(escape(str(ctx)), justify="right")
         for i, label in enumerate(report.cohort_labels):
-            row = [label, str(report.cohort_member_counts[i])]
+            row = [escape(str(label)), str(report.cohort_member_counts[i])]
             row += [f"{report.timeline[i][j] * 100:.1f}%" for j in range(min(8, len(report.contexts)))]
             table.add_row(*row)
         console.print(table)
@@ -617,7 +618,7 @@ def activity(
         drift_table.add_column("时间段区间")
         drift_table.add_column("JSD", justify="right")
         for i, value in enumerate(report.drift):
-            drift_table.add_row(f"{report.cohort_labels[i]} → {report.cohort_labels[i + 1]}", f"{value:.4f}")
+            drift_table.add_row(f"{escape(str(report.cohort_labels[i]))} → {escape(str(report.cohort_labels[i + 1]))}", f"{value:.4f}")
         console.print(drift_table)
 
         if report.rising:
@@ -726,7 +727,7 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
         console.print_json(data=detail)
         return
     profile = detail["profile"]
-    console.print(f"[bold]{profile['display_name']}[/bold]  用户ID={profile['user_id']}  user_key={profile['user_key']}")
+    console.print(f"[bold]{escape(str(profile['display_name']))}[/bold]  用户ID={profile['user_id']}  user_key={profile['user_key']}")
     console.print(f"性别={profile['gender']} 吧龄={profile['age']} IP={profile['ip_location'] or '未知'} 建档={profile['fetched_at']}")
     console.print(f"统计: {detail['counts']}")
     _print_rows(detail["top_followed_forums"], [("fname", "关注吧"), ("level", "等级"), ("exp", "经验")], "Top 关注吧")
@@ -807,7 +808,7 @@ def db_snapshot(cfg: AppConfig, snapshot_id: str, as_json: bool) -> None:
         console.print_json(data=detail)
         return
     snap = detail["snapshot"]
-    console.print(f"[bold]{snap['forum_name']}吧[/bold] 快照 {snap['snapshot_id']} 策略={snap['sampling_strategy']} 时间={snap['created_at']}")
+    console.print(f"[bold]{escape(str(snap['forum_name']))}吧[/bold] 快照 {snap['snapshot_id']} 策略={snap['sampling_strategy']} 时间={snap['created_at']}")
     console.print(f"成员 {detail['member_count']}（隐私隐藏 {detail['hidden_members']}）")
     _print_rows(detail["top_followed_forums"], [("fname", "关联吧"), ("users", "重合人数"), ("max_level", "最高等级")], "Top 关联吧")
 
@@ -887,7 +888,7 @@ def db_sql(cfg: AppConfig, sql: str, limit: int) -> None:
     for key in rows[0]:
         table.add_column(str(key))
     for row in rows:
-        table.add_row(*["" if row.get(k) is None else str(row.get(k)) for k in rows[0]])
+        table.add_row(*["" if row.get(k) is None else escape(str(row.get(k))) for k in rows[0]])
     console.print(table)
 
 

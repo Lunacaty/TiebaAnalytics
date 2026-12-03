@@ -18,6 +18,8 @@ from ..analytics.user_stats import UserAnalyticsReport
 
 def _pick_cjk_font() -> str:
     available = {f.name for f in font_manager.fontManager.ttflist}
+    # Exact names first, then substring prefixes (e.g. TTC families registered as
+    # "Noto Sans CJK JP" / "Source Han Sans SC").
     for name in (
         "Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC",
         "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei",
@@ -25,6 +27,10 @@ def _pick_cjk_font() -> str:
     ):
         if name in available:
             return name
+    for prefix in ("Noto Sans CJK", "Source Han Sans", "Noto Sans SC", "Noto Serif CJK", "WenQuanYi"):
+        for name in available:
+            if prefix in name:
+                return name
     return "DejaVu Sans"
 
 

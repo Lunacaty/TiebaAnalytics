@@ -1,0 +1,158 @@
+"""Regression tests for the second audit round (cache/snapshot/coverage)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from tieba_scholar.ai.llm_client import _extract_json_block
+from tieba_scholar.analytics.history_stats import CohortData, analyze_history
+from tieba_scholar.collector.activity_history import ActivityPeriod
+from tieba_scholar.collector.cache import CollectionService
+from tieba_scholar.config import AppConfig
+from tieba_scholar.models import (
+    FollowForumRecord,
+    ForumMemberSample,
+    ForumSnapshotMeta,
+    UserProfile,
+)
+from tieba_scholar.storage.database import ScholarDatabase
+
+
+def _profile(key: str, *, hidden: bool = False) -> UserProfile:
+    return UserProfile(
+        user_id=int(key.split("u")[-1]) if key.split("u")[-1].isdigit() else 1,
+        portrait=key,
+        user_name=key,
+        follow_forums_hidden=hidden,
+    )
+
+
+class TestDatabaseAudit2(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = ScholarDatabase(Path(self._tmp.name) / "a.db")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_hidden_state_not_sticky(self) -> None:
+        p = _profile("tb.1.u7", hidden=True)
+        self.db.save_profile_and_follows(p, [])
+        p.follow_forums_hidden = False
+        self.db.save_profile_and_follows(p, [FollowForumRecord(user_key=p.canonical_key, fname="X", level=5)])
+        loaded = self.db.load_profile_and_follows(p.canonical_key)
+        self.assertIsNotNone(loaded)
+        _, follows = loaded
+        self.assertFalse(loaded[0].follow_forums_hidden)
+        self.assertEqual(len(follows), 1)
+
+    def test_coverage_ranges_disjoint_preserved(self) -> None:
+        self.db.set_activity_coverage("F", "create", 1000, 2000, 50)
+        self.db.set_activity_coverage("F", "create", 3000, 4000, 50)
+        ranges = self.db.get_activity_ranges("F", "create")
+        self.assertEqual(len(ranges), 2)  # disjoint retained
+
+        # Adjacent (2001..2999) should merge all three into one interval.
+        self.db.set_activity_coverage("F", "create", 2001, 2999, 50)
+        ranges = self.db.get_activity_ranges("F", "create")
+        self.assertEqual(len(ranges), 1)
+        self.assertEqual((ranges[0]["start_ts"], ranges[0]["end_ts"]), (1000, 4000))
+
+    def test_snapshot_follows_are_immutable(self) -> None:
+        p = _profile("tb.1.u9")
+        meta = ForumSnapshotMeta(
+            snapshot_id="snap_imm", forum_name="A", sampling_strategy="member_list",
+            level_to_valid=4, total_sampled_users=1, valid_users=1,
+        )
+        sample = ForumMemberSample(
+            profile=p, target_forum_level=6,
+            followed_forums=[FollowForumRecord(user_key=p.canonical_key, fname="X", level=6)],
+        )
+        self.db.save_forum_snapshot(meta, [sample])
+        # Later a new collection adds Y for the same user.
+        self.db.save_profile_and_follows(p, [FollowForumRecord(user_key=p.canonical_key, fname="Y", level=7)])
+        _, loaded = self.db.load_forum_snapshot("snap_imm")
+        names = {f.fname for f in loaded[0].followed_forums}
+        self.assertEqual(names, {"X"})  # snapshot stays immutable
+
+    def test_snapshot_detail_filters_privacy_and_level(self) -> None:
+        p_hidden = _profile("tb.1.u11", hidden=True)
+        p_low = _profile("tb.1.u12")
+        meta = ForumSnapshotMeta(
+            snapshot_id="snap_f", forum_name="A", sampling_strategy="member_list",
+            level_to_valid=5, total_sampled_users=2, valid_users=2,
+        )
+        samples = [
+            ForumMemberSample(profile=p_hidden, target_forum_level=6, privacy_hidden=True,
+                              followed_forums=[FollowForumRecord(user_key=p_hidden.canonical_key, fname="Hidden", level=9)]),
+            ForumMemberSample(profile=p_low, target_forum_level=6, privacy_hidden=False,
+                              followed_forums=[FollowForumRecord(user_key=p_low.canonical_key, fname="Low", level=2)]),
+        ]
+        self.db.save_forum_snapshot(meta, samples)
+        detail = self.db.get_snapshot_detail("snap_f")
+        names = {r["fname"] for r in detail["top_followed_forums"]}
+        self.assertNotIn("Hidden", names)
+        self.assertNotIn("Low", names)
+
+
+class TestEventRemap(unittest.TestCase):
+    def test_event_with_resolved_key_loads_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "e.db")
+            p = _profile("tb.1.resolved")
+            db.save_profile_and_follows(p, [FollowForumRecord(user_key=p.canonical_key, fname="X", level=6)])
+            # Event carries the resolved user_key but an empty portrait.
+            db.add_activity_events(
+                "F",
+                [{"user_key": "tb.1.resolved", "user_id": 42, "portrait": "", "user_name": "", "ts": 1700000000, "kind": "post"}],
+            )
+            service = CollectionService(db, gateway=None)  # type: ignore[arg-type]
+            ds = service._dataset_from_events("F", [ActivityPeriod("P", 1600000000, 1800000000)], "create", 50)
+            samples = ds.cohorts[0].samples
+            self.assertEqual(len(samples), 1)
+            self.assertFalse(samples[0].privacy_hidden)
+            self.assertEqual({f.fname for f in samples[0].followed_forums}, {"X"})
+
+
+class TestHistoryZeroAndJson(unittest.TestCase):
+    def test_empty_cohort_similarity_zero(self) -> None:
+        normal = CohortData(
+            label="正常", member_count=2,
+            samples=[
+                ForumMemberSample(profile=_profile("tb.1.u1"), target_forum_level=5,
+                                  followed_forums=[FollowForumRecord(user_key="tb.1.u1", fname="X", level=5)]),
+                ForumMemberSample(profile=_profile("tb.1.u2"), target_forum_level=5,
+                                  followed_forums=[FollowForumRecord(user_key="tb.1.u2", fname="X", level=5)]),
+            ],
+        )
+        empty = CohortData(label="空", member_count=0, samples=[])
+        report = analyze_history([normal, empty], forum_name="F", level_to_valid=1)
+        self.assertEqual(report.similarity_to_overall[1], 0.0)
+
+    def test_extract_json_multiple_fences(self) -> None:
+        text = '```json\n{bad json}\n```\n```json\n{"ok": 1}\n```'
+        self.assertEqual(_extract_json_block(text), {"ok": 1})
+
+
+class TestOllamaDefault(unittest.TestCase):
+    def test_ollama_local_base(self) -> None:
+        import os
+        old = {k: os.environ.get(k) for k in ("LLM_PROVIDER", "LLM_BASE_URL")}
+        try:
+            os.environ["LLM_PROVIDER"] = "ollama"
+            os.environ.pop("LLM_BASE_URL", None)
+            cfg = AppConfig.from_env(dotenv_path="__none__")
+            self.assertIn("localhost", cfg.llm.base_url)
+            self.assertTrue(cfg.llm.is_configured)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -181,9 +181,13 @@ class CollectionService:
             max_pages=max_pages,
             follow_forum_pages=follow_forum_pages,
         )
-        for cohort in dataset.cohorts:
-            for sample in cohort.samples:
-                self.db.save_profile_and_follows(sample.profile, sample.followed_forums)
+        self.db.save_profiles_and_follows_batch(
+            [
+                (sample.profile, sample.followed_forums)
+                for cohort in dataset.cohorts
+                for sample in cohort.samples
+            ]
+        )
         self.db.put_cache(
             key,
             "member_history",
@@ -220,6 +224,7 @@ class CollectionService:
             key = ev["user_key"]
             if key not in stores[idx]:
                 stores[idx][key] = {
+                    "user_key": key,
                     "user_id": int(ev.get("user_id", 0) or 0),
                     "portrait": ev.get("portrait", ""),
                     "user_name": ev.get("user_name", ""),
@@ -232,18 +237,20 @@ class CollectionService:
                 stores[i].values(),
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
             )
-            if len(entries) > max_users_per_period:
+            loaded_map = {
+                entry["user_key"]: self.db.load_profile_and_follows(entry["user_key"]) for entry in entries
+            }
+            archived = [e for e in entries if loaded_map[e["user_key"]] is not None]
+            pool = archived or entries  # prefer users whose profiles were archived
+            if len(pool) > max_users_per_period:
                 rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
-                entries = rng.sample(entries, max_users_per_period)
+                pool = rng.sample(pool, max_users_per_period)
             samples: list[ForumMemberSample] = []
-            for entry in entries:
-                key = entry["portrait"] or (
-                    f"uid:{entry['user_id']}" if entry["user_id"]
-                    else (f"un:{entry['user_name']}" if entry["user_name"] else "")
-                )
+            for entry in pool:
+                key = entry["user_key"]
                 if not key:
                     continue
-                loaded = self.db.load_profile_and_follows(key)
+                loaded = loaded_map.get(key)
                 if loaded is not None:
                     profile, follows = loaded
                     hidden = profile.follow_forums_hidden
@@ -306,26 +313,31 @@ class CollectionService:
         contiguous = all(
             periods[i].start_ts <= periods[i - 1].end_ts + 1 for i in range(1, len(periods))
         )
-        coverage = self.db.get_activity_coverage(forum_name)
-        covered_upto = int(coverage.get("coverage_end_ts", 0) or 0) if coverage else 0
-        depth_ok = (
-            coverage is not None
-            and coverage.get("sort") == sort
-            and int(coverage.get("max_users", 0) or 0) >= max_users_per_period
-            and (not with_comments or int(coverage.get("with_comments", 0) or 0) >= 1)
-            and (not with_comments or int(coverage.get("comment_limit", 0) or 0) >= comment_limit)
-            and int(coverage.get("max_reply_pages", 0) or 0) >= max_reply_pages
-            and int(coverage.get("follow_forum_pages", 0) or 0) >= follow_forum_pages
+        ranges = self.db.get_activity_ranges(forum_name, sort)
+
+        def _depth_ok(row: dict[str, Any]) -> bool:
+            return (
+                int(row.get("max_users", 0) or 0) >= max_users_per_period
+                and (not with_comments or int(row.get("with_comments", 0) or 0) >= 1)
+                and (not with_comments or int(row.get("comment_limit", 0) or 0) >= comment_limit)
+                and int(row.get("max_reply_pages", 0) or 0) >= max_reply_pages
+                and int(row.get("follow_forum_pages", 0) or 0) >= follow_forum_pages
+            )
+
+        covering = next(
+            (
+                r for r in ranges
+                if _depth_ok(r)
+                and int(r["start_ts"]) <= start_ts
+                and int(r["end_ts"]) >= effective_end
+            ),
+            None,
         )
-        covered = (
-            depth_ok
-            and int(coverage.get("coverage_start_ts", 0)) <= start_ts
-            and covered_upto >= effective_end
-        )
+        covered = covering is not None
         # A window whose coverage reaches the present is only valid while fresh;
         # historical windows can be reused indefinitely.
-        if covered and covered_upto >= now - 3600:
-            covered = self._age_seconds(coverage.get("fetched_at", "")) <= max_age_seconds
+        if covered and int(covering["end_ts"]) >= now - 3600:
+            covered = self._age_seconds(covering.get("fetched_at", "")) <= max_age_seconds
         if covered and not refresh:
             return self._dataset_from_events(forum_name, periods, sort, max_users_per_period)
 
@@ -343,9 +355,12 @@ class CollectionService:
             follow_forum_pages=follow_forum_pages,
         )
         self.db.add_activity_events(forum_name, dataset.events)
-        for cohort in dataset.cohorts:
-            for sample in cohort.samples:
-                self.db.save_profile_and_follows(sample.profile, sample.followed_forums)
+        items = [
+            (sample.profile, sample.followed_forums)
+            for cohort in dataset.cohorts
+            for sample in cohort.samples
+        ]
+        self.db.save_profiles_and_follows_batch(items)
         if not dataset.truncated and contiguous and effective_end >= start_ts:
             self.db.set_activity_coverage(
                 forum_name,

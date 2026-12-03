@@ -72,6 +72,20 @@ CREATE TABLE IF NOT EXISTS snapshot_members (
     FOREIGN KEY (user_key) REFERENCES users(user_key) ON DELETE CASCADE
 );
 
+-- Snapshot-scoped follow records so historical snapshots stay immutable even
+-- when the same user is re-collected later.
+CREATE TABLE IF NOT EXISTS snapshot_member_follows (
+    snapshot_id TEXT NOT NULL,
+    user_key TEXT NOT NULL,
+    fname TEXT NOT NULL,
+    fid INTEGER DEFAULT 0,
+    level INTEGER DEFAULT 1,
+    exp INTEGER DEFAULT 0,
+    source TEXT DEFAULT 'follow_forums',
+    PRIMARY KEY (snapshot_id, user_key, fname),
+    FOREIGN KEY (snapshot_id) REFERENCES forum_snapshots(snapshot_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS user_follow_forums (
     user_key TEXT NOT NULL,
     fname TEXT NOT NULL,
@@ -188,6 +202,22 @@ CREATE TABLE IF NOT EXISTS activity_coverage (
     follow_forum_pages INTEGER DEFAULT 0,
     fetched_at TEXT NOT NULL
 );
+
+-- Multi-interval coverage (a forum can have disjoint archived windows).
+CREATE TABLE IF NOT EXISTS activity_coverage_ranges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    forum_name TEXT NOT NULL,
+    sort TEXT NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    max_users INTEGER DEFAULT 0,
+    with_comments INTEGER DEFAULT 0,
+    comment_limit INTEGER DEFAULT 0,
+    max_reply_pages INTEGER DEFAULT 0,
+    follow_forum_pages INTEGER DEFAULT 0,
+    fetched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_ranges ON activity_coverage_ranges(forum_name, sort, start_ts, end_ts);
 """
 
 
@@ -205,6 +235,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS user_posts_fts USING fts5(
     user_key UNINDEXED, pid UNINDEXED, fname UNINDEXED, thread_title, text, tokenize='trigram'
 );
 """
+
+# Avoid re-scanning all FTS tables on every ScholarDatabase() within a process.
+_FTS_CHECKED: set[str] = set()
 
 
 class ScholarDatabase:
@@ -281,7 +314,10 @@ class ScholarDatabase:
                 else:
                     raise
             if self._fts_enabled:
-                self._maybe_rebuild_fts(conn)
+                path_key = str(self.db_path.resolve()).lower()
+                if path_key not in _FTS_CHECKED:
+                    _FTS_CHECKED.add(path_key)
+                    self._maybe_rebuild_fts(conn)
 
     def _maybe_rebuild_fts(self, conn: sqlite3.Connection) -> None:
         """Rebuild FTS indexes when row counts OR text content signatures drift."""
@@ -429,8 +465,8 @@ class ScholarDatabase:
                 fan_num = MAX(users.fan_num, excluded.fan_num),
                 follow_num = MAX(users.follow_num, excluded.follow_num),
                 forum_num = MAX(users.forum_num, excluded.forum_num),
-                is_vip = MAX(users.is_vip, excluded.is_vip),
-                follow_forums_hidden = MAX(users.follow_forums_hidden, excluded.follow_forums_hidden),
+                is_vip = excluded.is_vip,
+                follow_forums_hidden = excluded.follow_forums_hidden,
                 fetched_at = excluded.fetched_at
             """,
             (
@@ -461,6 +497,7 @@ class ScholarDatabase:
         samples: list[ForumMemberSample],
     ) -> None:
         with self._connect() as conn:
+            conn.execute("DELETE FROM snapshot_member_follows WHERE snapshot_id = ?", (meta.snapshot_id,))
             conn.execute(
                 """
                 INSERT OR REPLACE INTO forum_snapshots (
@@ -510,6 +547,14 @@ class ScholarDatabase:
                         """,
                         (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                     )
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO snapshot_member_follows
+                            (snapshot_id, user_key, fname, fid, level, exp, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (meta.snapshot_id, ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
+                    )
             self._fts_refresh_users(conn, [s.profile.canonical_key for s in samples])
 
     def load_forum_snapshot(
@@ -548,14 +593,24 @@ class ScholarDatabase:
 
             member_keys = [m["user_key"] for m in member_rows]
             follows_by_user: dict[str, list[FollowForumRecord]] = {key: [] for key in member_keys}
+            has_scoped = conn.execute(
+                "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1", (snapshot_id,)
+            ).fetchone() is not None
             for start in range(0, len(member_keys), 500):
                 chunk = member_keys[start : start + 500]
                 if not chunk:
                     continue
                 placeholders = ",".join("?" * len(chunk))
-                for r in conn.execute(
-                    f"SELECT * FROM user_follow_forums WHERE user_key IN ({placeholders})", chunk
-                ).fetchall():
+                if has_scoped:
+                    rows = conn.execute(
+                        f"SELECT * FROM snapshot_member_follows WHERE snapshot_id = ? AND user_key IN ({placeholders})",
+                        [snapshot_id, *chunk],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT * FROM user_follow_forums WHERE user_key IN ({placeholders})", chunk
+                    ).fetchall()
+                for r in rows:
                     follows_by_user[r["user_key"]].append(
                         FollowForumRecord(
                             user_key=r["user_key"],
@@ -935,6 +990,45 @@ class ScholarDatabase:
                     (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                 )
 
+    def save_profiles_and_follows_batch(
+        self, items: list[tuple[UserProfile, list[FollowForumRecord]]]
+    ) -> int:
+        """Save many (profile, follows) pairs in one connection/transaction."""
+        if not items:
+            return 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for profile, followed_forums in items:
+                if not profile.has_identity:
+                    continue
+                self._upsert_user_cur(conn, profile)
+                ukey = profile.canonical_key
+                for ff in followed_forums:
+                    conn.execute(
+                        """
+                        INSERT INTO user_follow_forums
+                            (user_key, fname, fid, level, exp, source)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_key, fname) DO UPDATE SET
+                            fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                            level = MAX(user_follow_forums.level, excluded.level),
+                            exp = MAX(user_follow_forums.exp, excluded.exp),
+                            source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
+                        """,
+                        (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
+                    )
+                if self._fts_enabled:
+                    row = conn.execute(
+                        "SELECT rowid, nick_name, user_name, sign FROM users WHERE user_key = ?", (ukey,)
+                    ).fetchone()
+                    if row is not None:
+                        conn.execute("DELETE FROM users_fts WHERE rowid = ?", (row["rowid"],))
+                        conn.execute(
+                            "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
+                            (row["rowid"], ukey, row["nick_name"], row["user_name"], row["sign"]),
+                        )
+            return len(items)
+
     def load_profile_and_follows(
         self, user_key: str
     ) -> tuple[UserProfile, list[FollowForumRecord]] | None:
@@ -1006,6 +1100,30 @@ class ScholarDatabase:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    @staticmethod
+    def _coverage_depth(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        return (
+            int(row.get("max_users", 0) or 0),
+            int(row.get("with_comments", 0) or 0),
+            int(row.get("comment_limit", 0) or 0),
+            int(row.get("max_reply_pages", 0) or 0),
+            int(row.get("follow_forum_pages", 0) or 0),
+        )
+
+    def get_activity_ranges(self, forum_name: str, sort: str = "") -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if sort:
+                rows = conn.execute(
+                    "SELECT * FROM activity_coverage_ranges WHERE forum_name = ? AND sort = ? ORDER BY start_ts",
+                    (forum_name, sort),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM activity_coverage_ranges WHERE forum_name = ? ORDER BY start_ts",
+                    (forum_name,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     def set_activity_coverage(
         self,
         forum_name: str,
@@ -1020,57 +1138,89 @@ class ScholarDatabase:
         follow_forum_pages: int = 0,
     ) -> None:
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")  # serialize read-modify-write
-            row = conn.execute(
-                "SELECT * FROM activity_coverage WHERE forum_name = ?", (forum_name,)
-            ).fetchone()
-            if (
-                row is not None
-                and row["sort"] == sort
-                and int(row["max_users"] or 0) > 0
-                and not (end_ts < row["coverage_start_ts"] or start_ts > row["coverage_end_ts"])
-            ):
-                start_ts = min(start_ts, row["coverage_start_ts"])
-                end_ts = max(end_ts, row["coverage_end_ts"])
-
-                def _merge(old: Any, new: Any) -> int:
-                    old_i, new_i = int(old or 0), int(new or 0)
-                    if old_i <= 0:
-                        return new_i
-                    if new_i <= 0:
-                        return old_i
-                    return min(old_i, new_i)
-
-                max_users = _merge(row["max_users"], max_users)
-                comment_limit = _merge(row["comment_limit"], comment_limit)
-                max_reply_pages = _merge(row["max_reply_pages"], max_reply_pages)
-                follow_forum_pages = _merge(row["follow_forum_pages"], follow_forum_pages)
-                with_comments = int(
-                    int(row["with_comments"] or 0) >= 1 and int(with_comments or 0) >= 1
-                )
+            conn.execute("BEGIN IMMEDIATE")
+            values = (
+                forum_name, sort, start_ts, end_ts, int(max_users or 0),
+                int(with_comments or 0), int(comment_limit or 0),
+                int(max_reply_pages or 0), int(follow_forum_pages or 0), utc_now_iso(),
+            )
             conn.execute(
                 """
-                INSERT INTO activity_coverage
-                    (forum_name, sort, coverage_start_ts, coverage_end_ts, max_users,
-                     with_comments, comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
+                INSERT INTO activity_coverage_ranges
+                    (forum_name, sort, start_ts, end_ts, max_users, with_comments,
+                     comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(forum_name) DO UPDATE SET
-                    sort = excluded.sort,
-                    coverage_start_ts = excluded.coverage_start_ts,
-                    coverage_end_ts = excluded.coverage_end_ts,
-                    max_users = excluded.max_users,
-                    with_comments = excluded.with_comments,
-                    comment_limit = excluded.comment_limit,
-                    max_reply_pages = excluded.max_reply_pages,
-                    follow_forum_pages = excluded.follow_forum_pages,
-                    fetched_at = excluded.fetched_at
                 """,
-                (
-                    forum_name, sort, start_ts, end_ts, int(max_users or 0),
-                    int(with_comments or 0), int(comment_limit or 0),
-                    int(max_reply_pages or 0), int(follow_forum_pages or 0), utc_now_iso(),
-                ),
+                values,
             )
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM activity_coverage_ranges WHERE forum_name = ? AND sort = ? ORDER BY start_ts",
+                    (forum_name, sort),
+                ).fetchall()
+            ]
+            merged: list[dict[str, Any]] = []
+            for row in rows:
+                # Merge overlapping or adjacent (within 1 second) intervals that
+                # share identical crawl depth; different depth stays separate.
+                if (
+                    merged
+                    and self._coverage_depth(merged[-1]) == self._coverage_depth(row)
+                    and int(row["start_ts"]) <= int(merged[-1]["end_ts"]) + 1
+                ):
+                    merged[-1]["end_ts"] = max(int(merged[-1]["end_ts"]), int(row["end_ts"]))
+                    merged[-1]["fetched_at"] = row["fetched_at"]
+                else:
+                    merged.append(dict(row))
+            conn.execute(
+                "DELETE FROM activity_coverage_ranges WHERE forum_name = ? AND sort = ?",
+                (forum_name, sort),
+            )
+            for row in merged:
+                conn.execute(
+                    """
+                    INSERT INTO activity_coverage_ranges
+                        (forum_name, sort, start_ts, end_ts, max_users, with_comments,
+                         comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        forum_name, sort, row["start_ts"], row["end_ts"], row["max_users"],
+                        row["with_comments"], row["comment_limit"], row["max_reply_pages"],
+                        row["follow_forum_pages"], row["fetched_at"],
+                    ),
+                )
+            # Keep the legacy single-row table as a convenience envelope for the
+            # interval that contains the newly written window.
+            chosen = next(
+                (r for r in merged if r["start_ts"] <= start_ts and r["end_ts"] >= end_ts),
+                merged[0] if merged else None,
+            )
+            if chosen is not None:
+                conn.execute(
+                    """
+                    INSERT INTO activity_coverage
+                        (forum_name, sort, coverage_start_ts, coverage_end_ts, max_users,
+                         with_comments, comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(forum_name) DO UPDATE SET
+                        sort = excluded.sort,
+                        coverage_start_ts = excluded.coverage_start_ts,
+                        coverage_end_ts = excluded.coverage_end_ts,
+                        max_users = excluded.max_users,
+                        with_comments = excluded.with_comments,
+                        comment_limit = excluded.comment_limit,
+                        max_reply_pages = excluded.max_reply_pages,
+                        follow_forum_pages = excluded.follow_forum_pages,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    (
+                        forum_name, sort, chosen["start_ts"], chosen["end_ts"], chosen["max_users"],
+                        chosen["with_comments"], chosen["comment_limit"], chosen["max_reply_pages"],
+                        chosen["follow_forum_pages"], chosen["fetched_at"],
+                    ),
+                )
 
     # ------------------------------------------------------------------ #
     # Archive retrieval / management (database-like query layer)
@@ -1423,14 +1573,29 @@ class ScholarDatabase:
                 "FROM snapshot_members WHERE snapshot_id = ?",
                 (snapshot_id,),
             ).fetchone()
+            level_valid = int(meta["level_to_valid"] or 1)
+            has_scoped = conn.execute(
+                "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1", (snapshot_id,)
+            ).fetchone() is not None
+            if has_scoped:
+                top_sql = (
+                    "SELECT f.fname, COUNT(DISTINCT f.user_key) AS users, MAX(f.level) AS max_level "
+                    "FROM snapshot_member_follows f "
+                    "JOIN snapshot_members sm ON sm.snapshot_id = f.snapshot_id AND sm.user_key = f.user_key "
+                    "WHERE f.snapshot_id = ? AND sm.privacy_hidden = 0 AND f.fname != ? AND f.level >= ? "
+                    "GROUP BY f.fname ORDER BY users DESC LIMIT 20"
+                )
+            else:
+                top_sql = (
+                    "SELECT f.fname, COUNT(DISTINCT f.user_key) AS users, MAX(f.level) AS max_level "
+                    "FROM user_follow_forums f JOIN snapshot_members sm ON sm.user_key = f.user_key "
+                    "WHERE sm.snapshot_id = ? AND sm.privacy_hidden = 0 AND f.fname != ? AND f.level >= ? "
+                    "GROUP BY f.fname ORDER BY users DESC LIMIT 20"
+                )
             top_forums = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT f.fname, COUNT(DISTINCT f.user_key) AS users, MAX(f.level) AS max_level "
-                    "FROM user_follow_forums f JOIN snapshot_members sm ON sm.user_key = f.user_key "
-                    "WHERE sm.snapshot_id = ? AND f.fname != ? "
-                    "GROUP BY f.fname ORDER BY users DESC LIMIT 20",
-                    (snapshot_id, meta["forum_name"]),
+                    top_sql, (snapshot_id, meta["forum_name"], level_valid)
                 ).fetchall()
             ]
             return {

@@ -39,6 +39,14 @@ class CohortData:
 
 
 def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    ps, qs = float(p.sum()), float(q.sum())
+    if ps <= 0.0 and qs <= 0.0:
+        return 0.0
+    if ps <= 0.0 or qs <= 0.0:
+        return 1.0  # one side empty -> maximal divergence (not 0.5)
+    p, q = p / ps, q / qs
     m = 0.5 * (p + q)
     total = 0.0
     for pi, qi, mi in zip(p, q, m):
@@ -46,7 +54,7 @@ def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
             total += 0.5 * pi * math.log2(pi / mi)
         if qi > eps and mi > eps:
             total += 0.5 * qi * math.log2(qi / mi)
-    return max(0.0, float(total))
+    return max(0.0, min(1.0, float(total)))
 
 
 @dataclass(slots=True)

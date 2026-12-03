@@ -17,7 +17,7 @@ class AsyncRateLimiter:
     """Simple token-bucket rate limiter for polite Tieba API crawling."""
 
     def __init__(self, rate_per_sec: float) -> None:
-        self.rate = max(rate_per_sec, 0.5)
+        self.rate = max(float(rate_per_sec), 0.1)
         self.interval = 1.0 / self.rate
         self._lock = asyncio.Lock()
         self._next_slot = 0.0
@@ -86,7 +86,7 @@ class TiebaGateway:
 
     async def call(self, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
         """Execute an aiotieba client method with concurrency cap, rate limit, and retry."""
-        attempts = max(1, int(self.config.max_retries))
+        attempts = 1 + max(0, int(self.config.max_retries))
         last_exc: Exception | None = None
         for attempt in range(1, attempts + 1):
             async with self._semaphore:

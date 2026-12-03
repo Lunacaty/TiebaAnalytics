@@ -205,7 +205,7 @@ class ForumCollector:
             pages_requested=pages,
             level_to_out=level_to_out,
             level_to_valid=level_to_valid,
-            total_sampled_users=total,
+            total_sampled_users=len(samples),
             valid_users=valid_users,
             hidden_users=hidden_users,
             filtered_low_level_users=filtered_low,

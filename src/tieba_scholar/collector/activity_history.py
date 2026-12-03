@@ -372,6 +372,7 @@ class ForumActivityHistoryCollector:
         events: list[dict[str, Any]] = []
         truncated = False
         stopped_by_time = False
+        reply_failures = 0
         last_page = min(total_page, max_pages)
         pn = start_page
         done_threads = 0
@@ -402,16 +403,20 @@ class ForumActivityHistoryCollector:
                 if idx is not None:
                     self._record(stores[idx], events, getattr(thread, "user", None), created, "thread")
                 if self._overlaps(periods, created, last):
-                    dataset.posts_scanned += await self._collect_thread_replies(
-                        thread,
-                        periods,
-                        stores,
-                        events,
-                        with_comments=with_comments,
-                        comment_limit=comment_limit,
-                        max_reply_pages=max_reply_pages,
-                        rn=rn,
-                    )
+                    try:
+                        dataset.posts_scanned += await self._collect_thread_replies(
+                            thread,
+                            periods,
+                            stores,
+                            events,
+                            with_comments=with_comments,
+                            comment_limit=comment_limit,
+                            max_reply_pages=max_reply_pages,
+                            rn=rn,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        reply_failures += 1
+                        logger.warning("thread %s replies failed: %s", getattr(thread, "tid", "?"), exc)
                 if progress_cb is not None:
                     progress_cb(done_threads, max_threads)
             if truncated:
@@ -420,17 +425,21 @@ class ForumActivityHistoryCollector:
 
         if not stopped_by_time and last_page < total_page:
             truncated = True  # stopped by page budget before reaching the window floor
+        if reply_failures:
+            truncated = True
         dataset.truncated = truncated
         dataset.events = events
         if truncated:
             dataset.note += f" 已达线程/页预算（线程 {max_threads}，页 {max_pages}），采样可能不完整。"
         elif last_page < total_page:
             dataset.note += f" 已到页预算 {max_pages}（全吧共 {total_page} 页）。"
+        if reply_failures:
+            dataset.note += f" 有 {reply_failures} 个帖子的回复抓取失败，已跳过。"
 
         # Build samples per period.
         total_users = sum(len(s) for s in stores)
         built = 0
-        remap: dict[str, str] = {}
+        remap: dict[str, UserProfile] = {}
 
         async def _build(entry: dict[str, Any]) -> ForumMemberSample | None:
             nonlocal built
@@ -452,7 +461,7 @@ class ForumActivityHistoryCollector:
             entry_key = self._entry_key(entry)
             canonical = profile.canonical_key
             if entry_key and canonical and entry_key != canonical:
-                remap[entry_key] = canonical
+                remap[entry_key] = profile
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(
                     profile.canonical_key,
@@ -461,11 +470,9 @@ class ForumActivityHistoryCollector:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("activity history follow fetch failed for %s: %s", ident, exc)
-                follows, hidden = [], True
+                follows, hidden = [], False  # network failure != privacy hidden
             profile.follow_forums_hidden = hidden
             built += 1
-            if progress_cb is not None:
-                progress_cb(built, max(1, total_users))
             return ForumMemberSample(
                 profile=profile,
                 target_forum_level=0,
@@ -493,5 +500,15 @@ class ForumActivityHistoryCollector:
 
         if remap:
             for event in events:
-                event["user_key"] = remap.get(event["user_key"], event["user_key"])
+                profile = remap.get(event["user_key"])
+                if profile is not None:
+                    event["user_key"] = profile.canonical_key
+                    if profile.portrait:
+                        event["portrait"] = profile.portrait
+                    if profile.user_id:
+                        event["user_id"] = profile.user_id
+                    if profile.user_name:
+                        event["user_name"] = profile.user_name
+        if progress_cb is not None:
+            progress_cb(1, 1)  # signal completion (thread-phase progress is monotonic)
         return dataset

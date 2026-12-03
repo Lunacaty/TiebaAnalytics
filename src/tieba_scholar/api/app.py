@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -22,7 +22,7 @@ from ..storage.database import ScholarDatabase
 
 class ForumAnalyzeRequest(BaseModel):
     forum_name: str = Field(..., min_length=1)
-    strategy: str = Field("member_list", description="member_list | rank_list | active_threads")
+    strategy: Literal["member_list", "rank_list", "active_threads"] = Field("member_list")
     pages: int = Field(5, ge=1, le=500)
     level_to_out: int = Field(4, ge=1, le=18)
     level_to_valid: int = Field(4, ge=1, le=18)
@@ -57,6 +57,10 @@ INDEX_HTML = """<!DOCTYPE html>
   <h1>TiebaScholar v2.0</h1>
   <p>基于 <code>lumina37/aiotieba</code> 的贴吧多维成分统计、用户历史行为采集与 AI 画像平台。完整 API 文档见 <a href="/docs" style="color:#60A5FA">/docs</a>。</p>
   <div class="card">
+    <h3>API Token（可选：服务端启用 TIEBA_SCHOLAR_API_TOKEN 时填写）</h3>
+    <input id="token" placeholder="Bearer Token" style="width:320px" />
+  </div>
+  <div class="card">
     <h3>1. 单吧人员成分多维分析</h3>
     <input id="fname" placeholder="输入吧名（如 显卡）" />
     <select id="strategy"><option value="member_list">会员列表</option><option value="rank_list">等级排行</option><option value="active_threads">活跃发帖</option></select>
@@ -76,9 +80,12 @@ INDEX_HTML = """<!DOCTYPE html>
 <script>
 async function callApi(url, body) {
   const out = document.getElementById('out');
+  const token = (document.getElementById('token') || {}).value || '';
+  const headers = {'Content-Type': 'application/json'};
+  if (token) { headers['Authorization'] = 'Bearer ' + token; }
   try {
     const r = await fetch(url, {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
+      method: 'POST', headers: headers,
       body: JSON.stringify(body)
     });
     const text = await r.text();
@@ -156,15 +163,18 @@ def create_app(
 
     @app.post("/api/v1/forums/analyze")
     async def analyze_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
-        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            collector = ForumCollector(gw)
-            meta, samples = await collector.collect_forum_composition(
-                req.forum_name,
-                strategy=req.strategy,
-                pages=req.pages,
-                level_to_out=req.level_to_out,
-                level_to_valid=req.level_to_valid,
-            )
+        try:
+            async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+                collector = ForumCollector(gw)
+                meta, samples = await collector.collect_forum_composition(
+                    req.forum_name,
+                    strategy=req.strategy,
+                    pages=req.pages,
+                    level_to_out=req.level_to_out,
+                    level_to_valid=req.level_to_valid,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         await asyncio.to_thread(db.save_forum_snapshot, meta, samples)
         report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = await profiler.analyze_forum(report) if req.with_ai else None
@@ -183,12 +193,15 @@ def create_app(
         )
         async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
             collector = UserCollector(gw)
-            dataset = await collector.collect_user(
-                ident,
-                thread_pages=req.thread_pages,
-                post_pages=req.post_pages,
-                follow_forum_pages=req.follow_forum_pages,
-            )
+            try:
+                dataset = await collector.collect_user(
+                    ident,
+                    thread_pages=req.thread_pages,
+                    post_pages=req.post_pages,
+                    follow_forum_pages=req.follow_forum_pages,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
         await asyncio.to_thread(db.save_user_dataset, dataset)
         report = await asyncio.to_thread(analyze_user_dataset, dataset)
         ai_res = await profiler.analyze_user(dataset, report) if req.with_ai else None

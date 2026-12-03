@@ -86,7 +86,10 @@ async def fetch_pages(
     elif getattr(first, "has_more", False):
         pn = 2
         while pn <= max_pages:
-            res = await fetch_page(pn)
+            try:
+                res = await fetch_page(pn)
+            except Exception:  # noqa: BLE001 - one failed page must not abort the crawl
+                break
             if not getattr(res, "objs", []):
                 break
             pages.append(res)

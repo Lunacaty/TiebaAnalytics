@@ -15,24 +15,26 @@ _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
-    """Robustly parse the first JSON object from an LLM response."""
+    """Robustly parse the first valid JSON object from an LLM response."""
     if not isinstance(text, str):
         raise ValueError("LLM 返回内容不是文本")
-    cleaned = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
-    if fence:
-        cleaned = fence.group(1)
+    # Try every fenced block plus the raw text, so a malformed first fence does
+    # not prevent fallback scanning of the rest.
+    candidates = re.findall(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL)
+    candidates.append(text)
     decoder = json.JSONDecoder()
-    index = cleaned.find("{")
-    while index != -1:
-        try:
-            obj, _ = decoder.raw_decode(cleaned[index:])
-        except json.JSONDecodeError:
+    for candidate in candidates:
+        cleaned = candidate.strip()
+        index = cleaned.find("{")
+        while index != -1:
+            try:
+                obj, _ = decoder.raw_decode(cleaned[index:])
+            except json.JSONDecodeError:
+                index = cleaned.find("{", index + 1)
+                continue
+            if isinstance(obj, dict):
+                return obj
             index = cleaned.find("{", index + 1)
-            continue
-        if isinstance(obj, dict):
-            return obj
-        index = cleaned.find("{", index + 1)
     raise ValueError("LLM 未返回合法 JSON 对象")
 
 
@@ -64,6 +66,15 @@ class AsyncLLMClient:
                 if not isinstance(data, dict):
                     raise ValueError("LLM 响应不是 JSON 对象")
                 return data
+            except httpx.HTTPStatusError as exc:
+                # 4xx (except 429) are not transient; do not burn retries.
+                if exc.response.status_code not in (429, 500, 502, 503, 504):
+                    raise
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5 * (2 ** attempt))
+                    continue
+                break
             except (httpx.HTTPError, ValueError) as exc:
                 last_exc = exc
                 if attempt < 2:
@@ -121,7 +132,13 @@ class AsyncLLMClient:
         candidates = data.get("candidates") if isinstance(data, dict) else None
         if not isinstance(candidates, list) or not candidates:
             raise ValueError("Gemini 响应缺少 candidates（可能被安全拦截）")
-        parts = candidates[0].get("content", {}).get("parts") if isinstance(candidates[0], dict) else None
-        if not isinstance(parts, list) or not parts or "text" not in parts[0]:
+        content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+        parts = (content or {}).get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list) or not parts:
             raise ValueError("Gemini 响应缺少 parts.text")
-        return _extract_json_block(parts[0]["text"])
+        text = "".join(
+            part.get("text", "") for part in parts if isinstance(part, dict) and part.get("text")
+        )
+        if not text.strip():
+            raise ValueError("Gemini 响应 parts.text 为空")
+        return _extract_json_block(text)

@@ -127,6 +127,15 @@ class TestAffinity(unittest.TestCase):
         self.assertEqual(report.axes, ["X", "Y", "Z"])
         self.assertEqual(len(report.axis_coordinates["A"]), 3)
 
+    def test_requested_axis_survives_dimension_cap(self) -> None:
+        # V is a low-coverage context; with a tiny dim cap it must still survive
+        # because the user explicitly requested it as an axis.
+        report = analyze_affinity(
+            _dataset(), level_to_valid=1, axes=["V"], top_k_components=2
+        )
+        self.assertIn("V", report.axes)
+        self.assertAlmostEqual(report.axis_coordinates["C"][0], 1.0)
+
     def test_default_dimension_filter_scales_with_circle(self) -> None:
         from tieba_scholar.analytics.affinity import filter_top_components
 

@@ -165,27 +165,33 @@ def build_composition_table(
 
 
 def filter_top_components(
-    table: CompositionTable, k: int, *, priority_forums: Sequence[str] | None = None
+    table: CompositionTable,
+    k: int,
+    *,
+    priority_forums: Sequence[str] | None = None,
+    must_keep: Sequence[str] | None = None,
 ) -> CompositionTable:
     """Keep at most ``k`` context dimensions per analysis.
 
-    Circle members are prioritized, then the highest-coverage external forums,
-    which keeps the dimension count tied to the circle size without dropping
-    the forums that actually define the circle.
+    Circle members and user-selected axes are prioritized, then the
+    highest-coverage external forums, so requested views never read as zero
+    merely because they fell outside the automatic dimension cap.
     """
     if k <= 0 or k >= len(table.contexts):
         return table
     overall = table.counts.sum(axis=0)
     index = {name: j for j, name in enumerate(table.contexts)}
-    priority = [index[name] for name in (priority_forums or []) if name in index]
+    priority = [
+        index[name] for name in [*(must_keep or []), *(priority_forums or [])] if name in index
+    ]
     priority_set = set(priority)
     rest = sorted(
         [j for j in range(len(table.contexts)) if j not in priority_set],
         key=lambda j: (float(overall[j]), table.contexts[j]),
         reverse=True,
     )
-    keep = priority + rest
-    keep = sorted(set(keep[:k]))
+    effective_k = max(k, len(priority))
+    keep = sorted(set((priority + rest)[:effective_k]))
     return CompositionTable(
         forums=table.forums,
         contexts=[table.contexts[j] for j in keep],
@@ -653,7 +659,10 @@ def analyze_affinity(
     # Default dimension count scales with circle size (2x forums, capped by data).
     if top_k_components is None or int(top_k_components) <= 0:
         top_k_components = max(2, min(len(table.contexts), 2 * len(table.forums)))
-    table = filter_top_components(table, int(top_k_components), priority_forums=table.forums)
+    requested_axes = list(axes) if axes else []
+    table = filter_top_components(
+        table, int(top_k_components), priority_forums=table.forums, must_keep=requested_axes
+    )
 
     pairwise = pairwise_affinity(table, weight=weight)
     aff = affinity_matrix(table, weight=weight)
@@ -674,7 +683,7 @@ def analyze_affinity(
         center = geometric_center(embedding.coordinates) or (cent[0].forum if cent else table.forums[0])
         center_method = "centroid"
 
-    axis_list = list(axes) if axes else []
+    axis_list = requested_axes
     axis_coords = axis_projection(table, axis_list) if axis_list else {}
     center_axis = axis_coords.get(center, []) if axis_list else []
     cent_rows, cent_threshold = centrifugality(table, metric=distance_metric, k=centrifugality_k)

@@ -558,6 +558,9 @@ def centrifugality(
     elif metric == "jsd":
         centroid = props.mean(axis=0)
         dists = np.array([math.sqrt(_jsd(props[i], centroid)) for i in range(n)])
+    elif metric == "cosine":
+        centroid = props.mean(axis=0)
+        dists = np.array([1.0 - max(0.0, _cosine(props[i], centroid)) for i in range(n)])
     else:  # aitchison
         x = _clr_rows(props)
         centroid = x.mean(axis=0)

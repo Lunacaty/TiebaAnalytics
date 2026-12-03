@@ -378,7 +378,8 @@ class UserCollector:
         posts = list(base.posts)
         followings = list(base.followings)
         followers = list(base.followers)
-        hidden = profile.follow_forums_hidden
+        hidden = base.profile.follow_forums_hidden if ("follows" in completed and base_dataset is not None) else profile.follow_forums_hidden
+        profile.follow_forums_hidden = hidden
 
         def _emit(resource: str) -> None:
             if on_update is not None:

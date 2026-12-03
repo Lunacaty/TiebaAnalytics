@@ -95,17 +95,19 @@ class CollectionService:
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
         key = f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}|v{level_to_valid}|m{max_members}"
-        entry = self.db.get_cache(key)
-        if not restart and self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
-            try:
-                return self.db.load_forum_snapshot(entry["ref_id"])
-            except KeyError:
-                pass
-
         run_key = f"run:forum:{key}"
         if restart:
             self.db.clear_run(run_key)
         run = self.db.get_run(run_key)
+        # A live checkpoint takes precedence over an older completed cache.
+        if not restart and not (run is not None and run.get("status") == "running"):
+            entry = self.db.get_cache(key)
+            if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
+                try:
+                    return self.db.load_forum_snapshot(entry["ref_id"])
+                except KeyError:
+                    pass
+
         existing: list[ForumMemberSample] = []
         if run is not None and run.get("status") == "running" and not restart:
             existing = self.db.load_partial_samples(run_key)
@@ -128,7 +130,6 @@ class CollectionService:
             self.db.update_run(run_key, stage="interrupted", status="running")
             raise
         self.db.save_forum_snapshot(meta, samples)
-        self.db.finish_run(run_key)
         self.db.put_cache(
             key,
             "forum",
@@ -137,6 +138,7 @@ class CollectionService:
             ref_id=meta.snapshot_id,
             coverage_end_ts=int(time.time()),
         )
+        self.db.finish_run(run_key)
         return meta, samples
 
     # ------------------------------------------------------------------ #
@@ -154,17 +156,18 @@ class CollectionService:
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
         key = f"user:{identifier}|tp{thread_pages}|pp{post_pages}|fp{follow_forum_pages}"
-        entry = self.db.get_cache(key)
-        if not restart and self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
-            try:
-                return self.db.load_user_dataset(entry["ref_id"])
-            except KeyError:
-                pass
-
         run_key = f"run:{key}"
         if restart:
             self.db.clear_run(run_key)
         run = self.db.get_run(run_key)
+        if not restart and not (run is not None and run.get("status") == "running"):
+            entry = self.db.get_cache(key)
+            if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
+                try:
+                    return self.db.load_user_dataset(entry["ref_id"])
+                except KeyError:
+                    pass
+
         completed: list[str] = []
         base_dataset = None
         if run is not None and run.get("status") == "running" and not restart:
@@ -209,7 +212,6 @@ class CollectionService:
             self.db.update_run(run_key, stage="interrupted", status="running")
             raise
         self.db.save_user_dataset(dataset)
-        self.db.finish_run(run_key)
         self.db.put_cache(
             key,
             "user",
@@ -218,6 +220,7 @@ class CollectionService:
             ref_id=dataset.profile.canonical_key,
             coverage_end_ts=int(time.time()),
         )
+        self.db.finish_run(run_key)
         return dataset
 
     # ------------------------------------------------------------------ #
@@ -236,19 +239,20 @@ class CollectionService:
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ForumHistoryDataset:
         key = f"member_history:{forum_name}|c{cohorts}|s{sample_per_cohort}|p{max_pages}|f{follow_forum_pages}"
-        entry = self.db.get_cache(key)
-        if not restart and self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("payload_json"):
-            try:
-                return ForumHistoryDataset.from_payload(json.loads(entry["payload_json"]))
-            except (ValueError, KeyError, TypeError):
-                pass
-
         run_key = f"run:{key}"
         partial_key = f"partial:{run_key}"
         if restart:
             self.db.clear_run(run_key)
             self.db.delete_cache_entry(partial_key)
         run = self.db.get_run(run_key)
+        if not restart and not (run is not None and run.get("status") == "running"):
+            entry = self.db.get_cache(key)
+            if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("payload_json"):
+                try:
+                    return ForumHistoryDataset.from_payload(json.loads(entry["payload_json"]))
+                except (ValueError, KeyError, TypeError):
+                    pass
+
         existing_cohorts: list[CohortData] = []
         if run is not None and run.get("status") == "running" and not restart:
             partial = self.db.get_cache(partial_key)
@@ -300,8 +304,6 @@ class CollectionService:
                 for sample in cohort.samples
             ]
         )
-        self.db.finish_run(run_key)
-        self.db.delete_cache_entry(partial_key)
         self.db.put_cache(
             key,
             "member_history",
@@ -310,6 +312,8 @@ class CollectionService:
             payload=dataset.to_payload(),
             coverage_end_ts=int(time.time()),
         )
+        self.db.finish_run(run_key)
+        self.db.delete_cache_entry(partial_key)
         return dataset
 
     # ------------------------------------------------------------------ #
@@ -437,6 +441,16 @@ class CollectionService:
         contiguous = all(
             periods[i].start_ts <= periods[i - 1].end_ts + 1 for i in range(1, len(periods))
         )
+        period_sig = "|".join(f"{p.label}:{p.start_ts}-{p.end_ts}" for p in periods)
+        run_key = (
+            f"run:activity:{forum_name}|{sort}|{period_sig}|m{max_pages}|t{max_threads}"
+            f"|c{int(with_comments)}|cl{comment_limit}|rp{max_reply_pages}|w{activity_window_hours}"
+            f"|u{max_users_per_period}|f{follow_forum_pages}"
+        )
+        if restart:
+            self.db.clear_run(run_key)
+        run = self.db.get_run(run_key)
+        has_resume = run is not None and run.get("status") == "running" and not restart
         ranges = self.db.get_activity_ranges(forum_name, sort)
 
         def _depth_ok(row: dict[str, Any]) -> bool:
@@ -463,20 +477,11 @@ class CollectionService:
         # historical windows can be reused indefinitely.
         if covered and int(covering["end_ts"]) >= now - 3600:
             covered = self._age_seconds(covering.get("fetched_at", "")) <= max_age_seconds
-        if covered and not refresh:
+        if covered and not refresh and not restart and not has_resume:
             return self._dataset_from_events(
                 forum_name, periods, sort, max_users_per_period, activity_window_hours
             )
 
-        period_sig = "|".join(f"{p.label}:{p.start_ts}-{p.end_ts}" for p in periods)
-        run_key = (
-            f"run:activity:{forum_name}|{sort}|{period_sig}|m{max_pages}|t{max_threads}"
-            f"|c{int(with_comments)}|cl{comment_limit}|rp{max_reply_pages}|w{activity_window_hours}"
-            f"|u{max_users_per_period}|f{follow_forum_pages}"
-        )
-        if restart:
-            self.db.clear_run(run_key)
-        run = self.db.get_run(run_key)
         cursor: dict[str, Any] = {}
         prior_events: list[dict[str, Any]] = []
         existing_by_period: list[list[ForumMemberSample]] = [[] for _ in periods]

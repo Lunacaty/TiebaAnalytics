@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS forum_snapshots (
     hidden_users INTEGER DEFAULT 0,
     filtered_low_level_users INTEGER DEFAULT 0,
     parent_snapshot_id TEXT,
+    scoped_follows INTEGER DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -329,6 +330,9 @@ class ScholarDatabase:
             ):
                 if column not in columns:
                     conn.execute(ddl)
+            snap_cols = {row["name"] for row in conn.execute("PRAGMA table_info(forum_snapshots)").fetchall()}
+            if "scoped_follows" not in snap_cols:
+                conn.execute("ALTER TABLE forum_snapshots ADD COLUMN scoped_follows INTEGER DEFAULT 0")
             try:
                 conn.executescript(FTS_SCHEMA_SQL)
                 self._fts_enabled = True
@@ -529,8 +533,8 @@ class ScholarDatabase:
                 INSERT OR REPLACE INTO forum_snapshots (
                     snapshot_id, forum_name, fid, sampling_strategy, pages_requested,
                     level_to_out, level_to_valid, total_sampled_users, valid_users,
-                    hidden_users, filtered_low_level_users, parent_snapshot_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    hidden_users, filtered_low_level_users, parent_snapshot_id, scoped_follows, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     meta.snapshot_id,
@@ -545,6 +549,7 @@ class ScholarDatabase:
                     meta.hidden_users,
                     meta.filtered_low_level_users,
                     meta.parent_snapshot_id,
+                    1,
                     meta.created_at,
                 ),
             )
@@ -619,7 +624,7 @@ class ScholarDatabase:
 
             member_keys = [m["user_key"] for m in member_rows]
             follows_by_user: dict[str, list[FollowForumRecord]] = {key: [] for key in member_keys}
-            has_scoped = conn.execute(
+            has_scoped = bool(row["scoped_follows"] if "scoped_follows" in row.keys() else 0) or conn.execute(
                 "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1", (snapshot_id,)
             ).fetchone() is not None
             for start in range(0, len(member_keys), 500):
@@ -1637,7 +1642,7 @@ class ScholarDatabase:
                 (snapshot_id,),
             ).fetchone()
             level_valid = int(meta["level_to_valid"] or 1)
-            has_scoped = conn.execute(
+            has_scoped = bool(meta.get("scoped_follows", 0)) or conn.execute(
                 "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1", (snapshot_id,)
             ).fetchone() is not None
             if has_scoped:
@@ -1758,6 +1763,21 @@ class ScholarDatabase:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM collection_runs WHERE run_key = ?", (run_key,)).fetchone()
             if row is not None:
+                if row["status"] != "running":
+                    now = utc_now_iso()
+                    conn.execute(
+                        "UPDATE collection_runs SET kind = ?, params_json = ?, stage = 'running', "
+                        "cursor_json = ?, status = 'running', updated_at = ? WHERE run_key = ?",
+                        (kind, json.dumps(params, ensure_ascii=False),
+                         json.dumps(cursor or {}, ensure_ascii=False), now, run_key),
+                    )
+                    merged = dict(row)
+                    merged.update({
+                        "kind": kind, "params_json": json.dumps(params, ensure_ascii=False),
+                        "stage": "running", "cursor_json": json.dumps(cursor or {}, ensure_ascii=False),
+                        "status": "running", "updated_at": now,
+                    })
+                    return merged
                 return dict(row)
             now = utc_now_iso()
             conn.execute(

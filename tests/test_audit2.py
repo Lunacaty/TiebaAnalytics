@@ -238,6 +238,10 @@ class TestResumeCheckpoints(unittest.TestCase):
             db.finish_run("run:test")
             self.assertEqual(db.load_partial_samples("run:test"), [])
             self.assertEqual(db.get_run("run:test")["status"], "done")
+            # Re-opening a finished run marks it running again.
+            reopened = db.start_run("run:test", "forum_composition", {"a": 1})
+            self.assertEqual(reopened["status"], "running")
+            db.clear_run("run:test")
 
     def test_forum_collector_resumes_and_skips_existing(self) -> None:
         import asyncio

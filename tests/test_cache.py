@@ -116,6 +116,28 @@ class TestCollectionCache(unittest.TestCase):
             self.assertEqual(coverage["coverage_start_ts"], T0)
             self.assertEqual(coverage["coverage_end_ts"], T0 + 2000)
 
+    def test_non_contiguous_periods_not_cached_as_continuous(self) -> None:
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "cache.db")
+            client = CountingActivityClient()
+            periods = [
+                ActivityPeriod("P1", T0, T0 + 1000),
+                ActivityPeriod("P3", T0 + 3000, T0 + 4000),
+            ]
+
+            async def _run():
+                async with TiebaGateway(cfg, client_factory=lambda: client) as gw:
+                    service = CollectionService(db, gw)
+                    return await service.activity_history(
+                        "断续吧", periods, sort="create", max_pages=10, max_threads=100,
+                        with_comments=False, max_users_per_period=50,
+                    )
+
+            asyncio.run(_run())
+            # Disjoint windows must NOT be recorded as one continuous coverage.
+            self.assertIsNone(db.get_activity_coverage("断续吧"))
+
 
 class TestGeometricCenter(unittest.TestCase):
     def test_center_is_nearest_to_centroid(self) -> None:

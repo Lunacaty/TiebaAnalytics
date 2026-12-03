@@ -103,6 +103,13 @@ class TestAffinity(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze_affinity({"A": [_sample(1, {"X": 8})]})
 
+    def test_distance_metric_is_recorded(self) -> None:
+        report = analyze_affinity(_dataset(), level_to_valid=1, distance_metric="aitchison")
+        self.assertEqual(report.distance_metric, "aitchison")
+        self.assertIn("aitchison", report.distances)
+        self.assertIn("hellinger", report.distances)
+        self.assertIn("jsd", report.distances)
+
 
 if __name__ == "__main__":
     unittest.main()

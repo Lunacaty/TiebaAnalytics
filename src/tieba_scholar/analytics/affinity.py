@@ -280,6 +280,11 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
 
     coordinates: dict[str, list[float]] = {}
     for i, forum in enumerate(table.forums):
+        # A forum with no valid members has row mass 0; diving by the 1e-12
+        # placeholder would explode its coordinate and distort the centroid.
+        if r[i] <= 0:
+            coordinates[forum] = [0.0] * dims
+            continue
         row = coords[i].tolist() + [0.0] * (dims - k)
         coordinates[forum] = [round(v, 5) for v in row]
     return Embedding(coordinates, [round(v, 4) for v in explained])
@@ -423,6 +428,7 @@ class AffinityReport:
     forums: list[str]
     pairwise: list[PairwiseScore]
     distances: dict[str, list[list[float]]]
+    distance_metric: str
     embedding: Embedding
     embedding_method: str
     clusters: dict[str, int]
@@ -433,6 +439,7 @@ class AffinityReport:
         return {
             "forums": self.forums,
             "pairwise_affinity": [p.to_dict() for p in self.pairwise],
+            "distance_metric": self.distance_metric,
             "distance_matrices": self.distances,
             "embedding": {"method": self.embedding_method, **self.embedding.to_dict()},
             "clusters": self.clusters,
@@ -471,13 +478,18 @@ def analyze_affinity(
     # of the distance space, not the highest graph centrality.
     center = geometric_center(embedding.coordinates) or (cent[0].forum if cent else table.forums[0])
 
+    distances: dict[str, list[list[float]]] = {
+        distance_metric: np.round(dist, 4).tolist()
+    }
+    for extra in ("hellinger", "jsd"):
+        if extra != distance_metric:
+            distances[extra] = np.round(distance_matrix(table, metric=extra), 4).tolist()
+
     return AffinityReport(
         forums=table.forums,
         pairwise=pairwise,
-        distances={
-            "hellinger": np.round(distance_matrix(table, metric="hellinger"), 4).tolist(),
-            "jsd": np.round(distance_matrix(table, metric="jsd"), 4).tolist(),
-        },
+        distances=distances,
+        distance_metric=distance_metric,
         embedding=embedding,
         embedding_method=embedding_method,
         clusters=clusters,

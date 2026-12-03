@@ -25,13 +25,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..analytics.history_stats import CohortData
-from ..models import ForumMemberSample, UserProfile, utc_now_iso
+from ..models import ForumMemberSample, UserProfile
 from ..storage.database import ScholarDatabase
 from .activity_history import ActivityHistoryDataset, ActivityPeriod, ForumActivityHistoryCollector
 from .forum_collector import ForumCollector
 from .gateway import TiebaGateway
 from .history_collector import ForumHistoryDataset, ForumHistoryCollector
-from .serialization import sample_from_dict
 from .user_collector import UserCollector
 
 logger = logging.getLogger(__name__)
@@ -227,6 +226,7 @@ class CollectionService:
                 }
 
         cohorts: list[CohortData] = []
+        missing = 0
         for i, period in enumerate(periods):
             entries = sorted(
                 stores[i].values(),
@@ -242,6 +242,7 @@ class CollectionService:
                 if loaded is not None:
                     profile, follows = loaded
                 else:
+                    missing += 1
                     profile = UserProfile(
                         portrait=entry["portrait"], user_id=entry["user_id"],
                         user_name=entry["user_name"], nick_name=entry["user_name"],
@@ -258,6 +259,8 @@ class CollectionService:
             )
 
         note = "复用已归档的活动事件（未重新爬取网络）。"
+        if missing:
+            note += f" 其中 {missing} 名用户缺少已归档资料，已按「无关注」处理（其成分贡献可能偏低）。"
         return ActivityHistoryDataset(
             forum_name=forum_name,
             periods=periods,
@@ -289,12 +292,16 @@ class CollectionService:
         periods = sorted(periods, key=lambda p: p.start_ts)
         start_ts = periods[0].start_ts
         end_ts = periods[-1].end_ts
+        contiguous = all(
+            periods[i].start_ts <= periods[i - 1].end_ts + 1 for i in range(1, len(periods))
+        )
         coverage = self.db.get_activity_coverage(forum_name)
         covered = (
             coverage is not None
             and coverage.get("sort") == sort
             and int(coverage.get("coverage_start_ts", 0)) <= start_ts
             and int(coverage.get("coverage_end_ts", 0)) >= end_ts
+            and int(coverage.get("max_users", 0) or 0) >= max_users_per_period
         )
         if covered and not refresh:
             return self._dataset_from_events(forum_name, periods, sort, max_users_per_period)
@@ -316,6 +323,10 @@ class CollectionService:
         for cohort in dataset.cohorts:
             for sample in cohort.samples:
                 self.db.save_profile_and_follows(sample.profile, sample.followed_forums)
-        if not dataset.truncated:
-            self.db.set_activity_coverage(forum_name, sort, start_ts, end_ts)
+        if not dataset.truncated and contiguous:
+            self.db.set_activity_coverage(
+                forum_name, sort, start_ts, end_ts, max_users_per_period
+            )
+        elif not contiguous:
+            dataset.note += " 传入时间段不连续，未登记为连续覆盖区间（下次查询将重新抓取）。"
         return dataset

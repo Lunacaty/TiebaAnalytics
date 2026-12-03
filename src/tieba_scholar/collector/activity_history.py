@@ -19,7 +19,6 @@ Precision vs. coverage
 from __future__ import annotations
 
 import logging
-import math
 import random
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -188,15 +187,13 @@ class ForumActivityHistoryCollector:
         if upper <= 0:
             return None
 
-        first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
-        first_objs = list(getattr(first, "objs", []) or [])
-        if not first_objs:
-            return None
-        if min(self._thread_ts(t, sort) for t in first_objs) > end_ts:
-            return None  # even the oldest threads on page 1 are newer than the window
-
+        # Page 1 is the *newest* page. For a historical window its threads are
+        # all newer than end_ts, so we must NOT bail out here; instead binary
+        # search for the first page whose oldest thread is at/older than end_ts.
+        # ``page_min_ts`` is non-increasing with page number (descending order),
+        # so the predicate ``page_min <= end_ts`` is monotone False -> True.
         lo, hi = 1, upper
-        start_page = upper
+        start_page: int | None = None
         while lo <= hi:
             mid = (lo + hi) // 2
             res = await self.gateway.call(client.get_threads, forum_name, pn=mid, rn=rn, sort=thread_sort)
@@ -284,6 +281,11 @@ class ForumActivityHistoryCollector:
         min_start = periods[0].start_ts
         max_end = periods[-1].end_ts
 
+        # Respect aiotieba's value ranges to avoid raising inside get_posts.
+        rn = max(2, min(30, int(rn)))
+        comment_limit = max(1, min(50, int(comment_limit)))
+        max_reply_pages = max(1, int(max_reply_pages))
+
         client = self.gateway.client
         thread_sort = _THREAD_SORT_REPLY if sort == "reply" else _THREAD_SORT_CREATE
 
@@ -308,7 +310,13 @@ class ForumActivityHistoryCollector:
             note=" ".join(notes),
         )
         if start_page is None:
-            dataset.note += " 该时间段早于本吧最早帖子或无可读线程，结果为空。"
+            if total_page > max_pages:
+                dataset.note += (
+                    f" 未能在 {max_pages} 页内定位到该时间段（全吧共 {total_page} 页），"
+                    "可能需增大 --max-pages；结果为空。"
+                )
+            else:
+                dataset.note += " 该时间段早于本吧最早帖子或无可读线程，结果为空。"
             dataset.cohorts = [
                 CohortData(label=p.label, member_count=0, samples=[], sampled=0) for p in periods
             ]
@@ -317,6 +325,7 @@ class ForumActivityHistoryCollector:
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
         events: list[dict[str, Any]] = []
         truncated = False
+        stopped_by_time = False
         last_page = min(total_page, max_pages)
         pn = start_page
         done_threads = 0
@@ -324,8 +333,10 @@ class ForumActivityHistoryCollector:
             res = await self.gateway.call(client.get_threads, forum_name, pn=pn, rn=rn, sort=thread_sort)
             threads = list(getattr(res, "objs", []) or [])
             if not threads:
+                stopped_by_time = True
                 break
             if max(self._thread_ts(t, sort) for t in threads) < min_start:
+                stopped_by_time = True
                 break
             for thread in threads:
                 if done_threads >= max_threads:
@@ -358,12 +369,14 @@ class ForumActivityHistoryCollector:
                 break
             pn += 1
 
+        if not stopped_by_time and last_page < total_page:
+            truncated = True  # stopped by page budget before reaching the window floor
         dataset.truncated = truncated
         dataset.events = events
         if truncated:
-            dataset.note += f" 已达线程预算 {max_threads}，采样可能不完整。"
+            dataset.note += f" 已达线程/页预算（线程 {max_threads}，页 {max_pages}），采样可能不完整。"
         elif last_page < total_page:
-            dataset.note += f" 已到页预算 {max_pages}（全吧共 {total_page} 页），更早时间段可能缺失。"
+            dataset.note += f" 已到页预算 {max_pages}（全吧共 {total_page} 页）。"
 
         # Build samples per period.
         total_users = sum(len(s) for s in stores)

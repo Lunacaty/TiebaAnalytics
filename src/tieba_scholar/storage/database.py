@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS activity_coverage (
     sort TEXT NOT NULL,
     coverage_start_ts INTEGER NOT NULL,
     coverage_end_ts INTEGER NOT NULL,
+    max_users INTEGER DEFAULT 0,
     fetched_at TEXT NOT NULL
 );
 """
@@ -212,6 +213,10 @@ class ScholarDatabase:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight migration for databases created before max_users existed.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_coverage)").fetchall()}
+            if "max_users" not in columns:
+                conn.execute("ALTER TABLE activity_coverage ADD COLUMN max_users INTEGER DEFAULT 0")
 
     def upsert_user(self, profile: UserProfile) -> None:
         with self._connect() as conn:
@@ -787,28 +792,36 @@ class ScholarDatabase:
             return dict(row) if row is not None else None
 
     def set_activity_coverage(
-        self, forum_name: str, sort: str, start_ts: int, end_ts: int
+        self, forum_name: str, sort: str, start_ts: int, end_ts: int, max_users: int = 0
     ) -> None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM activity_coverage WHERE forum_name = ?", (forum_name,)
             ).fetchone()
-            if row is not None and not (end_ts < row["coverage_start_ts"] or start_ts > row["coverage_end_ts"]):
-                # overlapping or adjacent windows -> union
+            if (
+                row is not None
+                and row["sort"] == sort
+                and int(row["max_users"] or 0) > 0
+                and not (end_ts < row["coverage_start_ts"] or start_ts > row["coverage_end_ts"])
+            ):
+                # same sort + overlapping/adjacent windows -> union. Use the
+                # smaller user cap as the guaranteed archived depth across both.
                 start_ts = min(start_ts, row["coverage_start_ts"])
                 end_ts = max(end_ts, row["coverage_end_ts"])
+                max_users = min(int(row["max_users"] or 0), int(max_users or 0))
             conn.execute(
                 """
                 INSERT INTO activity_coverage
-                    (forum_name, sort, coverage_start_ts, coverage_end_ts, fetched_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (forum_name, sort, coverage_start_ts, coverage_end_ts, max_users, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(forum_name) DO UPDATE SET
                     sort = excluded.sort,
                     coverage_start_ts = excluded.coverage_start_ts,
                     coverage_end_ts = excluded.coverage_end_ts,
+                    max_users = excluded.max_users,
                     fetched_at = excluded.fetched_at
                 """,
-                (forum_name, sort, start_ts, end_ts, utc_now_iso()),
+                (forum_name, sort, start_ts, end_ts, int(max_users or 0), utc_now_iso()),
             )
 
     @staticmethod

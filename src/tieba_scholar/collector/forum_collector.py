@@ -48,6 +48,10 @@ class ForumCollector:
         filtered_low = 0
         concurrency = max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
 
+        # Tieba's member/rank list redirects pages > 500 back to page 1.
+        if strategy in ("member_list", "rank_list"):
+            pages = min(pages, 500)
+
         def _add(prof: UserProfile, lvl: int) -> None:
             nonlocal filtered_low
             if lvl < level_to_out:

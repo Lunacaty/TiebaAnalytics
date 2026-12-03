@@ -160,6 +160,48 @@ class TestBuildPeriods(unittest.TestCase):
             build_periods("2024-03-01", "2024-01-01", 2)
 
 
+class FakeTwoPageClient:
+    """Page 1 = all P2 threads, page 2 = all P1 threads (tests page localization)."""
+
+    def __init__(self) -> None:
+        u1, u2, u3, u4 = (_user(i) for i in range(1, 5))
+        self.pages = {
+            1: [
+                FThread(tid=1, create_time=T0 + 1200, last_time=T0 + 1200, user=u1),
+                FThread(tid=2, create_time=T0 + 1300, last_time=T0 + 1300, user=u2),
+            ],
+            2: [
+                FThread(tid=3, create_time=T0 + 200, last_time=T0 + 200, user=u3),
+                FThread(tid=4, create_time=T0 + 300, last_time=T0 + 300, user=u4),
+            ],
+        }
+        self._users = {u.user_id: u for u in (u1, u2, u3, u4)}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def get_threads(self, fname, pn=1, rn=30, sort=6, is_good=False):
+        objs = sorted(
+            self.pages.get(pn, []),
+            key=lambda t: (t.last_time if sort == 6 else t.create_time),
+            reverse=True,
+        )
+        return FThreads(objs=objs, page=FPage(total_page=2, has_more=pn < 2))
+
+    async def get_posts(self, tid, pn=1, rn=30, sort=1, only_thread_author=False, with_comments=False, comment_sort_by_agree=True, comment_rn=4):
+        return FPosts(objs=[], page=FPage(total_page=1, has_more=False))
+
+    async def get_homepage(self, id_, pn=1):
+        idx = int(id_) - 80000 if isinstance(id_, int) else int(str(id_).rsplit("act", 1)[-1])
+        return type("H", (), {"user": self._users[80000 + idx]})()
+
+    async def get_follow_forums(self, id_, pn=1, rn=50):
+        return FFollowForums(objs=[FFollow(1, "X", 8, 100)], has_more=False)
+
+
 class TestActivityHistory(unittest.TestCase):
     def test_default_sort_is_publish_time(self) -> None:
         import inspect
@@ -212,6 +254,28 @@ class TestActivityHistory(unittest.TestCase):
         ds = self._collect(periods, sort="create")
         self.assertEqual(ds.threads_scanned, 0)
         self.assertEqual([c.member_count for c in ds.cohorts], [0])
+
+    def test_historical_window_locates_older_pages(self) -> None:
+        """A past window lies on page 2 while page 1 is entirely newer."""
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+
+        async def _run():
+            async with TiebaGateway(cfg, client_factory=FakeTwoPageClient) as gw:
+                collector = ForumActivityHistoryCollector(gw)
+                return await collector.collect_forum_activity_history(
+                    "老吧",
+                    [ActivityPeriod("P1", T0, T0 + 1000)],
+                    sort="create",
+                    max_pages=10,
+                    max_threads=100,
+                    with_comments=False,
+                    max_users_per_period=10,
+                )
+
+        ds = asyncio.run(_run())
+        self.assertEqual(ds.threads_scanned, 2)  # only page 2 (P1 threads)
+        self.assertEqual(ds.cohorts[0].member_count, 2)  # u3, u4
+        self.assertFalse(ds.truncated)
 
 
 if __name__ == "__main__":

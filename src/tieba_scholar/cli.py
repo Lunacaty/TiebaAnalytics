@@ -22,10 +22,8 @@ from .analytics.history_stats import analyze_history
 from .analytics.user_stats import analyze_user_dataset
 from .collector.forum_collector import ForumCollector
 from .collector.gateway import TiebaGateway
-from .collector.history_collector import ForumHistoryCollector
-from .collector.activity_history import ForumActivityHistoryCollector, build_periods
+from .collector.activity_history import build_periods
 from .collector.cache import CollectionService
-from .collector.user_collector import UserCollector
 from .config import AppConfig
 from .reporting.report_generator import (
     generate_forum_html_report,
@@ -318,6 +316,13 @@ def family(
                 for name, samples in zip(others, collected):
                     samples_by_forum[name] = samples
 
+        if len(samples_by_forum) < 2:
+            console.print(
+                "[red]可用贴吧不足 2 个，无法计算家族亲和度。[/red] "
+                "请用 --forums 显式指定更多吧名，或增大 --discover/--sample 以便发现更多成员吧。"
+            )
+            return
+
         report = analyze_affinity(
             samples_by_forum,
             level_to_valid=level_valid,
@@ -337,13 +342,14 @@ def family(
             pair_table.add_row(p.a, p.b, f"{p.cosine:.3f}", f"{p.jsd_similarity:.3f}", f"{p.bhattacharyya:.3f}")
         console.print(pair_table)
 
-        dist_table = Table(title=f"成分距离矩阵（{distance_metric}）")
+        dist_table = Table(title=f"成分距离矩阵（{report.distance_metric}）")
         dist_table.add_column("吧")
         for f in report.forums:
             dist_table.add_column(f, justify="right")
-        matrix = report.distances["hellinger"] if distance_metric == "hellinger" else report.distances["jsd"]
+        matrix = report.distances.get(report.distance_metric) or report.distances.get("hellinger") or []
         for i, f in enumerate(report.forums):
-            dist_table.add_row(f, *[f"{matrix[i][j]:.2f}" for j in range(len(report.forums))])
+            row = matrix[i] if i < len(matrix) else []
+            dist_table.add_row(f, *[f"{row[j]:.2f}" for j in range(min(len(row), len(report.forums)))])
         console.print(dist_table)
 
         cluster_table = Table(title="族群聚类与中心性")

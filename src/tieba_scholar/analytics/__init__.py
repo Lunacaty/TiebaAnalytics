@@ -1,3 +1,13 @@
+from .affinity import (
+    AffinityReport,
+    CompositionTable,
+    analyze_affinity,
+    build_composition_table,
+    classical_mds,
+    correspondence_analysis,
+    distance_matrix,
+    pairwise_affinity,
+)
 from .forum_stats import (
     ForumAnalyticsReport,
     ForumComparisonReport,
@@ -5,6 +15,7 @@ from .forum_stats import (
     compare_forum_snapshots,
     export_cooccurrence_gexf,
 )
+from .history_stats import CohortData, HistoryReport, analyze_history
 from .metrics import (
     benjamini_hochberg_fdr,
     burstiness_index,
@@ -23,10 +34,21 @@ __all__ = [
     "ForumAnalyticsReport",
     "ForumComparisonReport",
     "UserAnalyticsReport",
+    "AffinityReport",
+    "CompositionTable",
+    "CohortData",
+    "HistoryReport",
     "analyze_forum_snapshot",
     "compare_forum_snapshots",
     "export_cooccurrence_gexf",
     "analyze_user_dataset",
+    "analyze_affinity",
+    "build_composition_table",
+    "pairwise_affinity",
+    "distance_matrix",
+    "correspondence_analysis",
+    "classical_mds",
+    "analyze_history",
     "wilson_ci",
     "shannon_entropy",
     "pielou_evenness",

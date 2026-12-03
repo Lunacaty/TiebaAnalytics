@@ -12,14 +12,17 @@ from rich.console import Console
 from rich.table import Table
 
 from .ai.profiler import AIProfiler
+from .analytics.affinity import analyze_affinity
 from .analytics.forum_stats import (
     analyze_forum_snapshot,
     compare_forum_snapshots,
     export_cooccurrence_gexf,
 )
+from .analytics.history_stats import analyze_history
 from .analytics.user_stats import analyze_user_dataset
 from .collector.forum_collector import ForumCollector
 from .collector.gateway import TiebaGateway
+from .collector.history_collector import ForumHistoryCollector
 from .collector.user_collector import UserCollector
 from .config import AppConfig
 from .reporting.report_generator import (
@@ -231,6 +234,195 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
     json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     gexf_path = export_cooccurrence_gexf(report, target_dir / f"{snapshot_id}_network.gexf")
     console.print(f"[green]已导出:[/green] {csv_path} | {json_path} | {gexf_path}")
+
+
+@main.command()
+@click.argument("center_forum")
+@click.option("--forums", default="", help="逗号分隔的其他吧名")
+@click.option("--discover", "discover_n", default=0, show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
+@click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
+@click.option("--pages", default=3, show_default=True, help="每个吧采集的成员列表页数")
+@click.option("--sample", "sample_per_forum", default=120, show_default=True, help="每个吧最多分析的成员数")
+@click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
+@click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
+@click.option("--out-dir", default=None)
+@click.pass_obj
+def family(
+    cfg: AppConfig,
+    center_forum: str,
+    forums: str,
+    discover_n: int,
+    match: str,
+    pages: int,
+    sample_per_forum: int,
+    level_valid: int,
+    distance_metric: str,
+    out_dir: str | None,
+) -> None:
+    """分析多个贴吧之间的家族亲和度与成分距离（中心吧 + 衍生吧）。"""
+    from collections import Counter
+
+    async def _run() -> None:
+        names = [center_forum] + [x.strip() for x in forums.split(",") if x.strip()]
+        async with TiebaGateway(cfg.tieba) as gw:
+            collector = ForumCollector(gw)
+
+            async def _collect(name: str):
+                _, samples = await collector.collect_forum_composition(
+                    name,
+                    strategy="member_list",
+                    pages=pages,
+                    level_to_out=1,
+                    level_to_valid=level_valid,
+                    max_members=sample_per_forum,
+                )
+                return samples
+
+            center_samples = await _collect(center_forum)
+            samples_by_forum = {center_forum: center_samples}
+
+            if discover_n and len(names) == 1:
+                counter: Counter[str] = Counter()
+                for s in center_samples:
+                    if s.privacy_hidden:
+                        continue
+                    for ff in s.followed_forums:
+                        if ff.level >= level_valid and ff.fname != center_forum:
+                            counter[ff.fname] += 1
+                candidates = [n for n, _ in counter.most_common()]
+                if match:
+                    candidates = [n for n in candidates if match in n]
+                names += candidates[:discover_n]
+
+            others = names[1:]
+            if others:
+                collected = await asyncio.gather(*(_collect(n) for n in others))
+                for name, samples in zip(others, collected):
+                    samples_by_forum[name] = samples
+
+        report = analyze_affinity(
+            samples_by_forum,
+            level_to_valid=level_valid,
+            distance_metric=distance_metric,
+        )
+
+        console.print(f"[bold]家族成员:[/bold] {', '.join(report.forums)}")
+        console.print(f"[bold]中心吧（特征向量中心性最高）:[/bold] [cyan]{report.center}[/cyan]")
+
+        pair_table = Table(title="家族亲和度 Top 20（TF-IDF 余弦 / JSD 相似度）")
+        pair_table.add_column("吧 A")
+        pair_table.add_column("吧 B")
+        pair_table.add_column("余弦亲和", justify="right")
+        pair_table.add_column("JSD 相似", justify="right")
+        pair_table.add_column("Bhattacharyya", justify="right")
+        for p in report.pairwise[:20]:
+            pair_table.add_row(p.a, p.b, f"{p.cosine:.3f}", f"{p.jsd_similarity:.3f}", f"{p.bhattacharyya:.3f}")
+        console.print(pair_table)
+
+        dist_table = Table(title=f"成分距离矩阵（{distance_metric}）")
+        dist_table.add_column("吧")
+        for f in report.forums:
+            dist_table.add_column(f, justify="right")
+        matrix = report.distances["hellinger"] if distance_metric == "hellinger" else report.distances["jsd"]
+        for i, f in enumerate(report.forums):
+            dist_table.add_row(f, *[f"{matrix[i][j]:.2f}" for j in range(len(report.forums))])
+        console.print(dist_table)
+
+        cluster_table = Table(title="族群聚类与中心性")
+        cluster_table.add_column("吧")
+        cluster_table.add_column("族群", justify="right")
+        cluster_table.add_column("加权度", justify="right")
+        cluster_table.add_column("特征向量中心性", justify="right")
+        for row in report.centrality:
+            cluster_table.add_row(
+                row.forum,
+                str(report.clusters.get(row.forum, "-")),
+                f"{row.weighted_degree:.3f}",
+                f"{row.eigenvector:.3f}",
+            )
+        console.print(cluster_table)
+
+        target_dir = Path(out_dir) if out_dir else cfg.output_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        json_path = target_dir / f"family_{center_forum}.json"
+        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[green]结果已保存:[/green] {json_path}")
+
+    asyncio.run(_run())
+
+
+@main.command()
+@click.argument("forum_name")
+@click.option("--cohorts", default=8, show_default=True, help="按成员加入顺序划分的批次数量")
+@click.option("--sample", "sample_per_cohort", default=60, show_default=True, help="每批最多分析的成员数")
+@click.option("--max-pages", default=500, show_default=True, help="成员列表最多抓取页数（上限 500）")
+@click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
+@click.option("--out-dir", default=None)
+@click.pass_obj
+def history(
+    cfg: AppConfig,
+    forum_name: str,
+    cohorts: int,
+    sample_per_cohort: int,
+    max_pages: int,
+    level_valid: int,
+    out_dir: str | None,
+) -> None:
+    """按成员加入顺序（新→旧）近似还原吧的成分发展历史。"""
+    async def _run() -> None:
+        async with TiebaGateway(cfg.tieba) as gw:
+            collector = ForumHistoryCollector(gw)
+            dataset = await collector.collect_forum_history(
+                forum_name,
+                cohorts=cohorts,
+                sample_per_cohort=sample_per_cohort,
+                max_pages=max_pages,
+            )
+        report = analyze_history(
+            dataset.cohorts,
+            forum_name=forum_name,
+            level_to_valid=level_valid,
+            note=dataset.note,
+        )
+
+        console.print(f"[bold]{forum_name}吧[/bold] 成员页数={dataset.total_pages} 列表成员≈{dataset.total_members_listed} 截断={dataset.truncated}")
+        console.print(f"[yellow]说明:[/yellow] {dataset.note}")
+
+        table = Table(title="成分发展历史（各批次 Top 关联吧覆盖率）")
+        table.add_column("批次")
+        table.add_column("成员数", justify="right")
+        for ctx in report.contexts[:8]:
+            table.add_column(ctx, justify="right")
+        for i, label in enumerate(report.cohort_labels):
+            row = [label, str(report.cohort_member_counts[i])]
+            row += [f"{report.timeline[i][j] * 100:.1f}%" for j in range(min(8, len(report.contexts)))]
+            table.add_row(*row)
+        console.print(table)
+
+        drift_table = Table(title="相邻批次成分漂移（JSD，越大变化越剧烈）")
+        drift_table.add_column("批次区间")
+        drift_table.add_column("JSD", justify="right")
+        for i, value in enumerate(report.drift):
+            drift_table.add_row(f"{report.cohort_labels[i]} → {report.cohort_labels[i + 1]}", f"{value:.4f}")
+        console.print(drift_table)
+
+        if report.rising:
+            rg = Table(title="升起的关联吧（最早批 → 最新批 覆盖率变化）")
+            rg.add_column("吧")
+            rg.add_column("最早", justify="right")
+            rg.add_column("最新", justify="right")
+            rg.add_column("Δ", justify="right")
+            for item in report.rising[:10]:
+                rg.add_row(item["forum"], f"{item['first_coverage'] * 100:.1f}%", f"{item['last_coverage'] * 100:.1f}%", f"{item['delta'] * 100:+.1f}pp")
+            console.print(rg)
+
+        target_dir = Path(out_dir) if out_dir else cfg.output_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        json_path = target_dir / f"history_{forum_name}.json"
+        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[green]结果已保存:[/green] {json_path}")
+
+    asyncio.run(_run())
 
 
 @main.command()

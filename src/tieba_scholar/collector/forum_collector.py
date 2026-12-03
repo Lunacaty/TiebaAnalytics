@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import uuid
 from typing import Any, Callable
 
@@ -13,6 +14,7 @@ from ..models import (
     ForumSnapshotMeta,
     UserProfile,
 )
+from .concurrency import fetch_pages
 from .gateway import TiebaGateway
 from .user_collector import UserCollector, _extract_profile
 
@@ -44,66 +46,63 @@ class ForumCollector:
         client = self.gateway.client
         seen: dict[str, tuple[UserProfile, int]] = {}
         filtered_low = 0
+        concurrency = max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
+
+        def _add(prof: UserProfile, lvl: int) -> None:
+            nonlocal filtered_low
+            if lvl < level_to_out:
+                filtered_low += 1
+                return
+            seen.setdefault(prof.canonical_key, (prof, lvl))
 
         if strategy == "member_list":
-            for pn in range(1, pages + 1):
-                res = await self.gateway.call(client.get_member_users, forum_name, pn=pn)
-                objs = (res.objs if hasattr(res, "objs") else list(res))
-                if not objs:
-                    break
-                for m in objs:
+            page_results = await fetch_pages(
+                lambda pn: self.gateway.call(client.get_member_users, forum_name, pn=pn),
+                max_pages=pages,
+                concurrency=concurrency,
+            )
+            for res in page_results:
+                for m in getattr(res, "objs", []) or []:
                     lvl = int(getattr(m, "level", 1) or 1)
-                    if lvl < level_to_out:
-                        filtered_low += 1
-                        continue
                     prof = UserProfile(
                         portrait=str(getattr(m, "portrait", "") or ""),
                         user_name=str(getattr(m, "user_name", "") or ""),
                         nick_name=str(getattr(m, "nick_name", "") or getattr(m, "user_name", "") or ""),
                     )
-                    seen.setdefault(prof.canonical_key, (prof, lvl))
-                if not getattr(res, "has_more", False):
-                    break
+                    _add(prof, lvl)
 
         elif strategy == "rank_list":
-            for pn in range(1, pages + 1):
-                res = await self.gateway.call(client.get_rank_users, forum_name, pn=pn)
-                objs = (res.objs if hasattr(res, "objs") else list(res))
-                if not objs:
-                    break
-                for m in objs:
+            page_results = await fetch_pages(
+                lambda pn: self.gateway.call(client.get_rank_users, forum_name, pn=pn),
+                max_pages=pages,
+                concurrency=concurrency,
+            )
+            for res in page_results:
+                for m in getattr(res, "objs", []) or []:
                     lvl = int(getattr(m, "level", 1) or 1)
-                    if lvl < level_to_out:
-                        filtered_low += 1
-                        continue
                     prof = UserProfile(
                         user_id=int(getattr(m, "user_id", 0) or 0),
                         portrait=str(getattr(m, "portrait", "") or ""),
                         user_name=str(getattr(m, "user_name", "") or ""),
                         nick_name=str(getattr(m, "nick_name", "") or getattr(m, "user_name", "") or ""),
                     )
-                    seen.setdefault(prof.canonical_key, (prof, lvl))
-                if not getattr(res, "has_more", False):
-                    break
+                    _add(prof, lvl)
 
         elif strategy == "active_threads":
-            for pn in range(1, pages + 1):
-                res = await self.gateway.call(client.get_threads, forum_name, pn=pn, rn=30)
-                objs = (res.objs if hasattr(res, "objs") else list(res))
-                if not objs:
-                    break
-                for th in objs:
+            page_results = await fetch_pages(
+                lambda pn: self.gateway.call(client.get_threads, forum_name, pn=pn, rn=30),
+                max_pages=pages,
+                concurrency=concurrency,
+            )
+            for res in page_results:
+                for th in getattr(res, "objs", []) or []:
                     author = getattr(th, "user", None)
                     if author is None:
                         continue
                     lvl = int(getattr(author, "level", 1) or 1)
-                    if lvl < level_to_out:
-                        filtered_low += 1
-                        continue
                     prof = _extract_profile(author)
-                    seen.setdefault(prof.canonical_key, (prof, lvl))
-                if not getattr(res, "has_more", False):
-                    break
+                    _add(prof, lvl)
+
         else:
             raise ValueError(f"Unsupported sampling strategy: {strategy}")
 
@@ -119,6 +118,7 @@ class ForumCollector:
         level_to_valid: int = 4,
         enrich_profile: bool = True,
         follow_forum_pages: int = 5,
+        max_members: int | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> tuple[ForumSnapshotMeta, list[ForumMemberSample]]:
         """Collect forum members, their demographic profiles, and their followed forums."""
@@ -132,6 +132,9 @@ class ForumCollector:
         qualified, filtered_low = await self.sample_members(
             forum_name, strategy=strategy, pages=pages, level_to_out=level_to_out
         )
+        if max_members is not None and len(qualified) > max_members:
+            rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
+            qualified = rng.sample(qualified, max_members)
         total = len(qualified)
         done = 0
 
@@ -161,7 +164,15 @@ class ForumCollector:
                 privacy_hidden=hidden,
             )
 
-        samples = await asyncio.gather(*(_process_member(p, lvl) for p, lvl in qualified))
+        # Process members in bounded batches: many profiles fetched concurrently,
+        # but never thousands of pending tasks at once.
+        batch_size = max(1, int(getattr(self.gateway.config, "max_concurrency", 8)) * 4)
+        samples: list[ForumMemberSample] = []
+        for start in range(0, total, batch_size):
+            batch = qualified[start : start + batch_size]
+            samples.extend(
+                await asyncio.gather(*(_process_member(p, lvl) for p, lvl in batch))
+            )
         valid_users = sum(
             1
             for s in samples

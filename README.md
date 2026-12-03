@@ -11,6 +11,8 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
 - **共现网络**：Top-N 关联吧的 Jaccard / PMI / Lift，可导出 Gephi 网络文件。
 - **双吧对比**：对两个快照的关联吧做卡方检验，并用 Benjamini–Hochberg FDR 校正，列出显著差异项。
 - **离线下钻**：基于已保存快照，对同时关注某关联吧的人群做交叉下钻，无需再次请求网络。
+- **家族亲和与成分距离**：把每个吧表示为其成员「关注吧分布」的向量，计算多个吧之间的**受众相似度**（TF-IDF 余弦 / JSD / Bhattacharyya）与**成分距离**（Hellinger / Aitchison / JSD），并用对应分析（CA）降维、社区发现与中心性自动识别「中心吧 + 衍生吧」的家族结构。
+- **成分发展历史**：按成员加入顺序（成员列表新→旧）分代，近似还原一个吧的兴趣成分随时间（序数分代）的变化、批次间漂移与升/降的关联吧。
 - **用户分析**：历史主题帖与回复/楼中楼、关注贴吧、关注/粉丝关系；24×7 作息热力图、Burstiness、TTR 词汇丰富度、关键词、互动与社交资本指标。
 - **AI 辅助（可选）**：兼容 OpenAI / DeepSeek / Qwen / Ollama 等 OpenAI 兼容接口及 Gemini；未配置密钥时自动回退为规则化统计结论。
 - **多种交付格式**：SQLite WAL 数据库、自包含 HTML 报告（内嵌图表）、Markdown、CSV 二分边表、GEXF 网络。
@@ -20,10 +22,12 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
 ```text
 aiotieba.Client ──采集──> 领域模型 ──入库──> SQLite (WAL)
                                       │
-                                      ├─> 统计分析 (metrics / forum_stats / user_stats)
+                                      ├─> 统计分析 (metrics / forum_stats / user_stats / affinity / history_stats)
                                       ├─> AI 画像 (可选)
                                       └─> 报告导出 (HTML / Markdown / CSV / GEXF)
 ```
+
+> **成员接口限制**：贴吧没有「按指定时间查询成员」的接口。成员列表（`/bawu2/platform/listMemberInfo`）按关注先后返回（新成员在前、老成员在后），且最多 500 页（约 1.2 万成员，超出会跳回第一页）。因此「成分发展历史」是按加入顺序的**序数分代近似**，并存在「已取关成员缺失」的幸存者偏差；需要 STOKEN 才能读取成员列表。
 
 ## 三、快速安装与配置
 
@@ -69,7 +73,14 @@ tieba-scholar compare snap_aaaaaa snap_bbbbbb
 # 5. 导出数据集（CSV 二分边表 + JSON + Gephi GEXF）
 tieba-scholar export snap_xxxxxxxxxx
 
-# 6. 启动 FastAPI 服务与网页控制台（http://127.0.0.1:8000）
+# 6. 家族亲和与成分距离（中心吧 + 衍生吧；可自动发现或显式列举）
+tieba-scholar family bangdream --forums "邦多利抗压,邦多利黑泥,丰川祥子,千早爱音吐槽,丰川祥子吐槽" --pages 3 --sample 120
+tieba-scholar family bangdream --discover 8 --match 邦多利
+
+# 7. 成分发展历史（按成员加入顺序分代近似，需 STOKEN）
+tieba-scholar history bangdream --cohorts 8 --sample 60
+
+# 8. 启动 FastAPI 服务与网页控制台（http://127.0.0.1:8000）
 tieba-scholar serve --port 8000
 ```
 
@@ -98,11 +109,15 @@ tieba-scholar/
 │   ├── storage/database.py          # SQLite WAL 持久化与 CSV 导出
 │   ├── collector/
 │   │   ├── gateway.py               # aiotieba.Client 异步网关（限速/并发/重试）
+│   │   ├── concurrency.py           # 受限并发与分页并发抓取
 │   │   ├── forum_collector.py       # 单吧多源采样与交叉下钻
+│   │   ├── history_collector.py     # 按成员加入顺序近似还原成分历史
 │   │   └── user_collector.py        # 用户档案、历史主帖/回复、关注吧与社交图谱
 │   ├── analytics/
 │   │   ├── metrics.py               # Wilson CI / Shannon / Pielou / HHI / Gini / Burstiness / PMI / Chi2+FDR
 │   │   ├── forum_stats.py           # 单吧多维统计、共现网络与双吧对比
+│   │   ├── affinity.py             # 家族亲和/成分距离/对应分析/社区发现/中心性
+│   │   ├── history_stats.py         # 分代成分时间线、漂移与升降关联吧
 │   │   └── user_stats.py            # 用户时间动力学、文本特征与社交资本统计
 │   ├── ai/
 │   │   ├── llm_client.py            # OpenAI 兼容 / Gemini 异步客户端

@@ -1,0 +1,238 @@
+"""Approximate forum-composition history via member-list ordering.
+
+Why this exists
+---------------
+Tieba exposes **no** API to query "members who joined before time T". The only
+member endpoint (``get_member_users`` -> ``/bawu2/platform/listMemberInfo``)
+returns the *latest followed users* page by page, newest first and oldest last.
+We therefore reconstruct an **ordinal timeline**: split the full member list
+(reversed to oldest -> newest) into cohorts and treat each cohort as a proxy
+"generation". This is an approximation, documented by ``ForumHistoryDataset.note``.
+
+Hard limits of the proxy:
+* The member page list is capped at 500 pages; beyond that Baidu redirects to
+  page 1. So this only covers forums with roughly < 12,000 members.
+* Members who unfollowed are absent -> survivorship bias in older cohorts.
+* Cohorts are ordinal, not calendar dates (no join timestamps are exposed).
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from ..analytics.history_stats import CohortData
+from ..models import ForumMemberSample, UserProfile
+from .concurrency import run_bounded
+from .gateway import TiebaGateway
+from .user_collector import UserCollector
+
+logger = logging.getLogger(__name__)
+
+MAX_MEMBER_PAGES = 500  # Baidu redirects page > 500 back to page 1
+TIME_FILTER_SUPPORTED = False
+TIME_FILTER_NOTE = (
+    "贴吧未提供按时间查询成员的接口；成员列表按关注先后返回（新成员在前、老成员在后），"
+    "因此历史分层是按加入顺序的「序数分代」而非日历时间。"
+)
+
+
+@dataclass(slots=True)
+class ForumHistoryDataset:
+    forum_name: str
+    total_pages: int
+    total_members_listed: int
+    truncated: bool
+    max_pages: int
+    cohorts: list[CohortData] = field(default_factory=list)
+    note: str = ""
+    time_filter_supported: bool = TIME_FILTER_SUPPORTED
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "forum_name": self.forum_name,
+            "total_pages": self.total_pages,
+            "total_members_listed": self.total_members_listed,
+            "truncated": self.truncated,
+            "max_pages": self.max_pages,
+            "time_filter_supported": self.time_filter_supported,
+            "note": self.note,
+            "cohorts": [c.to_dict() for c in self.cohorts],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.to_meta_dict()
+        data["cohorts"] = [
+            {**c.to_dict(), "samples": [s.profile.to_dict() for s in c.samples]}
+            for c in self.cohorts
+        ]
+        return data
+
+
+class ForumHistoryCollector:
+    """Collect an approximate composition history for one forum."""
+
+    def __init__(self, gateway: TiebaGateway) -> None:
+        self.gateway = gateway
+        self.user_collector = UserCollector(gateway)
+
+    def _concurrency(self) -> int:
+        return max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
+
+    async def _fetch_member_pages(self, forum_name: str, max_pages: int) -> tuple[dict[int, list[Any]], int, bool]:
+        client = self.gateway.client
+        first = await self.gateway.call(client.get_member_users, forum_name, pn=1)
+        first_objs = list(getattr(first, "objs", []) or [])
+        page_meta = getattr(first, "page", None)
+        total_page = int(getattr(page_meta, "total_page", 1) or 1)
+        truncated = total_page > max_pages
+        last = min(total_page, max_pages)
+
+        pages: dict[int, list[Any]] = {1: first_objs}
+        if last > 1:
+            nums = list(range(2, last + 1))
+            results = await run_bounded(
+                nums,
+                lambda pn: self.gateway.call(client.get_member_users, forum_name, pn=pn),
+                limit=self._concurrency(),
+            )
+            for pn, res in zip(nums, results):
+                if res is not None:
+                    pages[pn] = list(getattr(res, "objs", []) or [])
+        return pages, total_page, truncated
+
+    @staticmethod
+    def _ordered_members(pages: dict[int, list[Any]], last_page: int) -> list[Any]:
+        """Members ordered oldest -> newest (page order is newest -> oldest)."""
+        newest_first: list[Any] = []
+        seen: set[str] = set()
+        for pn in range(1, last_page + 1):
+            for member in pages.get(pn, []):
+                key = str(getattr(member, "portrait", "") or getattr(member, "user_name", ""))
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                newest_first.append(member)
+        return list(reversed(newest_first))
+
+    async def collect_forum_history(
+        self,
+        forum_name: str,
+        *,
+        cohorts: int = 8,
+        sample_per_cohort: int = 60,
+        max_pages: int = MAX_MEMBER_PAGES,
+        follow_forum_pages: int = 5,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> ForumHistoryDataset:
+        pages, total_page, truncated = await self._fetch_member_pages(forum_name, max_pages)
+        last_page = min(total_page, max_pages)
+        ordered = self._ordered_members(pages, last_page)
+        total_listed = len(ordered)
+
+        notes = [TIME_FILTER_NOTE]
+        if truncated:
+            notes.append(
+                f"成员页数 {total_page} 超过 {max_pages} 页上限，仅覆盖最新约 {total_listed} 名成员，历史最老部分缺失。"
+            )
+        notes.append("已取消关注的成员不在列表中，早期分代存在幸存者偏差。")
+
+        dataset = ForumHistoryDataset(
+            forum_name=forum_name,
+            total_pages=total_page,
+            total_members_listed=total_listed,
+            truncated=truncated,
+            max_pages=max_pages,
+            note=" ".join(notes),
+        )
+
+        if total_listed == 0:
+            return dataset
+
+        n_cohorts = max(1, min(cohorts, total_listed))
+        bounds: list[tuple[int, int]] = []
+        for k in range(n_cohorts):
+            start = (total_listed * k) // n_cohorts
+            end = (total_listed * (k + 1)) // n_cohorts
+            bounds.append((start, end))
+
+        # Sample members per cohort (deterministic per forum+cohort).
+        sampled: list[tuple[int, Any]] = []
+        cohort_objs: list[list[Any]] = []
+        for k, (start, end) in enumerate(bounds):
+            chunk = ordered[start:end]
+            cohort_objs.append(chunk)
+            if not chunk:
+                continue
+            take = min(sample_per_cohort, len(chunk))
+            rng = random.Random(f"{forum_name}:{k}")
+            chosen = rng.sample(chunk, take) if take < len(chunk) else list(chunk)
+            sampled.extend((k, member) for member in chosen)
+
+        total_tasks = len(sampled)
+        done = 0
+
+        async def _build(item: tuple[int, Any]) -> tuple[int, ForumMemberSample] | None:
+            nonlocal done
+            cohort_index, member = item
+            portrait = str(getattr(member, "portrait", "") or "")
+            user_name = str(getattr(member, "user_name", "") or "")
+            level = int(getattr(member, "level", 0) or 0)
+            ident: str | int = portrait or user_name
+            profile = UserProfile(portrait=portrait, user_name=user_name, nick_name=user_name)
+            try:
+                enriched = await self.user_collector.resolve_profile(ident)
+                if enriched.portrait or enriched.user_id:
+                    profile = enriched
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("history profile resolve failed for %s: %s", ident, exc)
+
+            try:
+                follows, hidden = await self.user_collector.fetch_follow_forums(
+                    profile.canonical_key,
+                    profile.user_id or profile.portrait or ident,
+                    max_pages=follow_forum_pages,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("history follow fetch failed for %s: %s", ident, exc)
+                follows, hidden = [], True
+            profile.follow_forums_hidden = hidden
+
+            done += 1
+            if progress_cb is not None:
+                progress_cb(done, total_tasks)
+            return cohort_index, ForumMemberSample(
+                profile=profile,
+                target_forum_level=level,
+                followed_forums=follows,
+                privacy_hidden=hidden,
+            )
+
+        built = await run_bounded(sampled, _build, limit=self._concurrency())
+        per_cohort: list[list[ForumMemberSample]] = [[] for _ in range(n_cohorts)]
+        for item in built:
+            if item is None:
+                continue
+            cohort_index, sample = item
+            per_cohort[cohort_index].append(sample)
+
+        for k, (start, end) in enumerate(bounds):
+            label = f"第{k + 1}批"
+            if k == 0:
+                label += "(最早)"
+            elif k == n_cohorts - 1:
+                label += "(最新)"
+            dataset.cohorts.append(
+                CohortData(
+                    label=label,
+                    member_count=end - start,
+                    samples=per_cohort[k],
+                    start_rank=start,
+                    end_rank=end,
+                    sampled=len(per_cohort[k]),
+                )
+            )
+
+        return dataset

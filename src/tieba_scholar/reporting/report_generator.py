@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Template
+from jinja2 import Environment
 
 from ..analytics.forum_stats import ForumAnalyticsReport
 from ..analytics.user_stats import UserAnalyticsReport
@@ -16,7 +16,9 @@ from .charts import (
     plot_user_top_forums,
 )
 
-FORUM_HTML_TEMPLATE = Template("""<!DOCTYPE html>
+_HTML_ENV = Environment(autoescape=True)
+
+FORUM_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
@@ -128,7 +130,7 @@ FORUM_HTML_TEMPLATE = Template("""<!DOCTYPE html>
 """)
 
 
-USER_HTML_TEMPLATE = Template("""<!DOCTYPE html>
+USER_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
@@ -211,11 +213,60 @@ USER_HTML_TEMPLATE = Template("""<!DOCTYPE html>
 """)
 
 
+def _as_text(value: Any) -> str:
+    return value if isinstance(value, str) else ("" if value is None else str(value))
+
+
+def _as_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(v) for v in value if v is not None]
+    if isinstance(value, str):
+        return [value] if value else []
+    return []
+
+
+def _normalize_forum_ai(ai: Any) -> dict[str, Any] | None:
+    if not isinstance(ai, dict):
+        return None
+    d = dict(ai)
+    d["executive_summary"] = _as_text(d.get("executive_summary"))
+    d["structural_diversity_assessment"] = _as_text(d.get("structural_diversity_assessment"))
+    d["stratification_and_geography"] = _as_text(d.get("stratification_and_geography"))
+    d["methodological_caveats"] = _as_list(d.get("methodological_caveats"))
+    d["_meta"] = d.get("_meta") if isinstance(d.get("_meta"), dict) else {"mode": "unknown"}
+    return d
+
+
+def _normalize_user_ai(ai: Any) -> dict[str, Any] | None:
+    if not isinstance(ai, dict):
+        return None
+    d = dict(ai)
+    d["executive_summary"] = _as_text(d.get("executive_summary"))
+    d["community_role"] = _as_text(d.get("community_role"))
+    d["temporal_behavior_insight"] = _as_text(d.get("temporal_behavior_insight"))
+    d["social_capital_assessment"] = _as_text(d.get("social_capital_assessment"))
+    d["methodological_limitations"] = _as_list(d.get("methodological_limitations"))
+    discourse = d.get("discourse_and_style")
+    if not isinstance(discourse, dict):
+        discourse = {}
+    d["discourse_and_style"] = {
+        "tone_profile": _as_text(discourse.get("tone_profile")),
+        "interaction_pattern": _as_text(discourse.get("interaction_pattern")),
+    }
+    d["_meta"] = d.get("_meta") if isinstance(d.get("_meta"), dict) else {"mode": "unknown"}
+    return d
+
+
+def _md_cell(value: Any) -> str:
+    return _as_text(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
 def generate_forum_html_report(
     report: ForumAnalyticsReport,
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
 ) -> Path:
+    ai_analysis = _normalize_forum_ai(ai_analysis)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     html = FORUM_HTML_TEMPLATE.render(
@@ -233,6 +284,7 @@ def generate_user_html_report(
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
 ) -> Path:
+    ai_analysis = _normalize_user_ai(ai_analysis)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     html = USER_HTML_TEMPLATE.render(
@@ -250,6 +302,7 @@ def generate_forum_markdown_report(
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
 ) -> Path:
+    ai_analysis = _normalize_forum_ai(ai_analysis)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -276,7 +329,7 @@ def generate_forum_markdown_report(
     ]
     for idx, r in enumerate(report.related_forums[:20], 1):
         lines.append(
-            f"| {idx} | {r.fname} | {r.user_count} | {r.coverage:.2%} | "
+            f"| {idx} | {_md_cell(r.fname)} | {r.user_count} | {r.coverage:.2%} | "
             f"[{r.ci_low:.1%}, {r.ci_high:.1%}] | Lv.{r.mean_level:.1f} | {r.total_exp:,} | {r.exp_weighted_affinity:.2%} |"
         )
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -288,6 +341,7 @@ def generate_user_markdown_report(
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
 ) -> Path:
+    ai_analysis = _normalize_user_ai(ai_analysis)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines = [

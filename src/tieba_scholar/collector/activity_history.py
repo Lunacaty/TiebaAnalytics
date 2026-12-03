@@ -99,12 +99,13 @@ def build_periods(start_text: str, end_text: str, segments: int) -> list[Activit
         raise ValueError("结束日期必须晚于开始日期")
     n = max(1, int(segments))
     step = (end - start) / n
+    fmt = "%Y-%m-%d %H:%M" if step < 86400 else "%Y-%m-%d"
     periods: list[ActivityPeriod] = []
     for k in range(n):
         s = int(start + step * k)
         e = int(start + step * (k + 1)) - 1 if k < n - 1 else end
-        sd = datetime.fromtimestamp(s, tz=CST).strftime("%Y-%m-%d")
-        ed = datetime.fromtimestamp(e, tz=CST).strftime("%Y-%m-%d")
+        sd = datetime.fromtimestamp(s, tz=CST).strftime(fmt)
+        ed = datetime.fromtimestamp(e, tz=CST).strftime(fmt)
         periods.append(ActivityPeriod(label=f"{sd}~{ed}", start_ts=s, end_ts=e))
     return periods
 
@@ -125,6 +126,22 @@ class ForumActivityHistoryCollector:
             return int(getattr(thread, "last_time", 0) or getattr(thread, "create_time", 0) or 0)
         return int(getattr(thread, "create_time", 0) or 0)
 
+    @classmethod
+    def _valid_stamps(cls, threads: Any, sort: str) -> list[int]:
+        """Timestamps of ordinary (non-pinned, positive) threads only.
+
+        Pinned old announcements and zero-timestamp threads on page 1 would
+        otherwise break the monotonicity the binary search relies on.
+        """
+        stamps: list[int] = []
+        for thread in threads:
+            if getattr(thread, "is_top", False):
+                continue
+            ts = cls._thread_ts(thread, sort)
+            if ts > 0:
+                stamps.append(ts)
+        return stamps
+
     @staticmethod
     def _period_index(periods: list[ActivityPeriod], ts: int) -> int | None:
         for i, period in enumerate(periods):
@@ -143,6 +160,20 @@ class ForumActivityHistoryCollector:
         return False
 
     @staticmethod
+    def _entry_key(entry: dict[str, Any]) -> str:
+        """Canonical key consistent with ``UserProfile.canonical_key``."""
+        portrait = str(entry.get("portrait", "") or "")
+        uid = int(entry.get("user_id", 0) or 0)
+        name = str(entry.get("user_name", "") or "")
+        if portrait:
+            return portrait
+        if uid:
+            return f"uid:{uid}"
+        if name:
+            return f"un:{name}"
+        return ""
+
+    @staticmethod
     def _record(
         store: dict[str, dict[str, Any]],
         events: list[dict[str, Any]],
@@ -152,21 +183,23 @@ class ForumActivityHistoryCollector:
     ) -> None:
         if user is None:
             return
-        portrait = str(getattr(user, "portrait", "") or "")
-        uid = int(getattr(user, "user_id", 0) or 0)
-        name = str(getattr(user, "user_name", "") or "")
-        key = portrait or (f"uid:{uid}" if uid else name)
+        entry = {
+            "portrait": str(getattr(user, "portrait", "") or ""),
+            "user_id": int(getattr(user, "user_id", 0) or 0),
+            "user_name": str(getattr(user, "user_name", "") or ""),
+        }
+        key = ForumActivityHistoryCollector._entry_key(entry)
         if not key:
             return
         if key not in store:
-            store[key] = {"user_id": uid, "portrait": portrait, "user_name": name}
+            store[key] = entry
         if ts > 0:
             events.append(
                 {
                     "user_key": key,
-                    "user_id": uid,
-                    "portrait": portrait,
-                    "user_name": name,
+                    "user_id": entry["user_id"],
+                    "portrait": entry["portrait"],
+                    "user_name": entry["user_name"],
                     "ts": int(ts),
                     "kind": kind,
                 }
@@ -201,7 +234,13 @@ class ForumActivityHistoryCollector:
             if not objs:
                 hi = mid - 1
                 continue
-            if min(self._thread_ts(t, sort) for t in objs) <= end_ts:
+            stamps = self._valid_stamps(objs, sort)
+            if not stamps:
+                # Page contains only pinned / zero-timestamp threads: no usable
+                # ordering signal, so move toward older pages.
+                lo = mid + 1
+                continue
+            if min(stamps) <= end_ts:
                 start_page = mid
                 hi = mid - 1
             else:
@@ -336,10 +375,16 @@ class ForumActivityHistoryCollector:
             if not threads:
                 stopped_by_time = True
                 break
-            if max(self._thread_ts(t, sort) for t in threads) < min_start:
+            stamps = self._valid_stamps(threads, sort)
+            if not stamps:
+                pn += 1
+                continue
+            if max(stamps) < min_start:
                 stopped_by_time = True
                 break
             for thread in threads:
+                if getattr(thread, "is_top", False):
+                    continue  # skip pinned announcements (old create_time, not activity)
                 if done_threads >= max_threads:
                     truncated = True
                     break
@@ -363,9 +408,6 @@ class ForumActivityHistoryCollector:
                     )
                 if progress_cb is not None:
                     progress_cb(done_threads, max_threads)
-                if done_threads >= max_threads:
-                    truncated = True
-                    break
             if truncated:
                 break
             pn += 1
@@ -382,6 +424,7 @@ class ForumActivityHistoryCollector:
         # Build samples per period.
         total_users = sum(len(s) for s in stores)
         built = 0
+        remap: dict[str, str] = {}
 
         async def _build(entry: dict[str, Any]) -> ForumMemberSample | None:
             nonlocal built
@@ -398,6 +441,12 @@ class ForumActivityHistoryCollector:
                     profile = enriched
             except Exception as exc:  # noqa: BLE001
                 logger.debug("activity history profile resolve failed for %s: %s", ident, exc)
+            # Keep archived event keys aligned with the profile's canonical key
+            # (portrait may have been filled in during resolve).
+            entry_key = self._entry_key(entry)
+            canonical = profile.canonical_key
+            if entry_key and canonical and entry_key != canonical:
+                remap[entry_key] = canonical
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(
                     profile.canonical_key,
@@ -436,4 +485,7 @@ class ForumActivityHistoryCollector:
                 )
             )
 
+        if remap:
+            for event in events:
+                event["user_key"] = remap.get(event["user_key"], event["user_key"])
         return dataset

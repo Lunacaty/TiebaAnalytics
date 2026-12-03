@@ -91,8 +91,16 @@ def analyze_history(
 ) -> HistoryReport:
     """Turn ordered cohorts into a composition-over-time report."""
     labels = [c.label for c in cohorts]
-    samples_by_cohort = {c.label: c.samples for c in cohorts}
-    table = build_composition_table(samples_by_cohort, level_to_valid=level_to_valid)
+    # Unique internal keys avoid duplicate-label collision; exclude the target
+    # forum explicitly (row keys here are cohort labels, not forum names).
+    samples_by_cohort = {f"__cohort_{i}": c.samples for i, c in enumerate(cohorts)}
+    table = build_composition_table(
+        samples_by_cohort,
+        level_to_valid=level_to_valid,
+        exclude_self=False,
+        exclude_forums={forum_name} if forum_name else None,
+    )
+    table.forums = labels
 
     counts = table.counts
     total = counts.sum(axis=0)
@@ -126,8 +134,8 @@ def analyze_history(
                 "delta": round(float(last[i] - first[i]), 4),
             }
         )
-    rising = sorted(deltas, key=lambda d: d["delta"], reverse=True)[:15]
-    declining = sorted(deltas, key=lambda d: d["delta"])[:15]
+    rising = sorted((d for d in deltas if d["delta"] > 0), key=lambda d: d["delta"], reverse=True)[:15]
+    declining = sorted((d for d in deltas if d["delta"] < 0), key=lambda d: d["delta"])[:15]
 
     overall_top = [
         {"forum": table.contexts[i], "coverage": round(float(overall[i]), 4)}

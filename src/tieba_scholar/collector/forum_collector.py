@@ -14,7 +14,7 @@ from ..models import (
     ForumSnapshotMeta,
     UserProfile,
 )
-from .concurrency import fetch_pages
+from .concurrency import fetch_pages, run_bounded
 from .gateway import TiebaGateway
 from .user_collector import UserCollector, _extract_profile
 
@@ -54,10 +54,17 @@ class ForumCollector:
 
         def _add(prof: UserProfile, lvl: int) -> None:
             nonlocal filtered_low
+            if not (prof.portrait or prof.user_id or prof.user_name):
+                return  # ignore anonymous/invalid identities
+            key = prof.canonical_key
             if lvl < level_to_out:
-                filtered_low += 1
+                if key not in low_seen:
+                    low_seen.add(key)
+                    filtered_low += 1
                 return
-            seen.setdefault(prof.canonical_key, (prof, lvl))
+            seen.setdefault(key, (prof, lvl))
+
+        low_seen: set[str] = set()
 
         if strategy == "member_list":
             page_results = await fetch_pages(
@@ -136,9 +143,11 @@ class ForumCollector:
         qualified, filtered_low = await self.sample_members(
             forum_name, strategy=strategy, pages=pages, level_to_out=level_to_out
         )
-        if max_members is not None and len(qualified) > max_members:
-            rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
-            qualified = rng.sample(qualified, max_members)
+        if max_members is not None:
+            max_members = max(0, int(max_members))
+            if len(qualified) > max_members:
+                rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
+                qualified = rng.sample(qualified, max_members)
         total = len(qualified)
         done = 0
 
@@ -169,14 +178,18 @@ class ForumCollector:
             )
 
         # Process members in bounded batches: many profiles fetched concurrently,
-        # but never thousands of pending tasks at once.
+        # but never thousands of pending tasks at once, and one failure never
+        # aborts the whole collection.
         batch_size = max(1, int(getattr(self.gateway.config, "max_concurrency", 8)) * 4)
         samples: list[ForumMemberSample] = []
         for start in range(0, total, batch_size):
             batch = qualified[start : start + batch_size]
-            samples.extend(
-                await asyncio.gather(*(_process_member(p, lvl) for p, lvl in batch))
+            results = await run_bounded(
+                batch,
+                lambda item: _process_member(item[0], item[1]),
+                limit=batch_size,
             )
+            samples.extend(s for s in results if s is not None)
         valid_users = sum(
             1
             for s in samples

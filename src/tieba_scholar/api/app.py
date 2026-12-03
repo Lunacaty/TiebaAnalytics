@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import secrets
 from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from ..ai.profiler import AIProfiler
@@ -110,16 +112,29 @@ def create_app(
         description="Baidu Tieba community & user analytics built on lumina37/aiotieba.",
     )
 
+    if cfg.api_token:
+        _PUBLIC_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc"}
+
+        @app.middleware("http")
+        async def _require_token(request, call_next):  # type: ignore[no-untyped-def]
+            if request.url.path in _PUBLIC_PATHS:
+                return await call_next(request)
+            header = request.headers.get("authorization", "")
+            expected = f"Bearer {cfg.api_token}"
+            if not secrets.compare_digest(header, expected):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+            return await call_next(request)
+
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
         return INDEX_HTML
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
+    def health() -> dict[str, str]:
         return {"status": "ok", "version": "2.0.0"}
 
     @app.get("/api/v1/snapshots")
-    async def list_snapshots() -> list[dict[str, Any]]:
+    def list_snapshots() -> list[dict[str, Any]]:
         return [s.to_dict() for s in db.list_snapshots()]
 
     @app.post("/api/v1/forums/analyze")
@@ -133,16 +148,22 @@ def create_app(
                 level_to_out=req.level_to_out,
                 level_to_valid=req.level_to_valid,
             )
-        db.save_forum_snapshot(meta, samples)
-        report = analyze_forum_snapshot(meta, samples)
+        await asyncio.to_thread(db.save_forum_snapshot, meta, samples)
+        report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = await profiler.analyze_forum(report) if req.with_ai else None
         if ai_res:
-            db.save_ai_analysis("forum", meta.snapshot_id, ai_res["_meta"]["model"], ai_res)
+            await asyncio.to_thread(
+                db.save_ai_analysis, "forum", meta.snapshot_id, ai_res["_meta"]["model"], ai_res
+            )
         return {"report": report.to_dict(), "ai_analysis": ai_res}
 
     @app.post("/api/v1/users/analyze")
     async def analyze_user(req: UserAnalyzeRequest) -> dict[str, Any]:
-        ident: str | int = int(req.identifier) if req.identifier.isdigit() else req.identifier
+        ident: str | int = (
+            int(req.identifier)
+            if req.identifier.isascii() and req.identifier.isdigit()
+            else req.identifier
+        )
         async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
             collector = UserCollector(gw)
             dataset = await collector.collect_user(
@@ -151,17 +172,21 @@ def create_app(
                 post_pages=req.post_pages,
                 follow_forum_pages=req.follow_forum_pages,
             )
-        db.save_user_dataset(dataset)
-        report = analyze_user_dataset(dataset)
+        await asyncio.to_thread(db.save_user_dataset, dataset)
+        report = await asyncio.to_thread(analyze_user_dataset, dataset)
         ai_res = await profiler.analyze_user(dataset, report) if req.with_ai else None
         if ai_res:
-            db.save_ai_analysis(
-                "user", dataset.profile.canonical_key, ai_res["_meta"]["model"], ai_res
+            await asyncio.to_thread(
+                db.save_ai_analysis,
+                "user",
+                dataset.profile.canonical_key,
+                ai_res["_meta"]["model"],
+                ai_res,
             )
         return {"report": report.to_dict(), "ai_analysis": ai_res}
 
     @app.get("/api/v1/compare/{snap_a}/{snap_b}")
-    async def compare_snapshots(snap_a: str, snap_b: str) -> dict[str, Any]:
+    def compare_snapshots(snap_a: str, snap_b: str) -> dict[str, Any]:
         try:
             meta_a, samples_a = db.load_forum_snapshot(snap_a)
             meta_b, samples_b = db.load_forum_snapshot(snap_b)
@@ -172,22 +197,24 @@ def create_app(
         return compare_forum_snapshots(rep_a, rep_b).to_dict()
 
     @app.get("/api/v1/archive/stats")
-    async def archive_stats() -> dict[str, Any]:
+    def archive_stats() -> dict[str, Any]:
         return db.archive_stats()
 
     @app.get("/api/v1/archive/forums")
-    async def archive_forums(keyword: str = "", limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    def archive_forums(
+        keyword: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+    ) -> list[dict[str, Any]]:
         return db.search_forums(keyword, limit=limit, offset=offset)
 
     @app.get("/api/v1/archive/users")
-    async def archive_users(
+    def archive_users(
         keyword: str = "",
         gender: str = "",
         ip: str = "",
-        min_post: int = 0,
+        min_post: int = Query(0, ge=0),
         order: str = "fetched_at",
-        limit: int = 50,
-        offset: int = 0,
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         total = db.count_users(keyword, gender, ip, min_post)
         items = db.search_users(
@@ -196,41 +223,44 @@ def create_app(
         return {"total": total, "items": items}
 
     @app.get("/api/v1/archive/users/{user_key}")
-    async def archive_user(user_key: str) -> dict[str, Any]:
+    def archive_user(user_key: str) -> dict[str, Any]:
         detail = db.get_user_detail(user_key)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"User not found: {user_key}")
         return detail
 
     @app.get("/api/v1/archive/snapshots")
-    async def archive_snapshots(
-        forum: str = "", strategy: str = "", limit: int = 50, offset: int = 0
+    def archive_snapshots(
+        forum: str = "",
+        strategy: str = "",
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
     ) -> list[dict[str, Any]]:
         return db.search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
 
     @app.get("/api/v1/archive/snapshots/{snapshot_id}")
-    async def archive_snapshot(snapshot_id: str) -> dict[str, Any]:
+    def archive_snapshot(snapshot_id: str) -> dict[str, Any]:
         detail = db.get_snapshot_detail(snapshot_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"Snapshot not found: {snapshot_id}")
         return detail
 
     @app.get("/api/v1/archive/events")
-    async def archive_events(
+    def archive_events(
         forum: str = "",
         user_key: str = "",
         start_ts: int = 0,
         end_ts: int = 0,
-        limit: int = 200,
-        offset: int = 0,
+        limit: int = Query(200, ge=1, le=2000),
+        offset: int = Query(0, ge=0),
     ) -> list[dict[str, Any]]:
         return db.query_activity_events(
             forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts, limit=limit, offset=offset
         )
 
     @app.get("/api/v1/archive/search")
-    async def archive_search(
-        kind: str = "posts", q: str = "", limit: int = 50, offset: int = 0
+    def archive_search(
+        kind: str = "posts", q: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
     ) -> dict[str, Any]:
         if kind not in ("users", "threads", "posts"):
             raise HTTPException(status_code=400, detail="kind must be users/threads/posts")

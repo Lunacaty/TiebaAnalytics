@@ -46,21 +46,26 @@ plt.rcParams["axes.unicode_minus"] = False
 
 def _fig_to_b64(fig: plt.Figure) -> str:
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
-    plt.close(fig)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    try:
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    finally:
+        plt.close(fig)
+        buf.close()
 
 
 def plot_forum_composition_ci(report: ForumAnalyticsReport, top_n: int = 15) -> str:
     """Horizontal bar chart of Top-N related forums with 95% Wilson Score CI error bars."""
+    if top_n <= 0:
+        return ""
     items = report.related_forums[:top_n]
     if not items:
         return ""
     items = list(reversed(items))
     labels = [f"{r.fname} (n={r.user_count})" for r in items]
     covs = [r.coverage * 100.0 for r in items]
-    err_low = [(r.coverage - r.ci_low) * 100.0 for r in items]
-    err_high = [(r.ci_high - r.coverage) * 100.0 for r in items]
+    err_low = [max(0.0, (r.coverage - r.ci_low) * 100.0) for r in items]
+    err_high = [max(0.0, (r.ci_high - r.coverage) * 100.0) for r in items]
 
     fig, ax = plt.subplots(figsize=(8.6, max(4.0, 0.36 * len(items) + 1.2)))
     y = np.arange(len(items))
@@ -99,7 +104,7 @@ def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
 def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
     """7x24 temporal activity heatmap (CST)."""
     mat = np.asarray(report.heatmap_7x24, dtype=float)
-    if mat.sum() == 0:
+    if mat.shape != (7, 24) or not np.isfinite(mat).any() or np.nansum(mat) == 0:
         return ""
     fig, ax = plt.subplots(figsize=(9.2, 3.2))
     im = ax.imshow(mat, aspect="auto", cmap="YlGnBu")
@@ -120,6 +125,8 @@ def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
 
 def plot_user_top_forums(report: UserAnalyticsReport, top_n: int = 12) -> str:
     """Horizontal bar chart of a user's top followed forums by effective experience."""
+    if top_n <= 0:
+        return ""
     items = report.top_followed_forums[:top_n]
     if not items:
         return ""

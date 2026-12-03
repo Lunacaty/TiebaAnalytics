@@ -126,16 +126,16 @@ class ForumHistoryCollector:
     def _concurrency(self) -> int:
         return max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
 
-    async def _fetch_member_pages(self, forum_name: str, max_pages: int) -> tuple[dict[int, list[Any]], int, bool]:
+    async def _fetch_member_pages(self, forum_name: str, max_pages: int) -> tuple[dict[int, list[Any]], int, bool, int]:
         client = self.gateway.client
         first = await self.gateway.call(client.get_member_users, forum_name, pn=1)
         first_objs = list(getattr(first, "objs", []) or [])
         page_meta = getattr(first, "page", None)
         total_page = int(getattr(page_meta, "total_page", 1) or 1)
-        truncated = total_page > max_pages
         last = min(total_page, max_pages)
 
         pages: dict[int, list[Any]] = {1: first_objs}
+        failed = 0
         if last > 1:
             nums = list(range(2, last + 1))
             results = await run_bounded(
@@ -144,9 +144,12 @@ class ForumHistoryCollector:
                 limit=self._concurrency(),
             )
             for pn, res in zip(nums, results):
-                if res is not None:
+                if res is None:
+                    failed += 1
+                else:
                     pages[pn] = list(getattr(res, "objs", []) or [])
-        return pages, total_page, truncated
+        truncated = total_page > max_pages or failed > 0
+        return pages, total_page, truncated, failed
 
     @staticmethod
     def _ordered_members(pages: dict[int, list[Any]], last_page: int) -> list[Any]:
@@ -172,7 +175,9 @@ class ForumHistoryCollector:
         follow_forum_pages: int = 5,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ForumHistoryDataset:
-        pages, total_page, truncated = await self._fetch_member_pages(forum_name, max_pages)
+        # Baidu redirects member pages beyond 500 back to page 1, so hard-cap.
+        max_pages = max(1, min(int(max_pages), MAX_MEMBER_PAGES))
+        pages, total_page, truncated, failed = await self._fetch_member_pages(forum_name, max_pages)
         last_page = min(total_page, max_pages)
         ordered = self._ordered_members(pages, last_page)
         total_listed = len(ordered)
@@ -180,8 +185,10 @@ class ForumHistoryCollector:
         notes = [TIME_FILTER_NOTE]
         if truncated:
             notes.append(
-                f"成员页数 {total_page} 超过 {max_pages} 页上限，仅覆盖最新约 {total_listed} 名成员，历史最老部分缺失。"
+                f"成员页数 {total_page} 超过 {max_pages} 页上限或存在抓取失败页，仅覆盖最新约 {total_listed} 名成员。"
             )
+        if failed:
+            notes.append(f"有 {failed} 页成员抓取失败，已跳过。")
         notes.append("已取消关注的成员不在列表中，早期分代存在幸存者偏差。")
 
         dataset = ForumHistoryDataset(

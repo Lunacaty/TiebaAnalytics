@@ -32,7 +32,7 @@ def shannon_entropy(counts: Sequence[float], base: float = 2.0) -> float:
     if arr.size == 0:
         return 0.0
     probs = arr / arr.sum()
-    return float(-np.sum(probs * (np.log(probs) / math.log(base))))
+    return float(max(0.0, float(-np.sum(probs * (np.log(probs) / math.log(base))))))
 
 
 def pielou_evenness(counts: Sequence[float]) -> float:
@@ -61,7 +61,8 @@ def gini_coefficient(values: Sequence[float]) -> float:
     arr.sort()
     n = arr.size
     idx = np.arange(1, n + 1, dtype=float)
-    return float((2.0 * np.sum(idx * arr)) / (n * np.sum(arr)) - (n + 1.0) / n)
+    value = float((2.0 * np.sum(idx * arr)) / (n * np.sum(arr)) - (n + 1.0) / n)
+    return float(min(1.0, max(0.0, value)))
 
 
 def burstiness_index(timestamps: Sequence[int | float]) -> float:
@@ -130,10 +131,13 @@ def chi2_two_proportions(k1: int, n1: int, k2: int, n2: int) -> tuple[float, flo
     """Two-sample proportion test using chi-squared (with Yates continuity) or Fisher's exact test."""
     if n1 <= 0 or n2 <= 0:
         return (0.0, 1.0)
-    table = np.array([[k1, max(0, n1 - k1)], [k2, max(0, n2 - k2)]], dtype=int)
+    k1 = max(0, min(int(k1), int(n1)))
+    k2 = max(0, min(int(k2), int(n2)))
+    table = np.array([[k1, n1 - k1], [k2, n2 - k2]], dtype=int)
     if np.any(table.sum(axis=0) == 0) or np.any(table.sum(axis=1) == 0):
         return (0.0, 1.0)
-    if np.min(table) < 5:
+    expected = stats.contingency.expected_freq(table)
+    if np.min(expected) < 5:
         _, p_val = stats.fisher_exact(table)
         chi2_stat = 0.0
     else:

@@ -171,7 +171,7 @@ class CollectionService:
         if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("payload_json"):
             try:
                 return ForumHistoryDataset.from_payload(json.loads(entry["payload_json"]))
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 pass
 
         dataset = await ForumHistoryCollector(self.gateway).collect_forum_history(
@@ -237,10 +237,14 @@ class CollectionService:
                 entries = rng.sample(entries, max_users_per_period)
             samples: list[ForumMemberSample] = []
             for entry in entries:
-                key = entry["portrait"] or (f"uid:{entry['user_id']}" if entry["user_id"] else entry["user_name"])
+                key = entry["portrait"] or (
+                    f"uid:{entry['user_id']}" if entry["user_id"]
+                    else (f"un:{entry['user_name']}" if entry["user_name"] else "")
+                )
                 loaded = self.db.load_profile_and_follows(key)
                 if loaded is not None:
                     profile, follows = loaded
+                    hidden = profile.follow_forums_hidden
                 else:
                     missing += 1
                     profile = UserProfile(
@@ -248,10 +252,11 @@ class CollectionService:
                         user_name=entry["user_name"], nick_name=entry["user_name"],
                     )
                     follows = []
+                    hidden = True  # unknown profile must not pollute the valid denominator
                 samples.append(
                     ForumMemberSample(
                         profile=profile, target_forum_level=0,
-                        followed_forums=follows, privacy_hidden=profile.follow_forums_hidden,
+                        followed_forums=follows, privacy_hidden=hidden,
                     )
                 )
             cohorts.append(
@@ -260,7 +265,7 @@ class CollectionService:
 
         note = "复用已归档的活动事件（未重新爬取网络）。"
         if missing:
-            note += f" 其中 {missing} 名用户缺少已归档资料，已按「无关注」处理（其成分贡献可能偏低）。"
+            note += f" 其中 {missing} 名用户缺少已归档资料，已标记为隐私隐藏（不计入有效分母）。"
         return ActivityHistoryDataset(
             forum_name=forum_name,
             periods=periods,
@@ -289,20 +294,36 @@ class CollectionService:
         refresh: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ActivityHistoryDataset:
+        if not periods:
+            raise ValueError("至少需要一个时间段")
         periods = sorted(periods, key=lambda p: p.start_ts)
         start_ts = periods[0].start_ts
         end_ts = periods[-1].end_ts
+        now = int(time.time())
+        effective_end = min(end_ts, now)
         contiguous = all(
             periods[i].start_ts <= periods[i - 1].end_ts + 1 for i in range(1, len(periods))
         )
         coverage = self.db.get_activity_coverage(forum_name)
-        covered = (
+        covered_upto = int(coverage.get("coverage_end_ts", 0) or 0) if coverage else 0
+        depth_ok = (
             coverage is not None
             and coverage.get("sort") == sort
-            and int(coverage.get("coverage_start_ts", 0)) <= start_ts
-            and int(coverage.get("coverage_end_ts", 0)) >= end_ts
             and int(coverage.get("max_users", 0) or 0) >= max_users_per_period
+            and (not with_comments or int(coverage.get("with_comments", 0) or 0) >= 1)
+            and (not with_comments or int(coverage.get("comment_limit", 0) or 0) >= comment_limit)
+            and int(coverage.get("max_reply_pages", 0) or 0) >= max_reply_pages
+            and int(coverage.get("follow_forum_pages", 0) or 0) >= follow_forum_pages
         )
+        covered = (
+            depth_ok
+            and int(coverage.get("coverage_start_ts", 0)) <= start_ts
+            and covered_upto >= effective_end
+        )
+        # A window whose coverage reaches the present is only valid while fresh;
+        # historical windows can be reused indefinitely.
+        if covered and covered_upto >= now - 3600:
+            covered = self._age_seconds(coverage.get("fetched_at", "")) <= max_age_seconds
         if covered and not refresh:
             return self._dataset_from_events(forum_name, periods, sort, max_users_per_period)
 
@@ -323,10 +344,20 @@ class CollectionService:
         for cohort in dataset.cohorts:
             for sample in cohort.samples:
                 self.db.save_profile_and_follows(sample.profile, sample.followed_forums)
-        if not dataset.truncated and contiguous:
+        if not dataset.truncated and contiguous and effective_end >= start_ts:
             self.db.set_activity_coverage(
-                forum_name, sort, start_ts, end_ts, max_users_per_period
+                forum_name,
+                sort,
+                start_ts,
+                effective_end,
+                max_users_per_period,
+                with_comments=with_comments,
+                comment_limit=comment_limit,
+                max_reply_pages=max_reply_pages,
+                follow_forum_pages=follow_forum_pages,
             )
         elif not contiguous:
             dataset.note += " 传入时间段不连续，未登记为连续覆盖区间（下次查询将重新抓取）。"
+        if end_ts > now:
+            dataset.note += " 请求区间包含未来时间，覆盖范围仅登记到当前时刻。"
         return dataset

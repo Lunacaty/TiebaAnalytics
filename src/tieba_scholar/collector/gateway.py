@@ -86,17 +86,20 @@ class TiebaGateway:
 
     async def call(self, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
         """Execute an aiotieba client method with concurrency cap, rate limit, and retry."""
+        attempts = max(1, int(self.config.max_retries))
         last_exc: Exception | None = None
-        for attempt in range(1, self.config.max_retries + 1):
-            await self._limiter.acquire()
+        for attempt in range(1, attempts + 1):
             async with self._semaphore:
+                # Acquire the rate-limit token only once a concurrency slot is held,
+                # so queued coroutines do not pre-consume tokens and burst later.
+                await self._limiter.acquire()
                 try:
                     res = await asyncio.wait_for(
                         fn(*args, **kwargs), timeout=self.config.request_timeout
                     )
                     err = getattr(res, "err", None)
                     if err is not None:
-                        # Privacy-restricted or not-found errors should not be retried indefinitely
+                        # Privacy-restricted or not-found errors should not be retried.
                         err_text = str(err).lower()
                         if any(k in err_text for k in ("privacy", "hidden", "隐藏", "不存在", "权限")):
                             return res
@@ -104,9 +107,11 @@ class TiebaGateway:
                     return res
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
-                    if attempt < self.config.max_retries:
-                        delay = self.config.retry_base_delay * (2 ** (attempt - 1))
-                        logger.debug("Retry %d/%d after error: %s", attempt, self.config.max_retries, exc)
-                        await asyncio.sleep(delay)
+            # Backoff OUTSIDE the semaphore so a retrying request never starves
+            # healthy requests of concurrency slots.
+            if attempt < attempts:
+                delay = self.config.retry_base_delay * (2 ** (attempt - 1))
+                logger.debug("Retry %d/%d after error: %s", attempt, attempts, last_exc)
+                await asyncio.sleep(delay)
         assert last_exc is not None
         raise last_exc

@@ -77,6 +77,9 @@ class ForumAnalyticsReport:
     related_forums: list[RelatedForumStat] = field(default_factory=list)
     cooccurrence_edges: list[CooccurrenceEdge] = field(default_factory=list)
     network_centrality: list[dict[str, Any]] = field(default_factory=list)
+    # Full (untruncated) forum -> co-member count; used for exact comparison,
+    # intentionally not serialized in to_dict() to keep payloads small.
+    all_forum_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -197,11 +200,15 @@ def analyze_forum_snapshot(
         followed_counts.append(len(qualified_ff))
         fset: set[str] = set()
         for ff in qualified_ff:
+            if not ff.fname:
+                continue
             if exclude_target_forum and ff.fname == meta.forum_name:
                 continue
+            if ff.fname in fset:
+                continue  # de-duplicate within a single user
+            fset.add(ff.fname)
             forum_levels[ff.fname].append(ff.level)
             forum_exps[ff.fname].append(ff.effective_exp())
-            fset.add(ff.fname)
         user_forum_sets.append(fset)
 
     total_cross_exp = sum(sum(v) for v in forum_exps.values()) or 1
@@ -299,6 +306,7 @@ def analyze_forum_snapshot(
         related_forums=related_stats[:top_k_forums],
         cooccurrence_edges=edges,
         network_centrality=centrality,
+        all_forum_counts={r.fname: r.user_count for r in related_stats},
     )
 
 
@@ -310,12 +318,24 @@ def compare_forum_snapshots(
     top_k: int = 40,
 ) -> ForumComparisonReport:
     """Statistically compare two forums' composition via chi-square + Benjamini-Hochberg FDR."""
-    map_a = {r.fname: r.user_count for r in report_a.related_forums}
-    map_b = {r.fname: r.user_count for r in report_b.related_forums}
+    if report_a.valid_user_count <= 0 or report_b.valid_user_count <= 0:
+        return ForumComparisonReport(
+            forum_a=report_a.meta.forum_name,
+            forum_b=report_b.meta.forum_name,
+            n_a=report_a.valid_user_count,
+            n_b=report_b.valid_user_count,
+            cosine_similarity=0.0,
+            jensen_shannon_divergence=0.0,
+            items=[],
+        )
+    # Prefer the full (untruncated) counts so forums ranked outside the display
+    # top-50 are not silently treated as zero.
+    map_a = dict(report_a.all_forum_counts) or {r.fname: r.user_count for r in report_a.related_forums}
+    map_b = dict(report_b.all_forum_counts) or {r.fname: r.user_count for r in report_b.related_forums}
     vocab = sorted(set(map_a) | set(map_b))
 
-    n_a = max(1, report_a.valid_user_count)
-    n_b = max(1, report_b.valid_user_count)
+    n_a = report_a.valid_user_count
+    n_b = report_b.valid_user_count
 
     vec_a = np.array([map_a.get(w, 0) / n_a for w in vocab], dtype=float)
     vec_b = np.array([map_b.get(w, 0) / n_b for w in vocab], dtype=float)
@@ -336,8 +356,8 @@ def compare_forum_snapshots(
     raw_rows: list[tuple[str, int, float, int, float, float, float, float]] = []
     p_vals: list[float] = []
     for fname in vocab:
-        ka = map_a.get(fname, 0)
-        kb = map_b.get(fname, 0)
+        ka = min(map_a.get(fname, 0), n_a)
+        kb = min(map_b.get(fname, 0), n_b)
         ra = ka / n_a
         rb = kb / n_b
         odds_a = (ka + 0.5) / (n_a - ka + 0.5)

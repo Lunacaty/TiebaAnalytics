@@ -27,9 +27,15 @@ from ..models import ForumMemberSample
 # Data preparation
 # --------------------------------------------------------------------------- #
 def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
-    """Jensen-Shannon divergence in bits for two probability vectors."""
+    """Jensen-Shannon divergence in bits for two (non-negative) vectors."""
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
+    ps, qs = float(p.sum()), float(q.sum())
+    if ps <= 0.0 and qs <= 0.0:
+        return 0.0
+    if ps <= 0.0 or qs <= 0.0:
+        return 1.0  # one distribution is empty -> maximal divergence
+    p, q = p / ps, q / qs
     m = 0.5 * (p + q)
     jsd = 0.0
     for pi, qi, mi in zip(p, q, m):
@@ -37,7 +43,7 @@ def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
             jsd += 0.5 * pi * math.log2(pi / mi)
         if qi > eps and mi > eps:
             jsd += 0.5 * qi * math.log2(qi / mi)
-    return max(0.0, float(jsd))
+    return max(0.0, min(1.0, float(jsd)))
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -49,7 +55,15 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _hellinger(p: np.ndarray, q: np.ndarray) -> float:
-    return float(math.sqrt(max(0.0, 1.0 - float(np.sum(np.sqrt(p * q))))))
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    ps, qs = float(p.sum()), float(q.sum())
+    if ps <= 0.0 and qs <= 0.0:
+        return 0.0
+    if ps <= 0.0 or qs <= 0.0:
+        return 1.0
+    p, q = p / ps, q / qs
+    return float(math.sqrt(max(0.0, min(1.0, 1.0 - float(np.sum(np.sqrt(p * q)))))))
 
 
 @dataclass(slots=True)
@@ -86,6 +100,7 @@ def build_composition_table(
     *,
     level_to_valid: int = 1,
     exclude_self: bool = True,
+    exclude_forums: set[str] | None = None,
 ) -> CompositionTable:
     """Aggregate per-forum member samples into a forum x context-forum count table."""
     forums = list(samples_by_forum.keys())
@@ -99,14 +114,17 @@ def build_composition_table(
             if getattr(sample, "privacy_hidden", False):
                 continue
             qualified = [f for f in sample.followed_forums if f.level >= level_to_valid]
-            if not qualified:
+            usable = [
+                f for f in qualified
+                if f.fname
+                and not (exclude_self and f.fname == forum)
+                and not (exclude_forums and f.fname in exclude_forums)
+            ]
+            if not usable:
                 continue
             valid += 1
-            for ff in qualified:
-                if exclude_self and ff.fname == forum:
-                    continue
-                if ff.fname:
-                    counter[ff.fname] += 1
+            for ff in usable:
+                counter[ff.fname] += 1
         counters[forum] = counter
         valid_members.append(valid)
 
@@ -222,7 +240,10 @@ def distance_matrix(table: CompositionTable, *, metric: str = "hellinger") -> np
             elif metric == "jsd":
                 d = math.sqrt(_jsd(props[i], props[j]))
             elif metric == "aitchison":
-                d = _aitchison(props[i], props[j])
+                # Aitchison geometry belongs on counts (only zero-free
+                # multiplicative replacement on raw counts is meaningful; adding
+                # 0.5 to already-normalised probabilities would swamp the signal).
+                d = _aitchison(table.counts[i], table.counts[j])
             else:
                 d = 1.0 - max(0.0, _cosine(props[i], props[j]))
             dist[i, j] = dist[j, i] = d
@@ -276,7 +297,7 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     total_inertia = float(inertia.sum()) or 1.0
     k = min(dims, len(s))
     coords = (u[:, :k] * s[:k]) / np.sqrt(r_safe)[:, None]
-    explained = (inertia[:k] / total_inertia).tolist()
+    explained = (inertia[:k] / total_inertia).tolist() + [0.0] * (dims - k)
 
     coordinates: dict[str, list[float]] = {}
     for i, forum in enumerate(table.forums):
@@ -306,7 +327,7 @@ def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2)
     positive = np.clip(eigvals[:k], 0.0, None)
     coords = eigvecs[:, :k] * np.sqrt(positive)
     total = float(np.clip(eigvals, 0.0, None).sum()) or 1.0
-    explained = (positive / total).tolist()
+    explained = (positive / total).tolist() + [0.0] * (dims - k)
     coordinates = {
         label: [round(v, 5) for v in coords[i].tolist() + [0.0] * (dims - k)]
         for i, label in enumerate(labels)
@@ -387,26 +408,30 @@ class CentralityRow:
 
 
 def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRow]:
-    """Weighted-degree and eigenvector centrality over the affinity graph."""
+    """Weighted-degree and eigenvector centrality over the affinity graph.
+
+    Uses a symmetric eigendecomposition (not unsupported power iteration) so
+    star / bipartite graphs do not oscillate between parities.
+    """
     n = affinity.shape[0]
+    if n == 0:
+        return []
     weights = np.array(affinity, dtype=float)
     np.fill_diagonal(weights, 0.0)
     degree = weights.sum(axis=1)
-    degree_norm = degree / degree.max() if degree.max() > 0 else degree
+    dmax = float(degree.max()) if n else 0.0
+    degree_norm = degree / dmax if dmax > 0 else np.zeros(n)
 
-    vec = np.ones(n) / max(1, n)
-    if n > 1:
-        for _ in range(100):
-            nxt = weights @ vec
-            norm = float(np.linalg.norm(nxt))
-            if norm <= 0:
-                break
-            nxt = nxt / norm
-            if np.allclose(nxt, vec, atol=1e-9):
-                vec = nxt
-                break
-            vec = nxt
-    vec_norm = vec / vec.max() if len(vec) and vec.max() > 0 else vec
+    if dmax <= 0.0:
+        return [CentralityRow(forum=labels[i], weighted_degree=0.0, eigenvector=0.0) for i in range(n)]
+
+    try:
+        _, eigvecs = np.linalg.eigh(weights)
+        vec = np.abs(eigvecs[:, -1])
+    except np.linalg.LinAlgError:  # pragma: no cover - defensive
+        vec = degree.astype(float)
+    vmax = float(vec.max()) if vec.size else 0.0
+    vec_norm = vec / vmax if vmax > 0 else np.zeros(n)
 
     rows = [
         CentralityRow(

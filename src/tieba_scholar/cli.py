@@ -9,6 +9,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .ai.profiler import AIProfiler
@@ -36,12 +37,22 @@ from .storage.database import ScholarDatabase
 console = Console()
 
 
+def _safe_name(value: Any, default: str = "unknown") -> str:
+    """Make an arbitrary forum/user string safe as a single file-name component."""
+    text = str(value or default).strip()
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_.() ") else "_" for ch in text)
+    cleaned = cleaned.replace(" ", "_").strip("._")
+    return cleaned[:80] or default
+
+
 def _print_rows(rows: list[dict[str, Any]], columns: list[tuple[str, str]], title: str) -> None:
     table = Table(title=title)
     for key, label in columns:
         table.add_column(label)
     for row in rows:
-        table.add_row(*["" if row.get(key) is None else str(row.get(key)) for key, _ in columns])
+        table.add_row(
+            *["" if row.get(key) is None else escape(str(row.get(key))) for key, _ in columns]
+        )
     console.print(table)
 
 
@@ -140,7 +151,10 @@ def forum(
 def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid: int) -> None:
     """基于已有快照对某关联吧人群执行交叉成分二次下钻（离线零请求）。"""
     db = ScholarDatabase(cfg.db_path)
-    parent_meta, parent_samples = db.load_forum_snapshot(snapshot_id)
+    try:
+        parent_meta, parent_samples = db.load_forum_snapshot(snapshot_id)
+    except KeyError as exc:
+        raise click.ClickException(f"快照不存在: {snapshot_id}") from exc
     meta, samples = ForumCollector.build_drilldown_snapshot(
         parent_meta, parent_samples, sub_forum_name, level_to_valid=level_valid
     )
@@ -172,7 +186,9 @@ def user(
     out_dir: str | None,
 ) -> None:
     """采集指定用户的历史主题帖、评论回复、关注信息并生成 AI 画像。"""
-    ident: str | int = int(identifier) if identifier.isdigit() else identifier
+    ident: str | int = (
+        int(identifier) if identifier.isascii() and identifier.isdigit() else identifier
+    )
 
     async def _run() -> None:
         db = ScholarDatabase(cfg.db_path)
@@ -192,7 +208,7 @@ def user(
             db.save_ai_analysis("user", dataset.profile.canonical_key, ai_res["_meta"]["model"], ai_res)
 
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
-        slug = str(dataset.profile.user_id or dataset.profile.canonical_key)[:24]
+        slug = _safe_name(dataset.profile.user_id or dataset.profile.canonical_key, "user")[:24]
         html_path = generate_user_html_report(report, target_dir / f"user_{slug}.html", ai_res)
         md_path = generate_user_markdown_report(report, target_dir / f"user_{slug}.md", ai_res)
         console.print(f"[bold cyan]用户:[/bold cyan] {dataset.profile.display_name} | 关注吧: {report.followed_forum_count} | 主题帖: {report.total_collected_threads} | 回复: {report.total_collected_posts}")
@@ -210,8 +226,11 @@ def user(
 def compare(cfg: AppConfig, snapshot_a: str, snapshot_b: str) -> None:
     """对两个贴吧快照执行卡方检验 + Benjamini-Hochberg FDR 多重校正对比。"""
     db = ScholarDatabase(cfg.db_path)
-    rep_a = analyze_forum_snapshot(*db.load_forum_snapshot(snapshot_a))
-    rep_b = analyze_forum_snapshot(*db.load_forum_snapshot(snapshot_b))
+    try:
+        rep_a = analyze_forum_snapshot(*db.load_forum_snapshot(snapshot_a))
+        rep_b = analyze_forum_snapshot(*db.load_forum_snapshot(snapshot_b))
+    except KeyError as exc:
+        raise click.ClickException(str(exc)) from exc
     comp = compare_forum_snapshots(rep_a, rep_b)
     console.print(
         f"[bold]{comp.forum_a}[/bold] (N={comp.n_a}) vs [bold]{comp.forum_b}[/bold] (N={comp.n_b}) | "
@@ -245,7 +264,10 @@ def compare(cfg: AppConfig, snapshot_a: str, snapshot_b: str) -> None:
 def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
     """导出快照为 CSV 二分边表、JSON 统计汇总与 Gephi GEXF 网络文件。"""
     db = ScholarDatabase(cfg.db_path)
-    meta, samples = db.load_forum_snapshot(snapshot_id)
+    try:
+        meta, samples = db.load_forum_snapshot(snapshot_id)
+    except KeyError as exc:
+        raise click.ClickException(f"快照不存在: {snapshot_id}") from exc
     report = analyze_forum_snapshot(meta, samples)
     target_dir = Path(out_dir) if out_dir else cfg.output_dir
     csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{snapshot_id}_edges.csv")
@@ -258,7 +280,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @main.command()
 @click.argument("center_forum")
 @click.option("--forums", default="", help="逗号分隔的其他吧名")
-@click.option("--discover", "discover_n", default=0, show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
+@click.option("--discover", "discover_n", default=0, type=click.IntRange(min=0), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
 @click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
 @click.option("--pages", default=3, show_default=True, help="每个吧采集的成员列表页数")
 @click.option("--sample", "sample_per_forum", default=120, show_default=True, help="每个吧最多分析的成员数")
@@ -286,7 +308,9 @@ def family(
     from collections import Counter
 
     async def _run() -> None:
-        names = [center_forum] + [x.strip() for x in forums.split(",") if x.strip()]
+        raw_names = [center_forum] + [x.strip() for x in forums.split(",") if x.strip()]
+        seen_names: set[str] = set()
+        names = [n for n in raw_names if not (n in seen_names or seen_names.add(n))]
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(ScholarDatabase(cfg.db_path), gw)
 
@@ -326,11 +350,10 @@ def family(
                     samples_by_forum[name] = samples
 
         if len(samples_by_forum) < 2:
-            console.print(
-                "[red]可用贴吧不足 2 个，无法计算家族亲和度。[/red] "
+            raise click.ClickException(
+                "可用贴吧不足 2 个，无法计算家族亲和度。"
                 "请用 --forums 显式指定更多吧名，或增大 --discover/--sample 以便发现更多成员吧。"
             )
-            return
 
         report = analyze_affinity(
             samples_by_forum,
@@ -377,7 +400,7 @@ def family(
 
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
-        json_path = target_dir / f"family_{center_forum}.json"
+        json_path = target_dir / f"family_{_safe_name(center_forum, 'family')}.json"
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 
@@ -458,7 +481,7 @@ def history(
 
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
-        json_path = target_dir / f"history_{forum_name}.json"
+        json_path = target_dir / f"history_{_safe_name(forum_name, 'forum')}.json"
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 
@@ -568,7 +591,7 @@ def activity(
 
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
-        json_path = target_dir / f"activity_history_{forum_name}.json"
+        json_path = target_dir / f"activity_history_{_safe_name(forum_name, 'forum')}.json"
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 

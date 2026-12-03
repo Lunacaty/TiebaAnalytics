@@ -12,15 +12,63 @@ def load_dotenv(dotenv_path: str | Path = ".env") -> None:
     path = Path(dotenv_path)
     if not path.is_file():
         return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip().strip('"').strip("'")
+        value = value.strip()
+        if not key:
+            continue
+        if value and value[0] in ("'", '"'):
+            quote = value[0]
+            value = value[1:]
+            if quote in value:
+                value = value[: value.index(quote)]
+        else:
+            # Inline comment only for unquoted values.
+            for marker in (" #", "\t#"):
+                if marker in value:
+                    value = value.split(marker, 1)[0].strip()
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def _env_str(name: str, default: str = "") -> str:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    raw = _env_str(name, str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def _env_float(name: str, default: float, *, minimum: float | None = None) -> float:
+    raw = _env_str(name, str(default))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    return value
 
 
 @dataclass(slots=True)
@@ -34,10 +82,17 @@ class TiebaConfig:
     retry_base_delay: float = 0.6
     proxy: str | None = None
 
+    def __post_init__(self) -> None:
+        self.max_concurrency = max(1, int(self.max_concurrency))
+        self.rate_limit_per_sec = max(0.1, float(self.rate_limit_per_sec))
+        self.request_timeout = max(1.0, float(self.request_timeout))
+        self.max_retries = max(0, int(self.max_retries))
+        self.retry_base_delay = max(0.0, float(self.retry_base_delay))
+
 
 @dataclass(slots=True)
 class LLMConfig:
-    provider: str = "openai_compatible"  # "openai_compatible" | "gemini" | "offline"
+    provider: str = "openai_compatible"  # "openai_compatible" | "gemini" | "ollama" | "offline"
     api_key: str = ""
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
@@ -46,7 +101,15 @@ class LLMConfig:
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_key) and self.provider != "offline"
+        if self.provider == "offline":
+            return False
+        if self.api_key:
+            return True
+        # Local providers (Ollama / loopback OpenAI-compatible) need no key.
+        if self.provider == "ollama":
+            return True
+        lowered = self.base_url.lower()
+        return any(host in lowered for host in ("localhost", "127.0.0.1", "0.0.0.0"))
 
 
 @dataclass(slots=True)
@@ -55,30 +118,41 @@ class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     db_path: Path = Path("data/tieba_scholar.db")
     output_dir: Path = Path("outputs")
+    api_token: str = ""
 
     @classmethod
     def from_env(cls, dotenv_path: str | Path = ".env") -> "AppConfig":
         load_dotenv(dotenv_path)
-        bduss = os.getenv("TIEBA_BDUSS") or os.getenv("BDUSS", "")
-        stoken = os.getenv("TIEBA_STOKEN") or os.getenv("STOKEN", "")
+        bduss = _env_str("TIEBA_BDUSS") or _env_str("BDUSS")
+        stoken = _env_str("TIEBA_STOKEN") or _env_str("STOKEN")
+        provider = _env_str("LLM_PROVIDER", "openai_compatible")
+        base_url = _env_str("LLM_BASE_URL", "")
+        if not base_url:
+            base_url = (
+                "https://generativelanguage.googleapis.com/v1beta"
+                if provider == "gemini"
+                else "https://api.openai.com/v1"
+            )
         return cls(
             tieba=TiebaConfig(
                 bduss=bduss,
                 stoken=stoken,
-                max_concurrency=int(os.getenv("TIEBA_MAX_CONCURRENCY", "12")),
-                rate_limit_per_sec=float(os.getenv("TIEBA_RATE_LIMIT_PER_SEC", "8.0")),
-                request_timeout=float(os.getenv("TIEBA_REQUEST_TIMEOUT", "15.0")),
-                max_retries=int(os.getenv("TIEBA_MAX_RETRIES", "3")),
-                proxy=os.getenv("TIEBA_PROXY") or None,
+                max_concurrency=_env_int("TIEBA_MAX_CONCURRENCY", 12, minimum=1),
+                rate_limit_per_sec=_env_float("TIEBA_RATE_LIMIT_PER_SEC", 8.0, minimum=0.1),
+                request_timeout=_env_float("TIEBA_REQUEST_TIMEOUT", 15.0, minimum=1.0),
+                max_retries=_env_int("TIEBA_MAX_RETRIES", 3, minimum=0),
+                retry_base_delay=_env_float("TIEBA_RETRY_BASE_DELAY", 0.6, minimum=0.0),
+                proxy=_env_str("TIEBA_PROXY") or None,
             ),
             llm=LLMConfig(
-                provider=os.getenv("LLM_PROVIDER", "openai_compatible"),
-                api_key=os.getenv("LLM_API_KEY", ""),
-                base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-                model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
-                temperature=float(os.getenv("LLM_TEMPERATURE", "0.2")),
-                timeout=float(os.getenv("LLM_TIMEOUT", "60.0")),
+                provider=provider,
+                api_key=_env_str("LLM_API_KEY"),
+                base_url=base_url.rstrip("/"),
+                model=_env_str("LLM_MODEL", "gpt-4o-mini"),
+                temperature=_env_float("LLM_TEMPERATURE", 0.2, minimum=0.0),
+                timeout=_env_float("LLM_TIMEOUT", 60.0, minimum=1.0),
             ),
-            db_path=Path(os.getenv("TIEBA_DB_PATH", "data/tieba_scholar.db")),
-            output_dir=Path(os.getenv("TIEBA_OUTPUT_DIR", "outputs")),
+            db_path=Path(_env_str("TIEBA_DB_PATH", "data/tieba_scholar.db")),
+            output_dir=Path(_env_str("TIEBA_OUTPUT_DIR", "outputs")),
+            api_token=_env_str("TIEBA_SCHOLAR_API_TOKEN"),
         )

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from typing import Any
 
 from ..models import FollowForumRecord, ForumMemberSample, UserProfile
+
+
+def _filter_kwargs(cls: type, data: dict[str, Any]) -> dict[str, Any]:
+    allowed = {f.name for f in fields(cls)}
+    return {k: v for k, v in data.items() if k in allowed}
 
 
 def profile_to_dict(profile: UserProfile) -> dict[str, Any]:
@@ -12,7 +18,7 @@ def profile_to_dict(profile: UserProfile) -> dict[str, Any]:
 
 
 def profile_from_dict(data: dict[str, Any]) -> UserProfile:
-    return UserProfile(**data)
+    return UserProfile(**_filter_kwargs(UserProfile, data))
 
 
 def follow_to_dict(record: FollowForumRecord) -> dict[str, Any]:
@@ -20,7 +26,7 @@ def follow_to_dict(record: FollowForumRecord) -> dict[str, Any]:
 
 
 def follow_from_dict(data: dict[str, Any]) -> FollowForumRecord:
-    return FollowForumRecord(**data)
+    return FollowForumRecord(**_filter_kwargs(FollowForumRecord, data))
 
 
 def sample_to_dict(sample: ForumMemberSample) -> dict[str, Any]:

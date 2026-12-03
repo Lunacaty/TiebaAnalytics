@@ -182,6 +182,10 @@ CREATE TABLE IF NOT EXISTS activity_coverage (
     coverage_start_ts INTEGER NOT NULL,
     coverage_end_ts INTEGER NOT NULL,
     max_users INTEGER DEFAULT 0,
+    with_comments INTEGER DEFAULT 0,
+    comment_limit INTEGER DEFAULT 0,
+    max_reply_pages INTEGER DEFAULT 0,
+    follow_forum_pages INTEGER DEFAULT 0,
     fetched_at TEXT NOT NULL
 );
 """
@@ -237,16 +241,27 @@ class ScholarDatabase:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Lightweight migration for databases created before max_users existed.
+            # Lightweight migration for databases created before later columns existed.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_coverage)").fetchall()}
-            if "max_users" not in columns:
-                conn.execute("ALTER TABLE activity_coverage ADD COLUMN max_users INTEGER DEFAULT 0")
+            for column, ddl in (
+                ("max_users", "ALTER TABLE activity_coverage ADD COLUMN max_users INTEGER DEFAULT 0"),
+                ("with_comments", "ALTER TABLE activity_coverage ADD COLUMN with_comments INTEGER DEFAULT 0"),
+                ("comment_limit", "ALTER TABLE activity_coverage ADD COLUMN comment_limit INTEGER DEFAULT 0"),
+                ("max_reply_pages", "ALTER TABLE activity_coverage ADD COLUMN max_reply_pages INTEGER DEFAULT 0"),
+                ("follow_forum_pages", "ALTER TABLE activity_coverage ADD COLUMN follow_forum_pages INTEGER DEFAULT 0"),
+            ):
+                if column not in columns:
+                    conn.execute(ddl)
             try:
                 conn.executescript(FTS_SCHEMA_SQL)
                 self._fts_enabled = True
-            except sqlite3.OperationalError:
-                # SQLite build without FTS5/trigram -> degrade to LIKE search.
-                self._fts_enabled = False
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "no such module" in message or "tokenizer" in message:
+                    # SQLite build without FTS5/trigram -> degrade to LIKE search.
+                    self._fts_enabled = False
+                else:
+                    raise
             if self._fts_enabled:
                 self._maybe_rebuild_fts(conn)
 
@@ -384,8 +399,8 @@ class ScholarDatabase:
                 fan_num = MAX(users.fan_num, excluded.fan_num),
                 follow_num = MAX(users.follow_num, excluded.follow_num),
                 forum_num = MAX(users.forum_num, excluded.forum_num),
-                is_vip = excluded.is_vip,
-                follow_forums_hidden = excluded.follow_forums_hidden,
+                is_vip = MAX(users.is_vip, excluded.is_vip),
+                follow_forums_hidden = MAX(users.follow_forums_hidden, excluded.follow_forums_hidden),
                 fetched_at = excluded.fetched_at
             """,
             (
@@ -454,9 +469,14 @@ class ScholarDatabase:
                 for ff in sample.followed_forums:
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO user_follow_forums (
+                        INSERT INTO user_follow_forums (
                             user_key, fname, fid, level, exp, source
                         ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_key, fname) DO UPDATE SET
+                            fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                            level = MAX(user_follow_forums.level, excluded.level),
+                            exp = MAX(user_follow_forums.exp, excluded.exp),
+                            source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
                         """,
                         (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                     )
@@ -556,9 +576,14 @@ class ScholarDatabase:
             for ff in dataset.followed_forums:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO user_follow_forums (
+                    INSERT INTO user_follow_forums (
                         user_key, fname, fid, level, exp, source
                     ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_key, fname) DO UPDATE SET
+                        fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                        level = MAX(user_follow_forums.level, excluded.level),
+                        exp = MAX(user_follow_forums.exp, excluded.exp),
+                        source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
                     """,
                     (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                 )
@@ -744,6 +769,13 @@ class ScholarDatabase:
             )
             return int(cur.lastrowid or 0)
 
+    @staticmethod
+    def _csv_safe(value: Any) -> Any:
+        """Neutralize spreadsheet formula injection in text cells."""
+        if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@"):
+            return "'" + value
+        return value
+
     def export_snapshot_csv(self, snapshot_id: str, output_csv: str | Path) -> Path:
         """Export user-forum bipartite edge table for R/SPSS/Gephi/Python downstream research."""
         _, samples = self.load_forum_snapshot(snapshot_id)
@@ -770,11 +802,11 @@ class ScholarDatabase:
                     writer.writerow(
                         [
                             s.profile.canonical_key,
-                            s.profile.display_name,
+                            self._csv_safe(s.profile.display_name),
                             s.target_forum_level,
                             s.profile.gender,
                             s.profile.age,
-                            s.profile.ip_location,
+                            self._csv_safe(s.profile.ip_location),
                             s.privacy_hidden,
                             "",
                             "",
@@ -785,13 +817,13 @@ class ScholarDatabase:
                     writer.writerow(
                         [
                             s.profile.canonical_key,
-                            s.profile.display_name,
+                            self._csv_safe(s.profile.display_name),
                             s.target_forum_level,
                             s.profile.gender,
                             s.profile.age,
-                            s.profile.ip_location,
+                            self._csv_safe(s.profile.ip_location),
                             s.privacy_hidden,
-                            ff.fname,
+                            self._csv_safe(ff.fname),
                             ff.level,
                             ff.effective_exp(),
                         ]
@@ -856,9 +888,14 @@ class ScholarDatabase:
             for ff in followed_forums:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO user_follow_forums
+                    INSERT INTO user_follow_forums
                         (user_key, fname, fid, level, exp, source)
                     VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_key, fname) DO UPDATE SET
+                        fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                        level = MAX(user_follow_forums.level, excluded.level),
+                        exp = MAX(user_follow_forums.exp, excluded.exp),
+                        source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
                     """,
                     (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                 )
@@ -892,16 +929,17 @@ class ScholarDatabase:
         rows = [
             (
                 forum_name,
-                str(e.get("user_key", "")),
+                str(e.get("user_key") or ""),
                 int(e.get("user_id", 0) or 0),
-                str(e.get("portrait", "")),
-                str(e.get("user_name", "")),
+                str(e.get("portrait") or ""),
+                str(e.get("user_name") or ""),
                 int(e.get("ts", 0) or 0),
-                str(e.get("kind", "post")),
+                str(e.get("kind") or "post"),
             )
             for e in events
         ]
         with self._connect() as conn:
+            before = conn.total_changes
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO activity_events
@@ -910,7 +948,7 @@ class ScholarDatabase:
                 """,
                 rows,
             )
-        return len(rows)
+            return conn.total_changes - before
 
     def get_activity_events(
         self, forum_name: str, start_ts: int, end_ts: int
@@ -934,9 +972,20 @@ class ScholarDatabase:
             return dict(row) if row is not None else None
 
     def set_activity_coverage(
-        self, forum_name: str, sort: str, start_ts: int, end_ts: int, max_users: int = 0
+        self,
+        forum_name: str,
+        sort: str,
+        start_ts: int,
+        end_ts: int,
+        max_users: int = 0,
+        *,
+        with_comments: int = 0,
+        comment_limit: int = 0,
+        max_reply_pages: int = 0,
+        follow_forum_pages: int = 0,
     ) -> None:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # serialize read-modify-write
             row = conn.execute(
                 "SELECT * FROM activity_coverage WHERE forum_name = ?", (forum_name,)
             ).fetchone()
@@ -946,24 +995,46 @@ class ScholarDatabase:
                 and int(row["max_users"] or 0) > 0
                 and not (end_ts < row["coverage_start_ts"] or start_ts > row["coverage_end_ts"])
             ):
-                # same sort + overlapping/adjacent windows -> union. Use the
-                # smaller user cap as the guaranteed archived depth across both.
                 start_ts = min(start_ts, row["coverage_start_ts"])
                 end_ts = max(end_ts, row["coverage_end_ts"])
-                max_users = min(int(row["max_users"] or 0), int(max_users or 0))
+
+                def _merge(old: Any, new: Any) -> int:
+                    old_i, new_i = int(old or 0), int(new or 0)
+                    if old_i <= 0:
+                        return new_i
+                    if new_i <= 0:
+                        return old_i
+                    return min(old_i, new_i)
+
+                max_users = _merge(row["max_users"], max_users)
+                comment_limit = _merge(row["comment_limit"], comment_limit)
+                max_reply_pages = _merge(row["max_reply_pages"], max_reply_pages)
+                follow_forum_pages = _merge(row["follow_forum_pages"], follow_forum_pages)
+                with_comments = int(
+                    int(row["with_comments"] or 0) >= 1 and int(with_comments or 0) >= 1
+                )
             conn.execute(
                 """
                 INSERT INTO activity_coverage
-                    (forum_name, sort, coverage_start_ts, coverage_end_ts, max_users, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (forum_name, sort, coverage_start_ts, coverage_end_ts, max_users,
+                     with_comments, comment_limit, max_reply_pages, follow_forum_pages, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(forum_name) DO UPDATE SET
                     sort = excluded.sort,
                     coverage_start_ts = excluded.coverage_start_ts,
                     coverage_end_ts = excluded.coverage_end_ts,
                     max_users = excluded.max_users,
+                    with_comments = excluded.with_comments,
+                    comment_limit = excluded.comment_limit,
+                    max_reply_pages = excluded.max_reply_pages,
+                    follow_forum_pages = excluded.follow_forum_pages,
                     fetched_at = excluded.fetched_at
                 """,
-                (forum_name, sort, start_ts, end_ts, int(max_users or 0), utc_now_iso()),
+                (
+                    forum_name, sort, start_ts, end_ts, int(max_users or 0),
+                    int(with_comments or 0), int(comment_limit or 0),
+                    int(max_reply_pages or 0), int(follow_forum_pages or 0), utc_now_iso(),
+                ),
             )
 
     # ------------------------------------------------------------------ #
@@ -1414,6 +1485,7 @@ class ScholarDatabase:
 
     def delete_user(self, user_key: str) -> bool:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if self._fts_enabled:
                 for table in ("users_fts", "user_threads_fts", "user_posts_fts"):
                     conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (user_key,))
@@ -1425,6 +1497,7 @@ class ScholarDatabase:
 
     def delete_forum(self, forum_name: str) -> dict[str, int]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             snap_ids = [
                 r[0]
                 for r in conn.execute(
@@ -1437,17 +1510,23 @@ class ScholarDatabase:
             events = conn.execute("DELETE FROM activity_events WHERE forum_name = ?", (forum_name,)).rowcount
             conn.execute("DELETE FROM activity_coverage WHERE forum_name = ?", (forum_name,))
             conn.execute(
-                "DELETE FROM collection_cache WHERE params_json LIKE ?", (f'%"{forum_name}"%',)
+                "DELETE FROM collection_cache WHERE json_extract(params_json, '$.forum') = ?", (forum_name,)
             )
             return {"snapshots": len(snap_ids), "activity_events": int(events or 0)}
 
     def run_readonly_query(self, sql: str, params: dict[str, Any] | None = None, limit: int = 500) -> list[dict[str, Any]]:
-        text = (sql or "").strip().rstrip(";").strip()
+        text = (sql or "").strip()
         if not text:
             raise ValueError("空查询")
-        lowered = text.lower()
-        if ";" in text:
-            raise ValueError("只允许单条只读语句")
+        try:
+            limit_i = int(limit)
+        except (TypeError, ValueError):
+            limit_i = 500
+        if limit_i < 1:
+            raise ValueError("limit 必须 >= 1")
+        lowered = text.lower().lstrip()
+        if not (lowered.startswith("select") or lowered.startswith("with") or lowered.startswith("pragma")):
+            raise ValueError("只允许 SELECT / WITH / PRAGMA 只读查询")
         if lowered.startswith("pragma"):
             allowed = (
                 "pragma table_info",
@@ -1462,15 +1541,23 @@ class ScholarDatabase:
             )
             if "=" in text or not any(lowered.startswith(prefix) for prefix in allowed):
                 raise ValueError("仅允许只读 PRAGMA（table_info / index_list / database_list 等）")
-            with self._connect() as conn:
-                rows = conn.execute(text).fetchall()
-                return [dict(r) for r in rows][: int(limit)]
-        if not (lowered.startswith("select") or lowered.startswith("with")):
-            raise ValueError("只允许 SELECT / WITH / PRAGMA 只读查询")
-        wrapped = f"SELECT * FROM ({text}) LIMIT {int(limit)}"
-        with self._connect() as conn:
-            rows = conn.execute(wrapped, params or {}).fetchall()
+
+        # A真正只读的连接：URI mode=ro + query_only，配合 fetchmany 限制行数，
+        # 避免括号式 PRAGMA 写入、外层 LIMIT 注释逃逸等问题。
+        try:
+            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+        except sqlite3.Error as exc:  # pragma: no cover - defensive
+            raise ValueError(f"无法打开只读连接: {exc}") from exc
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            cursor = conn.execute(text, params or {})
+            rows = cursor.fetchmany(limit_i)
             return [dict(r) for r in rows]
+        except sqlite3.Error as exc:
+            raise ValueError(f"只读查询失败: {exc}") from exc
+        finally:
+            conn.close()
 
     def vacuum(self) -> None:
         conn = sqlite3.connect(self.db_path, timeout=30.0)

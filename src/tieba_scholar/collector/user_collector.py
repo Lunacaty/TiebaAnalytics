@@ -74,17 +74,25 @@ class UserCollector:
         except Exception as exc:  # noqa: BLE001
             logger.debug("get_homepage failed for %s: %s", identifier, exc)
 
-        # Fallback / enrich via get_user_info or tieba_uid2user_info
+        # Fallback / enrich via get_user_info (may return an empty profile with a soft error).
         if not profile.portrait and not profile.user_id:
             try:
                 uinfo = await self.gateway.call(client.get_user_info, identifier)
                 profile = _extract_profile(uinfo, identifier)
-            except Exception:  # noqa: BLE001
-                if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
-                    uinfo = await self.gateway.call(client.tieba_uid2user_info, int(identifier))
-                    profile = _extract_profile(uinfo, identifier)
-                else:
-                    raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_user_info failed for %s: %s", identifier, exc)
+
+        # Final fallback: tieba_uid2user_info for pure ASCII digits. This must be
+        # attempted even when get_user_info "succeeded" with an empty profile,
+        # because gateway returns soft "不存在" results without raising.
+        ident_text = str(identifier)
+        is_numeric = isinstance(identifier, int) or (ident_text.isascii() and ident_text.isdigit())
+        if not profile.portrait and not profile.user_id and is_numeric:
+            try:
+                uinfo = await self.gateway.call(client.tieba_uid2user_info, int(identifier))
+                profile = _extract_profile(uinfo, identifier)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("tieba_uid2user_info failed for %s: %s", identifier, exc)
         return profile
 
     async def fetch_follow_forums(
@@ -105,8 +113,11 @@ class UserCollector:
         for pn in range(1, max_pages + 1):
             try:
                 res = await self.gateway.call(client.get_follow_forums, id_arg, pn=pn, rn=rn)
-                if getattr(res, "err", None) is not None:
-                    privacy_hidden = True
+                err = getattr(res, "err", None)
+                if err is not None:
+                    err_text = str(err).lower()
+                    if any(k in err_text for k in ("privacy", "hidden", "隐藏", "权限", "不存在")):
+                        privacy_hidden = True
                     break
                 objs = (res.objs if hasattr(res, "objs") else list(res))
                 if not objs:
@@ -128,9 +139,8 @@ class UserCollector:
                 if not getattr(res, "has_more", False):
                     break
             except Exception as exc:  # noqa: BLE001
+                # A transient network/timeout error must NOT be recorded as privacy-hidden.
                 logger.debug("get_follow_forums failed for %s pn=%d: %s", id_arg, pn, exc)
-                if pn == 1:
-                    privacy_hidden = True
                 break
 
         # Fallback to PC endpoint if app endpoint returned empty/hidden
@@ -180,6 +190,7 @@ class UserCollector:
                 objs = (res.objs if hasattr(res, "objs") else list(res))
                 if not objs:
                     break
+                before = len(threads)
                 for th in objs:
                     tid = int(getattr(th, "tid", 0) or 0)
                     if not tid:
@@ -203,6 +214,8 @@ class UserCollector:
                         at_count=len(getattr(contents, "ats", []) or []) if contents else 0,
                         create_time=int(getattr(th, "create_time", 0) or 0),
                     )
+                if len(threads) == before:
+                    break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_threads failed for %s pn=%d: %s", id_arg, pn, exc)
                 break
@@ -228,6 +241,7 @@ class UserCollector:
                 groups = (res.objs if hasattr(res, "objs") else list(res))
                 if not groups:
                     break
+                before = len(posts)
                 for group in groups:
                     thread_meta = getattr(group, "thread", None)
                     thread_title = str(getattr(thread_meta, "title", "") or "")
@@ -249,7 +263,8 @@ class UserCollector:
                             fname = fid_name_cache[fid]
 
                         contents = getattr(p, "contents", None)
-                        ctype = str(getattr(p, "content_type", "")).lower()
+                        raw_ctype = getattr(p, "content_type", "")
+                        ctype = (getattr(raw_ctype, "name", "") or str(raw_ctype or "")).lower()
                         posts[pid] = UserPostRecord(
                             user_key=user_key,
                             pid=pid,
@@ -258,11 +273,17 @@ class UserCollector:
                             fname=fname,
                             thread_title=thread_title,
                             text=str(getattr(p, "text", "") or ""),
-                            is_comment=("comment" in ctype or "lzl" in ctype),
+                            is_comment=(
+                                "comment" in ctype
+                                or "lzl" in ctype
+                                or bool(getattr(p, "is_comment", False))
+                            ),
                             image_count=len(getattr(contents, "imgs", []) or []) if contents else 0,
                             at_count=len(getattr(contents, "ats", []) or []) if contents else 0,
                             create_time=int(getattr(p, "create_time", 0) or 0),
                         )
+                if len(posts) == before:
+                    break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_posts failed for %s pn=%d: %s", id_arg, pn, exc)
                 break
@@ -286,6 +307,7 @@ class UserCollector:
             method = getattr(client, method_name, None)
             if method is None:
                 continue
+            seen: set[str] = set()
             for pn in range(1, max_pages + 1):
                 try:
                     res = await self.gateway.call(method, id_arg, pn=pn)
@@ -294,21 +316,31 @@ class UserCollector:
                     objs = (res.objs if hasattr(res, "objs") else list(res))
                     if not objs:
                         break
+                    before = len(bucket)
                     for item in objs:
+                        target_portrait = str(getattr(item, "portrait", "") or "")
+                        target_uid = int(getattr(item, "user_id", 0) or 0)
+                        target_name = str(
+                            getattr(item, "show_name", "")
+                            or getattr(item, "nick_name", "")
+                            or getattr(item, "user_name", "")
+                            or ""
+                        )
+                        key = target_portrait or (f"uid:{target_uid}" if target_uid else target_name)
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
                         bucket.append(
                             UserRelationRecord(
                                 user_key=user_key,
-                                target_user_id=int(getattr(item, "user_id", 0) or 0),
-                                target_portrait=str(getattr(item, "portrait", "") or ""),
-                                target_name=str(
-                                    getattr(item, "show_name", "")
-                                    or getattr(item, "nick_name", "")
-                                    or getattr(item, "user_name", "")
-                                    or ""
-                                ),
+                                target_user_id=target_uid,
+                                target_portrait=target_portrait,
+                                target_name=target_name,
                                 relation_type=rel_type,
                             )
                         )
+                    if len(bucket) == before:
+                        break
                     if not getattr(res, "has_more", False):
                         break
                 except Exception as exc:  # noqa: BLE001

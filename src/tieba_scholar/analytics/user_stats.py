@@ -39,7 +39,12 @@ def _tokenize(texts: list[str]) -> list[str]:
         for text in texts:
             for tok in jieba.cut(text):
                 t = tok.strip().lower()
-                if len(t) >= 2 and t not in STOPWORDS and not t.isdigit():
+                if (
+                    len(t) >= 2
+                    and t not in STOPWORDS
+                    and not t.isdigit()
+                    and re.search(r"[a-zA-Z\u4e00-\u9fff]", t)
+                ):
                     tokens.append(t)
         return tokens
     except ImportError:
@@ -218,12 +223,18 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
     avg_replies = sum(t.reply_num for t in dataset.threads) / n_th if n_th else 0.0
     avg_agree = sum(t.agree for t in dataset.threads) / n_th if n_th else 0.0
 
-    following_keys = {r.target_portrait or str(r.target_user_id) for r in dataset.followings}
-    follower_keys = {r.target_portrait or str(r.target_user_id) for r in dataset.followers}
+    following_keys = {
+        key for r in dataset.followings
+        if (key := (str(r.target_portrait or "") or (f"uid:{int(r.target_user_id)}" if int(r.target_user_id or 0) else "")))
+    }
+    follower_keys = {
+        key for r in dataset.followers
+        if (key := (str(r.target_portrait or "") or (f"uid:{int(r.target_user_id)}" if int(r.target_user_id or 0) else "")))
+    }
     mutual_cnt = len(following_keys & follower_keys)
     f_out = max(dataset.profile.follow_num, len(following_keys))
     f_in = max(dataset.profile.fan_num, len(follower_keys))
-    ff_ratio = f_in / f_out if f_out > 0 else float(f_in)
+    ff_ratio = f_in / f_out if f_out > 0 else 0.0
     reciprocity = mutual_cnt / len(following_keys) if following_keys else 0.0
 
     return UserAnalyticsReport(

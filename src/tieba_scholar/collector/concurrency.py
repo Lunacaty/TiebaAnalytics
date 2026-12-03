@@ -35,6 +35,9 @@ async def run_bounded(
         results = await asyncio.gather(*(worker(item) for item in chunk), return_exceptions=True)
         for offset, result in enumerate(results):
             if isinstance(result, BaseException):
+                # Propagate cancellation / KeyboardInterrupt instead of swallowing.
+                if not isinstance(result, Exception):
+                    raise result
                 out[start + offset] = None
             else:
                 out[start + offset] = result
@@ -68,6 +71,8 @@ async def fetch_pages(
 
     Returns the list of successful page results (page order preserved).
     """
+    if int(max_pages) <= 0:
+        return []
     first = await fetch_page(1)
     pages: list[Any] = [first]
     total_page = get_total_page(first)

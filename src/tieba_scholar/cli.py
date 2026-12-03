@@ -601,15 +601,18 @@ def db_stats(cfg: AppConfig) -> None:
 @click.pass_obj
 def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bool) -> None:
     """检索已建档的贴吧。"""
-    rows = ScholarDatabase(cfg.db_path).search_forums(keyword, limit=limit, offset=offset)
+    db = ScholarDatabase(cfg.db_path)
+    total = db.count_forums(keyword)
+    rows = db.search_forums(keyword, limit=limit, offset=offset)
     if as_json:
-        console.print_json(data=rows)
+        console.print_json(data={"total": total, "items": rows})
         return
+    console.print(f"[cyan]命中 {total} 个吧，显示 {len(rows)} 个[/cyan]")
     _print_rows(
         rows,
         [("name", "吧名"), ("snapshots", "快照数"), ("followed_by", "关注人数"),
          ("activity_events", "活动事件"), ("last_snapshot", "最近快照")],
-        f"贴吧档案（{len(rows)} 条）",
+        "贴吧档案",
     )
 
 
@@ -662,6 +665,42 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
     _print_rows(detail["snapshots"], [("snapshot_id", "快照"), ("forum_name", "吧"), ("created_at", "时间")], "所属快照")
 
 
+@db_group.command("search")
+@click.option("--kind", type=click.Choice(["users", "threads", "posts"]), default="posts", show_default=True)
+@click.option("--keyword", "-k", required=True, help="全文关键词（>=3 字走 FTS5，否则 LIKE）")
+@click.option("--limit", default=50, show_default=True)
+@click.option("--offset", default=0, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_obj
+def db_search(cfg: AppConfig, kind: str, keyword: str, limit: int, offset: int, as_json: bool) -> None:
+    """全文检索用户 / 主题帖 / 回复（FTS5 trigram，中文可子串匹配）。"""
+    db = ScholarDatabase(cfg.db_path)
+    total = db.count_content(kind, keyword)
+    rows = db.search_content(kind, keyword, limit=limit, offset=offset)
+    if as_json:
+        console.print_json(data={"kind": kind, "total": total, "items": rows})
+        return
+    console.print(f"[cyan]{kind} 命中 {total} 条，显示 {len(rows)} 条[/cyan]")
+    if kind == "users":
+        cols = [("user_key", "user_key"), ("nick_name", "昵称"), ("user_name", "用户名"), ("sign", "签名")]
+    elif kind == "threads":
+        cols = [("user_key", "user_key"), ("tid", "tid"), ("fname", "吧"), ("title", "标题"), ("snippet", "摘要")]
+    else:
+        cols = [("user_key", "user_key"), ("pid", "pid"), ("fname", "吧"), ("thread_title", "主题"), ("snippet", "摘要")]
+    _print_rows(rows, cols, "全文检索")
+
+
+@db_group.command("rebuild-fts")
+@click.pass_obj
+def db_rebuild_fts(cfg: AppConfig) -> None:
+    """重建全文索引。"""
+    db = ScholarDatabase(cfg.db_path)
+    if not getattr(db, "_fts_enabled", False):
+        raise click.ClickException("当前 SQLite 不支持 FTS5/trigram，已降级为 LIKE 检索。")
+    db.rebuild_fts()
+    console.print("[green]FTS 索引已重建[/green]")
+
+
 @db_group.command("snapshots")
 @click.option("--forum", default="", help="按吧名过滤")
 @click.option("--strategy", default="", help="采样策略")
@@ -671,15 +710,18 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
 @click.pass_obj
 def db_snapshots(cfg: AppConfig, forum: str, strategy: str, limit: int, offset: int, as_json: bool) -> None:
     """检索快照。"""
-    rows = ScholarDatabase(cfg.db_path).search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
+    db = ScholarDatabase(cfg.db_path)
+    total = db.count_snapshots(forum=forum, strategy=strategy)
+    rows = db.search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
     if as_json:
-        console.print_json(data=rows)
+        console.print_json(data={"total": total, "items": rows})
         return
+    console.print(f"[cyan]命中 {total} 个快照，显示 {len(rows)} 个[/cyan]")
     _print_rows(
         rows,
         [("snapshot_id", "快照ID"), ("forum_name", "吧"), ("sampling_strategy", "策略"),
          ("total_sampled_users", "采样"), ("valid_users", "有效"), ("created_at", "时间")],
-        f"快照（{len(rows)} 条）",
+        "快照",
     )
 
 
@@ -725,14 +767,17 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    rows = ScholarDatabase(cfg.db_path).query_activity_events(
+    db = ScholarDatabase(cfg.db_path)
+    total = db.count_activity_events(forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts)
+    rows = db.query_activity_events(
         forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts,
         limit=limit, offset=offset,
     )
     if as_json:
-        console.print_json(data=rows)
+        console.print_json(data={"total": total, "items": rows})
         return
-    _print_rows(rows, [("forum_name", "吧"), ("user_name", "用户"), ("ts", "时间戳"), ("kind", "类型")], f"活动事件（{len(rows)} 条）")
+    console.print(f"[cyan]命中 {total} 条事件，显示 {len(rows)} 条[/cyan]")
+    _print_rows(rows, [("forum_name", "吧"), ("user_name", "用户"), ("ts", "时间戳"), ("kind", "类型")], "活动事件")
 
 
 @db_group.command("cache")

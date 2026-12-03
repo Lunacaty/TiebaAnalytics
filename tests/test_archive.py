@@ -169,6 +169,27 @@ class TestArchive(unittest.TestCase):
         self.assertEqual(self.db.search_snapshots(forum="显卡"), [])
         self.assertEqual(self.db.query_activity_events(forum="显卡"), [])
 
+    def test_fts_search(self) -> None:
+        if not getattr(self.db, "_fts_enabled", False):
+            self.skipTest("FTS5/trigram not available in this SQLite build")
+        posts = self.db.search_content("posts", "回复测试")
+        self.assertTrue(any(p["pid"] == 10 for p in posts))
+        threads = self.db.search_content("threads", "测试主题")
+        self.assertTrue(any(t["tid"] == 1 for t in threads))
+        self.assertGreaterEqual(self.db.count_content("posts", "回复测试"), 1)
+
+    def test_like_fallback_short_keyword(self) -> None:
+        # 1-2 char query is below trigram minimum -> LIKE fallback still works.
+        users = self.db.search_content("users", "甲")
+        self.assertTrue(any(u["user_key"] == "tb.1.u1" for u in users))
+
+    def test_fts_cleaned_on_delete_user(self) -> None:
+        if not getattr(self.db, "_fts_enabled", False):
+            self.skipTest("FTS5/trigram not available")
+        self.db.delete_user("tb.1.u1")
+        self.assertEqual(self.db.search_content("posts", "回复测试"), [])
+        self.db.rebuild_fts()  # should not raise
+
 
 if __name__ == "__main__":
     unittest.main()

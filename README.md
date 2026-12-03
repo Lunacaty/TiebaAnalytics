@@ -19,7 +19,7 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
 - **AI 辅助（可选）**：兼容 OpenAI / DeepSeek / Qwen / Ollama 等 OpenAI 兼容接口及 Gemini；未配置密钥时自动回退为规则化统计结论。
 - **多种交付格式**：SQLite WAL 数据库、自包含 HTML 报告（内嵌图表）、Markdown、CSV 二分边表、GEXF 网络。
 - **查询即建档 / 重复复用**：所有采集过的吧成分与用户（关注/发帖/评论）都写入本地档案；重复查询或后续任何统计，若所需时间段已被归档则直接复用旧数据、不再重复爬取（`--refresh` 强制重采，`--max-age-hours` 控制「当前」数据的有效期）。`activity` 模式还把原始发帖事件按「用户 × 时间 × 类型」归档，因此不同时间段切分可以互相复用。
-- **归档检索与管理（`db` 命令组）**：像数据库一样按吧、用户、快照、时间检索已建档数据，支持分页、过滤、排序、缓存管理、删除与只读 SQL 控制台；并暴露对应的 REST 接口。
+- **归档检索与管理（`db` 命令组）**：像数据库一样按吧、用户、快照、时间检索已建档数据，支持分页、过滤、排序、缓存管理、删除与只读 SQL 控制台；用户/主题帖/回复正文支持 **FTS5 全文检索（trigram，中文可子串匹配，短词自动回落 LIKE）**；并暴露对应的 REST 接口。
 
 ## 二、数据流程
 
@@ -102,6 +102,8 @@ tieba-scholar db snapshots --forum 显卡
 tieba-scholar db snapshot snap_xxxxxxxx
 tieba-scholar db events --forum 显卡 --start 2024-01-01 --end 2024-06-30
 tieba-scholar db cache                          # --kind / --clear / --delete KEY
+tieba-scholar db search --kind posts --keyword 祥子吐槽   # 全文检索（用户/主题帖/回复）
+tieba-scholar db rebuild-fts                   # 重建全文索引
 tieba-scholar db sql "SELECT forum_name, valid_users FROM forum_snapshots ORDER BY valid_users DESC LIMIT 10"
 tieba-scholar db delete-user tb.1.xxxxxxxx --yes
 tieba-scholar db vacuum
@@ -125,6 +127,7 @@ tieba-scholar db vacuum
 | GET | `/api/v1/archive/snapshots?forum=` | 检索快照 |
 | GET | `/api/v1/archive/snapshots/{snapshot_id}` | 快照详情 |
 | GET | `/api/v1/archive/events?forum=&user_key=&start_ts=&end_ts=` | 检索活动事件 |
+| GET | `/api/v1/archive/search?kind=posts&q=` | 全文检索（users/threads/posts） |
 
 ## 六、项目结构
 

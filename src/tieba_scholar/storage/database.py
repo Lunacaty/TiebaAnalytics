@@ -187,12 +187,29 @@ CREATE TABLE IF NOT EXISTS activity_coverage (
 """
 
 
+# FTS5 full-text indexes (kept separate so the core schema still works on
+# SQLite builds without FTS5). Trigram tokenizer gives CJK-friendly substring
+# matching (queries of >= 3 characters).
+FTS_SCHEMA_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS users_fts USING fts5(
+    user_key UNINDEXED, nick_name, user_name, sign, tokenize='trigram'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS user_threads_fts USING fts5(
+    user_key UNINDEXED, tid UNINDEXED, fname UNINDEXED, title, text, tokenize='trigram'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS user_posts_fts USING fts5(
+    user_key UNINDEXED, pid UNINDEXED, fname UNINDEXED, thread_title, text, tokenize='trigram'
+);
+"""
+
+
 class ScholarDatabase:
     """Thread-safe SQLite repository for snapshots, user histories, and AI analysis outputs."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fts_enabled = False
         self._init_schema()
 
     @contextmanager
@@ -224,10 +241,103 @@ class ScholarDatabase:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_coverage)").fetchall()}
             if "max_users" not in columns:
                 conn.execute("ALTER TABLE activity_coverage ADD COLUMN max_users INTEGER DEFAULT 0")
+            try:
+                conn.executescript(FTS_SCHEMA_SQL)
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                # SQLite build without FTS5/trigram -> degrade to LIKE search.
+                self._fts_enabled = False
+            if self._fts_enabled:
+                self._maybe_rebuild_fts(conn)
+
+    def _maybe_rebuild_fts(self, conn: sqlite3.Connection) -> None:
+        """Rebuild FTS indexes when they are out of sync with the base tables."""
+        try:
+            def count(table: str) -> int:
+                row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                return int(row[0]) if row is not None else 0
+
+            if (
+                count("users_fts") != count("users")
+                or count("user_threads_fts") != count("user_threads")
+                or count("user_posts_fts") != count("user_posts")
+            ):
+                self._rebuild_fts_conn(conn)
+        except sqlite3.OperationalError:
+            pass
+
+    def _rebuild_fts_conn(self, conn: sqlite3.Connection) -> None:
+        for table in ("users_fts", "user_threads_fts", "user_posts_fts"):
+            conn.execute(f"DELETE FROM {table}")
+        conn.executemany(
+            "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
+            [
+                (r["rowid"], r["user_key"], r["nick_name"], r["user_name"], r["sign"])
+                for r in conn.execute("SELECT rowid, user_key, nick_name, user_name, sign FROM users").fetchall()
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO user_threads_fts(rowid, user_key, tid, fname, title, text) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (r["rowid"], r["user_key"], r["tid"], r["fname"], r["title"], r["text"])
+                for r in conn.execute("SELECT rowid, user_key, tid, fname, title, text FROM user_threads").fetchall()
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO user_posts_fts(rowid, user_key, pid, fname, thread_title, text) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (r["rowid"], r["user_key"], r["pid"], r["fname"], r["thread_title"], r["text"])
+                for r in conn.execute("SELECT rowid, user_key, pid, fname, thread_title, text FROM user_posts").fetchall()
+            ],
+        )
+
+    def rebuild_fts(self) -> None:
+        if not self._fts_enabled:
+            return
+        with self._connect() as conn:
+            self._rebuild_fts_conn(conn)
+
+    def _fts_refresh_user(self, conn: sqlite3.Connection, user_key: str) -> None:
+        if not self._fts_enabled:
+            return
+        conn.execute("DELETE FROM users_fts WHERE user_key = ?", (user_key,))
+        row = conn.execute(
+            "SELECT rowid, nick_name, user_name, sign FROM users WHERE user_key = ?", (user_key,)
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
+                (row["rowid"], user_key, row["nick_name"], row["user_name"], row["sign"]),
+            )
+
+    def _fts_refresh_contents(self, conn: sqlite3.Connection, user_key: str) -> None:
+        if not self._fts_enabled:
+            return
+        conn.execute("DELETE FROM user_threads_fts WHERE user_key = ?", (user_key,))
+        conn.executemany(
+            "INSERT INTO user_threads_fts(rowid, user_key, tid, fname, title, text) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (r["rowid"], user_key, r["tid"], r["fname"], r["title"], r["text"])
+                for r in conn.execute(
+                    "SELECT rowid, tid, fname, title, text FROM user_threads WHERE user_key = ?", (user_key,)
+                ).fetchall()
+            ],
+        )
+        conn.execute("DELETE FROM user_posts_fts WHERE user_key = ?", (user_key,))
+        conn.executemany(
+            "INSERT INTO user_posts_fts(rowid, user_key, pid, fname, thread_title, text) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (r["rowid"], user_key, r["pid"], r["fname"], r["thread_title"], r["text"])
+                for r in conn.execute(
+                    "SELECT rowid, pid, fname, thread_title, text FROM user_posts WHERE user_key = ?", (user_key,)
+                ).fetchall()
+            ],
+        )
 
     def upsert_user(self, profile: UserProfile) -> None:
         with self._connect() as conn:
             self._upsert_user_cur(conn, profile)
+            self._fts_refresh_user(conn, profile.canonical_key)
 
     @staticmethod
     def _upsert_user_cur(conn: sqlite3.Connection, p: UserProfile) -> None:
@@ -312,6 +422,7 @@ class ScholarDatabase:
             for sample in samples:
                 self._upsert_user_cur(conn, sample.profile)
                 ukey = sample.profile.canonical_key
+                self._fts_refresh_user(conn, ukey)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO snapshot_members (
@@ -420,6 +531,7 @@ class ScholarDatabase:
         with self._connect() as conn:
             self._upsert_user_cur(conn, dataset.profile)
             ukey = dataset.profile.canonical_key
+            self._fts_refresh_user(conn, ukey)
             for ff in dataset.followed_forums:
                 conn.execute(
                     """
@@ -494,6 +606,7 @@ class ScholarDatabase:
                         rel.relation_type,
                     ),
                 )
+            self._fts_refresh_contents(conn, ukey)
 
     def load_user_dataset(self, user_key: str) -> UserDataset:
         with self._connect() as conn:
@@ -718,6 +831,7 @@ class ScholarDatabase:
         with self._connect() as conn:
             self._upsert_user_cur(conn, profile)
             ukey = profile.canonical_key
+            self._fts_refresh_user(conn, ukey)
             for ff in followed_forums:
                 conn.execute(
                     """
@@ -886,6 +1000,21 @@ class ScholarDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def count_forums(self, keyword: str = "") -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                WITH names AS (
+                    SELECT forum_name AS name FROM forum_snapshots
+                    UNION SELECT fname AS name FROM user_follow_forums
+                    UNION SELECT forum_name AS name FROM activity_events
+                )
+                SELECT COUNT(*) FROM names n WHERE (:kw = '' OR n.name LIKE :like)
+                """,
+                {"kw": keyword, "like": f"%{keyword}%"},
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
     def _user_where(self, keyword: str, gender: str, ip: str, min_post: int) -> tuple[str, dict[str, Any]]:
         return (
             "(:kw = '' OR u.user_key LIKE :like OR u.user_name LIKE :like OR u.nick_name LIKE :like OR u.sign LIKE :like) "
@@ -950,6 +1079,108 @@ class ScholarDatabase:
                 item["display_name"] = item["nick_name"] or item["user_name"] or item["portrait"] or str(item["user_id"])
                 result.append(item)
             return result
+
+    _CONTENT_KINDS = ("users", "threads", "posts")
+
+    def _like_search(self, kind: str, keyword: str, limit: int, offset: int) -> list[dict[str, Any]]:
+        like = f"%{keyword}%"
+        with self._connect() as conn:
+            if kind == "users":
+                rows = conn.execute(
+                    "SELECT user_key, nick_name, user_name, sign FROM users "
+                    "WHERE nick_name LIKE ? OR user_name LIKE ? OR sign LIKE ? LIMIT ? OFFSET ?",
+                    (like, like, like, int(limit), int(offset)),
+                ).fetchall()
+            elif kind == "threads":
+                rows = conn.execute(
+                    "SELECT user_key, tid, fname, title, substr(text, 1, 120) AS snippet FROM user_threads "
+                    "WHERE title LIKE ? OR text LIKE ? ORDER BY create_time DESC LIMIT ? OFFSET ?",
+                    (like, like, int(limit), int(offset)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT user_key, pid, fname, thread_title, substr(text, 1, 120) AS snippet FROM user_posts "
+                    "WHERE text LIKE ? OR thread_title LIKE ? ORDER BY create_time DESC LIMIT ? OFFSET ?",
+                    (like, like, int(limit), int(offset)),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def _like_count(self, kind: str, keyword: str) -> int:
+        like = f"%{keyword}%"
+        with self._connect() as conn:
+            if kind == "users":
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE nick_name LIKE ? OR user_name LIKE ? OR sign LIKE ?",
+                    (like, like, like),
+                ).fetchone()
+            elif kind == "threads":
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM user_threads WHERE title LIKE ? OR text LIKE ?", (like, like)
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM user_posts WHERE text LIKE ? OR thread_title LIKE ?", (like, like)
+                ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def search_content(
+        self, kind: str, keyword: str, limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Full-text search over users / threads / posts.
+
+        Uses FTS5 trigram (CJK-friendly substring) when available and the query
+        has >= 3 characters; otherwise falls back to LIKE.
+        """
+        if kind not in self._CONTENT_KINDS:
+            raise ValueError(f"unsupported kind: {kind}")
+        kw = (keyword or "").strip()
+        if not kw:
+            return []
+        if self._fts_enabled and len(kw) >= 3:
+            phrase = '"' + kw.replace('"', '""') + '"'
+            try:
+                with self._connect() as conn:
+                    if kind == "users":
+                        rows = conn.execute(
+                            "SELECT user_key, nick_name, user_name, sign FROM users_fts "
+                            "WHERE users_fts MATCH ? ORDER BY rank LIMIT ? OFFSET ?",
+                            (phrase, int(limit), int(offset)),
+                        ).fetchall()
+                    elif kind == "threads":
+                        rows = conn.execute(
+                            "SELECT user_key, tid, fname, title, substr(text, 1, 120) AS snippet "
+                            "FROM user_threads_fts WHERE user_threads_fts MATCH ? ORDER BY rank LIMIT ? OFFSET ?",
+                            (phrase, int(limit), int(offset)),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT user_key, pid, fname, thread_title, substr(text, 1, 120) AS snippet "
+                            "FROM user_posts_fts WHERE user_posts_fts MATCH ? ORDER BY rank LIMIT ? OFFSET ?",
+                            (phrase, int(limit), int(offset)),
+                        ).fetchall()
+                    return [dict(r) for r in rows]
+            except sqlite3.OperationalError:
+                pass
+        return self._like_search(kind, kw, limit, offset)
+
+    def count_content(self, kind: str, keyword: str) -> int:
+        if kind not in self._CONTENT_KINDS:
+            raise ValueError(f"unsupported kind: {kind}")
+        kw = (keyword or "").strip()
+        if not kw:
+            return 0
+        if self._fts_enabled and len(kw) >= 3:
+            phrase = '"' + kw.replace('"', '""') + '"'
+            table = {"users": "users_fts", "threads": "user_threads_fts", "posts": "user_posts_fts"}[kind]
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?", (phrase,)
+                    ).fetchone()
+                    return int(row[0]) if row is not None else 0
+            except sqlite3.OperationalError:
+                pass
+        return self._like_count(kind, kw)
 
     def get_user_detail(self, user_key: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -1041,6 +1272,15 @@ class ScholarDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def count_snapshots(self, *, forum: str = "", strategy: str = "") -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM forum_snapshots "
+                "WHERE (:forum = '' OR forum_name LIKE :like) AND (:strategy = '' OR sampling_strategy = :strategy)",
+                {"forum": forum, "like": f"%{forum}%", "strategy": strategy},
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
     def get_snapshot_detail(self, snapshot_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM forum_snapshots WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
@@ -1068,6 +1308,29 @@ class ScholarDatabase:
                 "hidden_members": int(counts["hidden"] or 0),
                 "top_followed_forums": top_forums,
             }
+
+    def count_activity_events(
+        self, *, forum: str = "", user_key: str = "", start_ts: int = 0, end_ts: int = 0
+    ) -> int:
+        clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if forum:
+            clauses.append("forum_name = :forum")
+            params["forum"] = forum
+        if user_key:
+            clauses.append("user_key = :user_key")
+            params["user_key"] = user_key
+        if start_ts:
+            clauses.append("ts >= :start_ts")
+            params["start_ts"] = int(start_ts)
+        if end_ts:
+            clauses.append("ts <= :end_ts")
+            params["end_ts"] = int(end_ts)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM activity_events WHERE {' AND '.join(clauses)}", params
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
 
     def query_activity_events(
         self,
@@ -1130,6 +1393,9 @@ class ScholarDatabase:
 
     def delete_user(self, user_key: str) -> bool:
         with self._connect() as conn:
+            if self._fts_enabled:
+                for table in ("users_fts", "user_threads_fts", "user_posts_fts"):
+                    conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM activity_events WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM ai_analyses WHERE target_type = 'user' AND target_key = ?", (user_key,))
             conn.execute("DELETE FROM collection_cache WHERE kind = 'user' AND ref_id = ?", (user_key,))

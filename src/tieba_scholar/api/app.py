@@ -228,4 +228,16 @@ def create_app(
             forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts, limit=limit, offset=offset
         )
 
+    @app.get("/api/v1/archive/search")
+    async def archive_search(
+        kind: str = "posts", q: str = "", limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        if kind not in ("users", "threads", "posts"):
+            raise HTTPException(status_code=400, detail="kind must be users/threads/posts")
+        return {
+            "kind": kind,
+            "total": db.count_content(kind, q),
+            "items": db.search_content(kind, q, limit=limit, offset=offset),
+        }
+
     return app

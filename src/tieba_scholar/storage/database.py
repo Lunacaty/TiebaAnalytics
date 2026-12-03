@@ -220,6 +220,29 @@ CREATE TABLE IF NOT EXISTS activity_coverage_ranges (
     fetched_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_coverage_ranges ON activity_coverage_ranges(forum_name, sort, start_ts, end_ts);
+
+-- Resumable collection runs: cursor + partial samples survive interruptions.
+CREATE TABLE IF NOT EXISTS collection_runs (
+    run_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'running',
+    cursor_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'running',   -- running | done | failed
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_partial_samples (
+    run_key TEXT NOT NULL,
+    period_index INTEGER NOT NULL DEFAULT -1,
+    user_key TEXT NOT NULL,
+    target_forum_level INTEGER DEFAULT 0,
+    privacy_hidden INTEGER DEFAULT 0,
+    weight REAL DEFAULT 1.0,
+    profile_json TEXT NOT NULL,
+    follows_json TEXT NOT NULL,
+    PRIMARY KEY (run_key, period_index, user_key)
+);
 """
 
 
@@ -1082,6 +1105,39 @@ class ScholarDatabase:
             )
             return conn.total_changes - before
 
+    def remap_activity_user_keys(self, forum_name: str, mapping: dict[str, dict[str, Any]]) -> int:
+        """Rewrite archived event keys after profile resolution (uid -> portrait)."""
+        if not mapping:
+            return 0
+        changed = 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for old_key, data in mapping.items():
+                new_key = str(data.get("user_key") or old_key)
+                if not new_key or new_key == old_key:
+                    continue
+                rows = conn.execute(
+                    "SELECT ts, kind FROM activity_events WHERE forum_name = ? AND user_key = ?",
+                    (forum_name, old_key),
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO activity_events "
+                        "(forum_name, user_key, user_id, portrait, user_name, ts, kind) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            forum_name, new_key, int(data.get("user_id", 0) or 0),
+                            str(data.get("portrait") or ""), str(data.get("user_name") or ""),
+                            int(row["ts"]), str(row["kind"]),
+                        ),
+                    )
+                conn.execute(
+                    "DELETE FROM activity_events WHERE forum_name = ? AND user_key = ?",
+                    (forum_name, old_key),
+                )
+                changed += len(rows)
+        return changed
+
     def get_activity_events(
         self, forum_name: str, start_ts: int, end_ts: int
     ) -> list[dict[str, Any]]:
@@ -1693,6 +1749,136 @@ class ScholarDatabase:
                 cur = conn.execute("DELETE FROM collection_cache WHERE kind = ?", (kind,))
             else:
                 cur = conn.execute("DELETE FROM collection_cache")
+            return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------ #
+    # Resumable collection runs
+    # ------------------------------------------------------------------ #
+    def start_run(self, run_key: str, kind: str, params: dict[str, Any], cursor: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM collection_runs WHERE run_key = ?", (run_key,)).fetchone()
+            if row is not None:
+                return dict(row)
+            now = utc_now_iso()
+            conn.execute(
+                "INSERT INTO collection_runs (run_key, kind, params_json, stage, cursor_json, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'running', ?, 'running', ?, ?)",
+                (run_key, kind, json.dumps(params, ensure_ascii=False),
+                 json.dumps(cursor or {}, ensure_ascii=False), now, now),
+            )
+            return {
+                "run_key": run_key, "kind": kind, "params_json": json.dumps(params, ensure_ascii=False),
+                "stage": "running", "cursor_json": json.dumps(cursor or {}, ensure_ascii=False),
+                "status": "running", "created_at": now, "updated_at": now,
+            }
+
+    def get_run(self, run_key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM collection_runs WHERE run_key = ?", (run_key,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def update_run(
+        self,
+        run_key: str,
+        *,
+        stage: str | None = None,
+        cursor: dict[str, Any] | None = None,
+        status: str | None = None,
+    ) -> None:
+        sets = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if stage is not None:
+            sets.append("stage = ?"); params.append(stage)
+        if status is not None:
+            sets.append("status = ?"); params.append(status)
+        if cursor is not None:
+            sets.append("cursor_json = ?"); params.append(json.dumps(cursor, ensure_ascii=False))
+        params.append(run_key)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE collection_runs SET {', '.join(sets)} WHERE run_key = ?", params)
+
+    def finish_run(self, run_key: str) -> None:
+        self.update_run(run_key, stage="done", status="done")
+        self.delete_partial_samples(run_key)
+
+    def clear_run(self, run_key: str) -> None:
+        self.delete_partial_samples(run_key)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM collection_runs WHERE run_key = ?", (run_key,))
+
+    def list_runs(self, kind: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT run_key, kind, stage, status, created_at, updated_at FROM collection_runs "
+                "WHERE (:kind = '' OR kind = :kind) ORDER BY updated_at DESC LIMIT :limit",
+                {"kind": kind, "limit": int(limit)},
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_partial_samples(self, run_key: str, samples: list[ForumMemberSample], period_index: int = -1) -> int:
+        rows = []
+        for s in samples:
+            try:
+                key = s.profile.canonical_key
+            except ValueError:
+                continue
+            rows.append((
+                run_key, int(period_index), key, int(s.target_forum_level),
+                int(bool(s.privacy_hidden)), float(getattr(s, "weight", 1.0) or 1.0),
+                json.dumps(s.profile.to_dict(), ensure_ascii=False),
+                json.dumps([f.to_dict() for f in s.followed_forums], ensure_ascii=False),
+            ))
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO collection_partial_samples "
+                "(run_key, period_index, user_key, target_forum_level, privacy_hidden, weight, profile_json, follows_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+        return len(rows)
+
+    def load_partial_samples(self, run_key: str, period_index: int | None = None) -> list[ForumMemberSample]:
+        with self._connect() as conn:
+            if period_index is None:
+                rows = conn.execute(
+                    "SELECT * FROM collection_partial_samples WHERE run_key = ? ORDER BY period_index, user_key",
+                    (run_key,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM collection_partial_samples WHERE run_key = ? AND period_index = ? ORDER BY user_key",
+                    (run_key, int(period_index)),
+                ).fetchall()
+        result: list[ForumMemberSample] = []
+        for r in rows:
+            try:
+                profile = UserProfile(**json.loads(r["profile_json"]))
+                follows = [FollowForumRecord(**d) for d in json.loads(r["follows_json"])]
+            except (TypeError, ValueError, KeyError):
+                continue
+            result.append(
+                ForumMemberSample(
+                    profile=profile,
+                    target_forum_level=int(r["target_forum_level"]),
+                    followed_forums=follows,
+                    privacy_hidden=bool(r["privacy_hidden"]),
+                    weight=float(r["weight"] or 1.0),
+                )
+            )
+        return result
+
+    def count_partial_samples(self, run_key: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM collection_partial_samples WHERE run_key = ?", (run_key,)
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def delete_partial_samples(self, run_key: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,))
             return int(cur.rowcount or 0)
 
     def delete_user(self, user_key: str) -> bool:

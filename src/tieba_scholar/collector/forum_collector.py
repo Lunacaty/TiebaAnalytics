@@ -135,6 +135,8 @@ class ForumCollector:
         enrich_profile: bool = True,
         follow_forum_pages: int = 5,
         max_members: int | None = DEFAULT_SAMPLE_CAP,
+        existing_samples: list[ForumMemberSample] | None = None,
+        on_sample: Callable[[ForumMemberSample], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> tuple[ForumSnapshotMeta, list[ForumMemberSample]]:
         """Collect forum members, their demographic profiles, and their followed forums."""
@@ -148,11 +150,18 @@ class ForumCollector:
         qualified, filtered_low = await self.sample_members(
             forum_name, strategy=strategy, pages=pages, level_to_out=level_to_out
         )
+        existing = list(existing_samples or [])
+        existing_keys = {s.profile.canonical_key for s in existing}
+        qualified = [item for item in qualified if item[0].canonical_key not in existing_keys]
         if max_members is not None:
             max_members = int(max_members)
-            if max_members > 0 and len(qualified) > max_members:
-                rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
-                qualified = rng.sample(qualified, max_members)
+            if max_members > 0:
+                remaining = max(0, max_members - len(existing))
+                if remaining == 0:
+                    qualified = []
+                elif len(qualified) > remaining:
+                    rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
+                    qualified = rng.sample(qualified, remaining)
         total = len(qualified)
         done = 0
 
@@ -194,13 +203,18 @@ class ForumCollector:
                 lambda item: _process_member(item[0], item[1]),
                 limit=batch_size,
             )
-            samples.extend(s for s in results if s is not None)
+            new_samples = [s for s in results if s is not None]
+            if on_sample is not None:
+                for sample in new_samples:
+                    on_sample(sample)
+            samples.extend(new_samples)
+        all_samples = existing + samples
         valid_users = sum(
             1
-            for s in samples
+            for s in all_samples
             if not s.privacy_hidden and any(f.level >= level_to_valid for f in s.followed_forums)
         )
-        hidden_users = sum(1 for s in samples if s.privacy_hidden)
+        hidden_users = sum(1 for s in all_samples if s.privacy_hidden)
 
         meta = ForumSnapshotMeta(
             snapshot_id=f"snap_{uuid.uuid4().hex[:10]}",
@@ -210,12 +224,12 @@ class ForumCollector:
             pages_requested=pages,
             level_to_out=level_to_out,
             level_to_valid=level_to_valid,
-            total_sampled_users=len(samples),
+            total_sampled_users=len(all_samples),
             valid_users=valid_users,
             hidden_users=hidden_users,
             filtered_low_level_users=filtered_low,
         )
-        return meta, list(samples)
+        return meta, all_samples
 
     @staticmethod
     def build_drilldown_snapshot(

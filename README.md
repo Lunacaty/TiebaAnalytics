@@ -25,6 +25,7 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
 - **AI 辅助（可选）**：兼容 OpenAI / DeepSeek / Qwen / Ollama 等 OpenAI 兼容接口及 Gemini；未配置密钥时自动回退为规则化统计结论。
 - **多种交付格式**：SQLite WAL 数据库、自包含 HTML 报告（内嵌图表）、Markdown、CSV 二分边表、GEXF 网络。
 - **查询即建档 / 重复复用**：所有采集过的吧成分与用户（关注/发帖/评论）都写入本地档案；重复查询或后续任何统计，若所需时间段已被归档则直接复用旧数据、不再重复爬取（`--refresh` 强制重采，`--max-age-hours` 控制「当前」数据的有效期）。`activity` 模式还把原始发帖事件按「用户 × 时间 × 类型」归档，因此不同时间段切分可以互相复用。
+- **断点续采（checkpoint/resume）**：吧成分、用户、成员顺序历史、活动历史都边采边保存游标与部分样本；中断后**重跑同一命令默认从断点继续**，`--restart` 可强制从头。`tieba-scholar db runs` 查看未完成断点，`db clear-run <key>` 手动清除。
 - **归档检索与管理（`db` 命令组）**：像数据库一样按吧、用户、快照、时间检索已建档数据，支持分页、过滤、排序、缓存管理、删除与只读 SQL 控制台；用户/主题帖/回复正文支持 **FTS5 全文检索（trigram，中文可子串匹配，短词自动回落 LIKE）**；并暴露对应的 REST 接口。
 
 ## 二、数据流程
@@ -113,6 +114,10 @@ tieba-scholar db snapshots --forum 显卡
 tieba-scholar db snapshot snap_xxxxxxxx
 tieba-scholar db events --forum 显卡 --start 2024-01-01 --end 2024-06-30
 tieba-scholar db cache                          # --kind / --clear / --delete KEY
+tieba-scholar db runs                           # 查看未完成采集断点
+tieba-scholar db clear-run <run_key>            # 清除断点（下次从头）
+# 任一采集命令默认断点续采；加 --restart 强制从头
+tieba-scholar forum 显卡 --restart
 tieba-scholar db search --kind posts --keyword 祥子吐槽   # 全文检索（用户/主题帖/回复）
 tieba-scholar db rebuild-fts                   # 重建全文索引
 tieba-scholar db sql "SELECT forum_name, valid_users FROM forum_snapshots ORDER BY valid_users DESC LIMIT 10"

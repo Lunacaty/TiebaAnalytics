@@ -91,25 +91,44 @@ class CollectionService:
         level_to_valid: int = 4,
         max_members: int | None = DEFAULT_SAMPLE_CAP,
         refresh: bool = False,
+        restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
         key = f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}|v{level_to_valid}|m{max_members}"
         entry = self.db.get_cache(key)
-        if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
+        if not restart and self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
             try:
                 return self.db.load_forum_snapshot(entry["ref_id"])
             except KeyError:
                 pass
 
-        meta, samples = await ForumCollector(self.gateway).collect_forum_composition(
-            forum_name,
-            strategy=strategy,
-            pages=pages,
-            level_to_out=level_to_out,
-            level_to_valid=level_to_valid,
-            max_members=max_members,
-        )
+        run_key = f"run:forum:{key}"
+        if restart:
+            self.db.clear_run(run_key)
+        run = self.db.get_run(run_key)
+        existing: list[ForumMemberSample] = []
+        if run is not None and run.get("status") == "running" and not restart:
+            existing = self.db.load_partial_samples(run_key)
+        self.db.start_run(run_key, "forum_composition", {
+            "forum": forum_name, "strategy": strategy, "pages": pages,
+            "level_to_out": level_to_out, "level_to_valid": level_to_valid, "max_members": max_members,
+        }, cursor={"partial": len(existing)})
+        try:
+            meta, samples = await ForumCollector(self.gateway).collect_forum_composition(
+                forum_name,
+                strategy=strategy,
+                pages=pages,
+                level_to_out=level_to_out,
+                level_to_valid=level_to_valid,
+                max_members=max_members,
+                existing_samples=existing,
+                on_sample=lambda sample: self.db.add_partial_samples(run_key, [sample]),
+            )
+        except Exception:
+            self.db.update_run(run_key, stage="interrupted", status="running")
+            raise
         self.db.save_forum_snapshot(meta, samples)
+        self.db.finish_run(run_key)
         self.db.put_cache(
             key,
             "forum",
@@ -131,23 +150,66 @@ class CollectionService:
         post_pages: int = 5,
         follow_forum_pages: int = 10,
         refresh: bool = False,
+        restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
         key = f"user:{identifier}|tp{thread_pages}|pp{post_pages}|fp{follow_forum_pages}"
         entry = self.db.get_cache(key)
-        if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
+        if not restart and self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
             try:
                 return self.db.load_user_dataset(entry["ref_id"])
             except KeyError:
                 pass
 
-        dataset = await UserCollector(self.gateway).collect_user(
-            identifier,
-            thread_pages=thread_pages,
-            post_pages=post_pages,
-            follow_forum_pages=follow_forum_pages,
-        )
+        run_key = f"run:{key}"
+        if restart:
+            self.db.clear_run(run_key)
+        run = self.db.get_run(run_key)
+        completed: list[str] = []
+        base_dataset = None
+        if run is not None and run.get("status") == "running" and not restart:
+            cursor = {}
+            try:
+                cursor = json.loads(run.get("cursor_json") or "{}")
+            except ValueError:
+                cursor = {}
+            completed = list(cursor.get("completed", []))
+            user_key = cursor.get("user_key")
+            if user_key:
+                try:
+                    base_dataset = self.db.load_user_dataset(user_key)
+                except KeyError:
+                    base_dataset = None
+        self.db.start_run(run_key, "user_dataset", {
+            "identifier": identifier, "thread_pages": thread_pages,
+            "post_pages": post_pages, "follow_forum_pages": follow_forum_pages,
+        }, cursor={"completed": completed})
+
+        def _on_update(dataset, resource: str) -> None:
+            self.db.save_user_dataset(dataset)
+            if resource not in completed:
+                completed.append(resource)
+            self.db.update_run(
+                run_key,
+                stage=f"after_{resource}",
+                cursor={"completed": completed, "user_key": dataset.profile.canonical_key},
+            )
+
+        try:
+            dataset = await UserCollector(self.gateway).collect_user(
+                identifier,
+                thread_pages=thread_pages,
+                post_pages=post_pages,
+                follow_forum_pages=follow_forum_pages,
+                skip_resources=set(completed),
+                base_dataset=base_dataset,
+                on_update=_on_update,
+            )
+        except Exception:
+            self.db.update_run(run_key, stage="interrupted", status="running")
+            raise
         self.db.save_user_dataset(dataset)
+        self.db.finish_run(run_key)
         self.db.put_cache(
             key,
             "user",
@@ -166,27 +228,71 @@ class CollectionService:
         forum_name: str,
         *,
         cohorts: int = 8,
-        sample_per_cohort: int = 60,
+        sample_per_cohort: int | None = None,
         max_pages: int = 500,
         follow_forum_pages: int = 5,
         refresh: bool = False,
+        restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ForumHistoryDataset:
         key = f"member_history:{forum_name}|c{cohorts}|s{sample_per_cohort}|p{max_pages}|f{follow_forum_pages}"
         entry = self.db.get_cache(key)
-        if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("payload_json"):
+        if not restart and self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("payload_json"):
             try:
                 return ForumHistoryDataset.from_payload(json.loads(entry["payload_json"]))
             except (ValueError, KeyError, TypeError):
                 pass
 
-        dataset = await ForumHistoryCollector(self.gateway).collect_forum_history(
-            forum_name,
-            cohorts=cohorts,
-            sample_per_cohort=sample_per_cohort,
-            max_pages=max_pages,
-            follow_forum_pages=follow_forum_pages,
-        )
+        run_key = f"run:{key}"
+        partial_key = f"partial:{run_key}"
+        if restart:
+            self.db.clear_run(run_key)
+            self.db.delete_cache_entry(partial_key)
+        run = self.db.get_run(run_key)
+        existing_cohorts: list[CohortData] = []
+        if run is not None and run.get("status") == "running" and not restart:
+            partial = self.db.get_cache(partial_key)
+            if partial and partial.get("payload_json"):
+                try:
+                    existing_cohorts = ForumHistoryDataset.from_payload(json.loads(partial["payload_json"])).cohorts
+                except (ValueError, KeyError, TypeError):
+                    existing_cohorts = []
+        self.db.start_run(run_key, "member_history", {
+            "forum": forum_name, "cohorts": cohorts, "sample": sample_per_cohort,
+            "max_pages": max_pages, "follow_forum_pages": follow_forum_pages,
+        }, cursor={"done_cohorts": len(existing_cohorts)})
+
+        collected: list[CohortData] = []
+
+        def _on_cohort(cohort: CohortData) -> None:
+            collected.append(cohort)
+            partial_ds = ForumHistoryDataset(
+                forum_name=forum_name, total_pages=0, total_members_listed=0,
+                truncated=False, max_pages=max_pages, cohorts=existing_cohorts + collected,
+            )
+            self.db.put_cache(
+                partial_key, "member_history_partial", {"run": run_key},
+                payload=partial_ds.to_payload(), coverage_end_ts=int(time.time()),
+            )
+            self.db.update_run(run_key, stage="cohort", cursor={"done_cohorts": len(existing_cohorts) + len(collected)})
+            self.db.save_profiles_and_follows_batch(
+                [(s.profile, s.followed_forums) for s in cohort.samples]
+            )
+
+        try:
+            dataset = await ForumHistoryCollector(self.gateway).collect_forum_history(
+                forum_name,
+                cohorts=cohorts,
+                sample_per_cohort=sample_per_cohort,
+                max_pages=max_pages,
+                follow_forum_pages=follow_forum_pages,
+                resume_from=len(existing_cohorts),
+                existing_cohorts=existing_cohorts,
+                on_cohort=_on_cohort,
+            )
+        except Exception:
+            self.db.update_run(run_key, stage="interrupted", status="running")
+            raise
         self.db.save_profiles_and_follows_batch(
             [
                 (sample.profile, sample.followed_forums)
@@ -194,6 +300,8 @@ class CollectionService:
                 for sample in cohort.samples
             ]
         )
+        self.db.finish_run(run_key)
+        self.db.delete_cache_entry(partial_key)
         self.db.put_cache(
             key,
             "member_history",
@@ -316,6 +424,7 @@ class CollectionService:
         follow_forum_pages: int = 5,
         activity_window_hours: float = 8.0,
         refresh: bool = False,
+        restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ActivityHistoryDataset:
         if not periods:
@@ -359,21 +468,66 @@ class CollectionService:
                 forum_name, periods, sort, max_users_per_period, activity_window_hours
             )
 
-        dataset = await ForumActivityHistoryCollector(self.gateway).collect_forum_activity_history(
-            forum_name,
-            periods,
-            sort=sort,
-            rn=rn,
-            max_pages=max_pages,
-            max_threads=max_threads,
-            with_comments=with_comments,
-            comment_limit=comment_limit,
-            max_reply_pages=max_reply_pages,
-            max_users_per_period=max_users_per_period,
-            follow_forum_pages=follow_forum_pages,
-            activity_window_hours=activity_window_hours,
+        period_sig = "|".join(f"{p.label}:{p.start_ts}-{p.end_ts}" for p in periods)
+        run_key = (
+            f"run:activity:{forum_name}|{sort}|{period_sig}|m{max_pages}|t{max_threads}"
+            f"|c{int(with_comments)}|cl{comment_limit}|rp{max_reply_pages}|w{activity_window_hours}"
+            f"|u{max_users_per_period}|f{follow_forum_pages}"
         )
+        if restart:
+            self.db.clear_run(run_key)
+        run = self.db.get_run(run_key)
+        cursor: dict[str, Any] = {}
+        prior_events: list[dict[str, Any]] = []
+        existing_by_period: list[list[ForumMemberSample]] = [[] for _ in periods]
+        if run is not None and run.get("status") == "running" and not restart:
+            try:
+                cursor = json.loads(run.get("cursor_json") or "{}")
+            except ValueError:
+                cursor = {}
+            prior_events = self.db.get_activity_events(forum_name, start_ts, end_ts)
+            existing_by_period = [
+                self.db.load_partial_samples(run_key, i) for i in range(len(periods))
+            ]
+        self.db.start_run(run_key, "activity_history", {
+            "forum": forum_name, "sort": sort, "periods": period_sig,
+            "max_pages": max_pages, "max_threads": max_threads,
+        }, cursor=cursor)
+
+        def _on_page(new_events: list[dict[str, Any]], page_cursor: dict[str, Any]) -> None:
+            self.db.add_activity_events(forum_name, new_events)
+            cursor.update(page_cursor)
+            self.db.update_run(run_key, stage="scan", cursor=cursor)
+
+        def _on_sample_period(period_index: int, sample: ForumMemberSample) -> None:
+            self.db.add_partial_samples(run_key, [sample], period_index=period_index)
+
+        try:
+            dataset = await ForumActivityHistoryCollector(self.gateway).collect_forum_activity_history(
+                forum_name,
+                periods,
+                sort=sort,
+                rn=rn,
+                max_pages=max_pages,
+                max_threads=max_threads,
+                with_comments=with_comments,
+                comment_limit=comment_limit,
+                max_reply_pages=max_reply_pages,
+                max_users_per_period=max_users_per_period,
+                follow_forum_pages=follow_forum_pages,
+                activity_window_hours=activity_window_hours,
+                prior_events=prior_events,
+                resume_cursor=cursor,
+                on_page=_on_page,
+                existing_samples_by_period=existing_by_period,
+                on_sample_period=_on_sample_period,
+            )
+        except Exception:
+            self.db.update_run(run_key, stage="interrupted", status="running")
+            raise
         self.db.add_activity_events(forum_name, dataset.events)
+        if dataset.event_remap:
+            self.db.remap_activity_user_keys(forum_name, dataset.event_remap)
         items = [
             (sample.profile, sample.followed_forums)
             for cohort in dataset.cohorts
@@ -397,4 +551,5 @@ class CollectionService:
             dataset.note += " 传入时间段不连续，未登记为连续覆盖区间（下次查询将重新抓取）。"
         if end_ts > now:
             dataset.note += " 请求区间包含未来时间，覆盖范围仅登记到当前时刻。"
+        self.db.finish_run(run_key)
         return dataset

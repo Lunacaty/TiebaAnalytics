@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from ..models import (
     FollowForumRecord,
@@ -357,21 +357,61 @@ class UserCollector:
         post_pages: int = 5,
         follow_forum_pages: int = 10,
         relation_pages: int = 3,
+        skip_resources: set[str] | None = None,
+        base_dataset: UserDataset | None = None,
+        on_update: Callable[[UserDataset, str], None] | None = None,
     ) -> UserDataset:
-        """Collect complete user profile, follow forums, threads, posts, and social relations."""
+        """Collect complete user profile, follow forums, threads, posts, and social relations.
+
+        Resources are fetched sequentially so a checkpoint can record which ones
+        already completed (``skip_resources``) and merge with ``base_dataset``.
+        """
         profile = await self.resolve_profile(identifier)
         if not profile.has_identity:
             raise ValueError(f"无法解析用户身份: {identifier!r}")
         id_arg: str | int = profile.user_id or profile.portrait or identifier
         ukey = profile.canonical_key
+        completed = set(skip_resources or [])
+        base = base_dataset or UserDataset(profile=profile)
+        follows = list(base.followed_forums)
+        threads = list(base.threads)
+        posts = list(base.posts)
+        followings = list(base.followings)
+        followers = list(base.followers)
+        hidden = profile.follow_forums_hidden
 
-        (follows, hidden), threads, posts, (followings, followers) = await asyncio.gather(
-            self.fetch_follow_forums(ukey, id_arg, max_pages=follow_forum_pages),
-            self.fetch_user_threads(ukey, id_arg, max_pages=thread_pages),
-            self.fetch_user_posts(ukey, id_arg, max_pages=post_pages),
-            self.fetch_social_relations(ukey, id_arg, max_pages=relation_pages),
-        )
-        profile.follow_forums_hidden = hidden
+        def _emit(resource: str) -> None:
+            if on_update is not None:
+                on_update(
+                    UserDataset(
+                        profile=profile,
+                        followed_forums=follows,
+                        threads=threads,
+                        posts=posts,
+                        followings=followings,
+                        followers=followers,
+                    ),
+                    resource,
+                )
+
+        if "follows" not in completed:
+            follows, hidden = await self.fetch_follow_forums(
+                ukey, id_arg, max_pages=follow_forum_pages
+            )
+            profile.follow_forums_hidden = hidden
+            _emit("follows")
+        if "threads" not in completed:
+            threads = await self.fetch_user_threads(ukey, id_arg, max_pages=thread_pages)
+            _emit("threads")
+        if "posts" not in completed:
+            posts = await self.fetch_user_posts(ukey, id_arg, max_pages=post_pages)
+            _emit("posts")
+        if "relations" not in completed:
+            followings, followers = await self.fetch_social_relations(
+                ukey, id_arg, max_pages=relation_pages
+            )
+            _emit("relations")
+
         if not profile.forum_num and follows:
             profile.forum_num = len(follows)
         if not profile.thread_num and threads:

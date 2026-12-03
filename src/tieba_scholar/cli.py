@@ -97,7 +97,8 @@ def main(ctx: click.Context, db: str | None) -> None:
 @click.option("--level-out", default=4, show_default=True, help="目标吧准出等级")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
-@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
+@click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None, help="报告输出目录")
 @click.pass_obj
@@ -111,6 +112,7 @@ def forum(
     level_valid: int,
     no_ai: bool,
     refresh: bool,
+    restart: bool,
     max_age_hours: int,
     out_dir: str | None,
 ) -> None:
@@ -128,6 +130,7 @@ def forum(
                 level_to_valid=level_valid,
                 max_members=(max_members if max_members and max_members > 0 else None),
                 refresh=refresh,
+                restart=restart,
                 max_age_seconds=max_age_hours * 3600,
             )
         report = analyze_forum_snapshot(meta, samples)
@@ -173,7 +176,8 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
 @click.option("--post-pages", default=5, show_default=True)
 @click.option("--follow-pages", default=10, show_default=True)
 @click.option("--no-ai", is_flag=True, help="禁用 AI 深度画像")
-@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
+@click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
@@ -185,6 +189,7 @@ def user(
     follow_pages: int,
     no_ai: bool,
     refresh: bool,
+    restart: bool,
     max_age_hours: int,
     out_dir: str | None,
 ) -> None:
@@ -203,6 +208,7 @@ def user(
                 post_pages=post_pages,
                 follow_forum_pages=follow_pages,
                 refresh=refresh,
+                restart=restart,
                 max_age_seconds=max_age_hours * 3600,
             )
         report = analyze_user_dataset(dataset)
@@ -295,7 +301,8 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--min-share", default=0.02, show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
 @click.option("--min-count", default=0, show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
 @click.option("--centrifugality-k", default=3.0, show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
-@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
+@click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
@@ -316,6 +323,7 @@ def family(
     min_count: int,
     centrifugality_k: float,
     refresh: bool,
+    restart: bool,
     max_age_hours: int,
     out_dir: str | None,
 ) -> None:
@@ -338,6 +346,7 @@ def family(
                     level_to_valid=level_valid,
                     max_members=sample_per_forum,
                     refresh=refresh,
+                    restart=restart,
                     max_age_seconds=max_age_hours * 3600,
                 )
                 return samples
@@ -466,7 +475,8 @@ def family(
 @click.option("--sample", "sample_per_cohort", default=0, show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
 @click.option("--max-pages", default=500, show_default=True, help="成员列表最多抓取页数（上限 500）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
-@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
+@click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
@@ -478,6 +488,7 @@ def history(
     max_pages: int,
     level_valid: int,
     refresh: bool,
+    restart: bool,
     max_age_hours: int,
     out_dir: str | None,
 ) -> None:
@@ -492,6 +503,7 @@ def history(
                 sample_per_cohort=sample_per_cohort,
                 max_pages=max_pages,
                 refresh=refresh,
+                restart=restart,
                 max_age_seconds=max_age_hours * 3600,
             )
         report = analyze_history(
@@ -555,6 +567,7 @@ def history(
 @click.option("--sample", "max_users_per_period", default=7000, show_default=True, help="每段最多分析的用户数（超出均匀抽样）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
+@click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前/新数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
@@ -573,6 +586,7 @@ def activity(
     max_users_per_period: int,
     level_valid: int,
     refresh: bool,
+    restart: bool,
     max_age_hours: int,
     out_dir: str | None,
 ) -> None:
@@ -597,6 +611,7 @@ def activity(
                 max_users_per_period=max_users_per_period,
                 activity_window_hours=activity_window_hours,
                 refresh=refresh,
+                restart=restart,
                 max_age_seconds=max_age_hours * 3600,
             )
         report = analyze_history(
@@ -857,6 +872,29 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
         return
     console.print(f"[cyan]命中 {total} 条事件，显示 {len(rows)} 条[/cyan]")
     _print_rows(rows, [("forum_name", "吧"), ("user_name", "用户"), ("ts", "时间戳"), ("kind", "类型")], "活动事件")
+
+
+@db_group.command("runs")
+@click.option("--kind", "-k", default="", help="forum_composition / user_dataset / activity_history / member_history")
+@click.pass_obj
+def db_runs(cfg: AppConfig, kind: str) -> None:
+    """查看未完成的采集断点（可续采）。"""
+    rows = ScholarDatabase(cfg.db_path).list_runs(kind)
+    _print_rows(
+        rows,
+        [("run_key", "run_key"), ("kind", "类型"), ("stage", "阶段"),
+         ("status", "状态"), ("updated_at", "更新时间")],
+        "采集断点",
+    )
+
+
+@db_group.command("clear-run")
+@click.argument("run_key")
+@click.pass_obj
+def db_clear_run(cfg: AppConfig, run_key: str) -> None:
+    """清除一个采集断点（下次将从零开始）。"""
+    ScholarDatabase(cfg.db_path).clear_run(run_key)
+    console.print(f"[green]已清除断点[/green] {run_key}")
 
 
 @db_group.command("cache")

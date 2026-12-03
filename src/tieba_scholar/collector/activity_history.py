@@ -63,6 +63,7 @@ class ActivityHistoryDataset:
     note: str
     cohorts: list[CohortData] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    event_remap: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {
@@ -211,7 +212,7 @@ class ForumActivityHistoryCollector:
         if not key:
             return
         if key not in store:
-            store[key] = entry
+            store[key] = {"user_key": key, **entry}
         if ts > 0:
             events.append(
                 {
@@ -338,6 +339,11 @@ class ForumActivityHistoryCollector:
         max_users_per_period: int = DEFAULT_SAMPLE_CAP,
         follow_forum_pages: int = 5,
         activity_window_hours: float = 8.0,
+        prior_events: list[dict[str, Any]] | None = None,
+        resume_cursor: dict[str, Any] | None = None,
+        on_page: Callable[[list[dict[str, Any]], dict[str, Any]], None] | None = None,
+        existing_samples_by_period: list[list[ForumMemberSample]] | None = None,
+        on_sample_period: Callable[[int, ForumMemberSample], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ActivityHistoryDataset:
         if not periods:
@@ -389,14 +395,25 @@ class ForumActivityHistoryCollector:
             return dataset
 
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
-        events: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = list(prior_events or [])
+        for event in events:
+            idx = self._period_index(periods, int(event["ts"]))
+            if idx is not None:
+                stores[idx].setdefault(event["user_key"], {
+                    "user_key": event["user_key"],
+                    "user_id": int(event.get("user_id", 0) or 0),
+                    "portrait": event.get("portrait", ""),
+                    "user_name": event.get("user_name", ""),
+                })
         truncated = False
         stopped_by_time = False
         reply_failures = 0
         last_page = min(total_page, max_pages)
-        pn = start_page
-        done_threads = 0
+        cursor = resume_cursor or {}
+        pn = max(start_page, int(cursor.get("last_page_done", 0) or 0) + 1)
+        done_threads = int(cursor.get("done_threads", 0) or 0)
         while pn <= last_page:
+            page_events_start = len(events)
             res = await self.gateway.call(client.get_threads, forum_name, pn=pn, rn=rn, sort=thread_sort)
             threads = list(getattr(res, "objs", []) or [])
             if not threads:
@@ -439,6 +456,16 @@ class ForumActivityHistoryCollector:
                         logger.warning("thread %s replies failed: %s", getattr(thread, "tid", "?"), exc)
                 if progress_cb is not None:
                     progress_cb(done_threads, max_threads)
+            if on_page is not None and len(events) > page_events_start:
+                on_page(
+                    events[page_events_start:],
+                    {
+                        "last_page_done": pn,
+                        "done_threads": done_threads,
+                        "start_page": start_page,
+                        "total_page": total_page,
+                    },
+                )
             if truncated:
                 break
             pn += 1
@@ -512,24 +539,39 @@ class ForumActivityHistoryCollector:
         ]
 
         for i, period in enumerate(periods):
+            existing_samples = list(
+                (existing_samples_by_period[i] if existing_samples_by_period and i < len(existing_samples_by_period) else [])
+            )
+            existing_keys = {s.profile.canonical_key for s in existing_samples}
             entries = sorted(
-                stores[i].values(),
+                (e for e in stores[i].values() if e["user_key"] not in existing_keys),
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
             )
-            if len(entries) > max_users_per_period:
+            remaining = max(0, max_users_per_period - len(existing_samples))
+            if remaining == 0:
+                entries = []
+            elif len(entries) > remaining:
                 rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
-                entries = rng.sample(entries, max_users_per_period)
+                entries = rng.sample(entries, remaining)
             samples = await run_bounded(
                 entries,
                 lambda entry: _build(entry, weights[i].get(self._entry_key(entry), 1.0)),
                 limit=self._concurrency(),
             )
+            new_valid = [s for s in samples if s is not None]
+            if on_sample_period is not None:
+                for sample in new_valid:
+                    on_sample_period(i, sample)
+            merged: dict[str, ForumMemberSample] = {}
+            for sample in existing_samples + new_valid:
+                merged.setdefault(sample.profile.canonical_key, sample)
+            all_samples = list(merged.values())
             dataset.cohorts.append(
                 CohortData(
                     label=period.label,
                     member_count=len(stores[i]),
-                    samples=[s for s in samples if s is not None],
-                    sampled=len([s for s in samples if s is not None]),
+                    samples=all_samples,
+                    sampled=len(all_samples),
                 )
             )
 
@@ -544,6 +586,15 @@ class ForumActivityHistoryCollector:
                         event["user_id"] = profile.user_id
                     if profile.user_name:
                         event["user_name"] = profile.user_name
+            dataset.event_remap = {
+                old: {
+                    "user_key": profile.canonical_key,
+                    "user_id": profile.user_id,
+                    "portrait": profile.portrait,
+                    "user_name": profile.user_name,
+                }
+                for old, profile in remap.items()
+            }
         if progress_cb is not None:
             progress_cb(1, 1)  # signal completion (thread-phase progress is monotonic)
         return dataset

@@ -218,5 +218,60 @@ class TestSampleCaps(unittest.TestCase):
         self.assertEqual(meta.total_sampled_users, 10)
 
 
+class TestResumeCheckpoints(unittest.TestCase):
+    def test_run_and_partial_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "r.db")
+            db.start_run("run:test", "forum_composition", {"a": 1})
+            p = _profile("tb.1.u1")
+            sample = ForumMemberSample(
+                profile=p, target_forum_level=5,
+                followed_forums=[FollowForumRecord(user_key=p.canonical_key, fname="X", level=5)],
+                weight=2.0,
+            )
+            db.add_partial_samples("run:test", [sample])
+            loaded = db.load_partial_samples("run:test")
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].profile.canonical_key, "tb.1.u1")
+            self.assertEqual({f.fname for f in loaded[0].followed_forums}, {"X"})
+            self.assertEqual(loaded[0].weight, 2.0)
+            db.finish_run("run:test")
+            self.assertEqual(db.load_partial_samples("run:test"), [])
+            self.assertEqual(db.get_run("run:test")["status"], "done")
+
+    def test_forum_collector_resumes_and_skips_existing(self) -> None:
+        import asyncio
+
+        from tieba_scholar.collector.forum_collector import ForumCollector
+        from tieba_scholar.collector.gateway import TiebaGateway
+        from tieba_scholar.config import TiebaConfig
+        from tests.mock_aiotieba import MockAioTiebaClient
+
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+        existing_profile = UserProfile(portrait="tb.1.mock002", user_name="user_2", nick_name="学者样本2")
+        existing = [
+            ForumMemberSample(
+                profile=existing_profile, target_forum_level=6,
+                followed_forums=[FollowForumRecord(user_key="tb.1.mock002", fname="图拉丁", level=5)],
+            )
+        ]
+        new_samples: list[ForumMemberSample] = []
+
+        async def _run():
+            async with TiebaGateway(cfg, client_factory=MockAioTiebaClient) as gw:
+                return await ForumCollector(gw).collect_forum_composition(
+                    "显卡", strategy="member_list", pages=1, level_to_out=4,
+                    level_to_valid=4, max_members=7000,
+                    existing_samples=existing, on_sample=new_samples.append,
+                )
+
+        meta, samples = asyncio.run(_run())
+        keys = {s.profile.canonical_key for s in samples}
+        self.assertIn("tb.1.mock002", keys)          # existing kept
+        self.assertGreater(len(samples), 1)
+        self.assertNotIn("tb.1.mock002", {s.profile.canonical_key for s in new_samples})
+        self.assertEqual(meta.total_sampled_users, len(samples))
+
+
 if __name__ == "__main__":
     unittest.main()

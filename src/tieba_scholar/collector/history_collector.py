@@ -174,6 +174,9 @@ class ForumHistoryCollector:
         sample_per_cohort: int | None = None,
         max_pages: int = MAX_MEMBER_PAGES,
         follow_forum_pages: int = 5,
+        resume_from: int = 0,
+        existing_cohorts: list[CohortData] | None = None,
+        on_cohort: Callable[[CohortData], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ForumHistoryDataset:
         # Baidu redirects member pages beyond 500 back to page 1, so hard-cap.
@@ -199,6 +202,7 @@ class ForumHistoryCollector:
             truncated=truncated,
             max_pages=max_pages,
             note=" ".join(notes),
+            cohorts=list(existing_cohorts or []),
         )
 
         if total_listed == 0:
@@ -220,6 +224,9 @@ class ForumHistoryCollector:
         sampled: list[tuple[int, Any]] = []
         cohort_objs: list[list[Any]] = []
         for k, (start, end) in enumerate(bounds):
+            if k < resume_from:
+                cohort_objs.append([])  # already archived; skip fetching
+                continue
             chunk = ordered[start:end]
             cohort_objs.append(chunk)
             if not chunk:
@@ -281,20 +288,23 @@ class ForumHistoryCollector:
             per_cohort[cohort_index].append(sample)
 
         for k, (start, end) in enumerate(bounds):
+            if k < resume_from:
+                continue
             label = f"第{k + 1}批"
             if k == 0:
                 label += "(最早)"
             elif k == n_cohorts - 1:
                 label += "(最新)"
-            dataset.cohorts.append(
-                CohortData(
-                    label=label,
-                    member_count=end - start,
-                    samples=per_cohort[k],
-                    start_rank=start,
-                    end_rank=end,
-                    sampled=len(per_cohort[k]),
-                )
+            cohort = CohortData(
+                label=label,
+                member_count=end - start,
+                samples=per_cohort[k],
+                start_rank=start,
+                end_rank=end,
+                sampled=len(per_cohort[k]),
             )
+            dataset.cohorts.append(cohort)
+            if on_cohort is not None:
+                on_cohort(cohort)
 
         return dataset

@@ -161,6 +161,12 @@ class TestBuildPeriods(unittest.TestCase):
 
 
 class TestActivityHistory(unittest.TestCase):
+    def test_default_sort_is_publish_time(self) -> None:
+        import inspect
+
+        sig = inspect.signature(ForumActivityHistoryCollector.collect_forum_activity_history)
+        self.assertEqual(sig.parameters["sort"].default, "create")
+
     def _collect(self, periods, sort="create"):
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
 

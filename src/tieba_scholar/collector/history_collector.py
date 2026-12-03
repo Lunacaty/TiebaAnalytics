@@ -27,6 +27,7 @@ from ..analytics.history_stats import CohortData
 from ..models import ForumMemberSample, UserProfile
 from .concurrency import run_bounded
 from .gateway import TiebaGateway
+from .serialization import sample_from_dict, sample_to_dict
 from .user_collector import UserCollector
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,50 @@ class ForumHistoryDataset:
             for c in self.cohorts
         ]
         return data
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "forum_name": self.forum_name,
+            "total_pages": self.total_pages,
+            "total_members_listed": self.total_members_listed,
+            "truncated": self.truncated,
+            "max_pages": self.max_pages,
+            "note": self.note,
+            "cohorts": [
+                {
+                    "label": c.label,
+                    "member_count": c.member_count,
+                    "start_rank": c.start_rank,
+                    "end_rank": c.end_rank,
+                    "sampled": c.sampled,
+                    "samples": [sample_to_dict(s) for s in c.samples],
+                }
+                for c in self.cohorts
+            ],
+        }
+
+    @classmethod
+    def from_payload(cls, data: dict[str, Any]) -> "ForumHistoryDataset":
+        cohorts = [
+            CohortData(
+                label=c["label"],
+                member_count=int(c.get("member_count", 0) or 0),
+                samples=[sample_from_dict(s) for s in c.get("samples", [])],
+                start_rank=int(c.get("start_rank", 0) or 0),
+                end_rank=int(c.get("end_rank", 0) or 0),
+                sampled=int(c.get("sampled", 0) or 0),
+            )
+            for c in data.get("cohorts", [])
+        ]
+        return cls(
+            forum_name=data.get("forum_name", ""),
+            total_pages=int(data.get("total_pages", 0) or 0),
+            total_members_listed=int(data.get("total_members_listed", 0) or 0),
+            truncated=bool(data.get("truncated", False)),
+            max_pages=int(data.get("max_pages", 500) or 500),
+            cohorts=cohorts,
+            note=data.get("note", ""),
+        )
 
 
 class ForumHistoryCollector:

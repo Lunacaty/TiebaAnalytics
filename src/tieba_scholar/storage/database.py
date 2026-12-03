@@ -142,6 +142,40 @@ CREATE TABLE IF NOT EXISTS ai_analyses (
 CREATE INDEX IF NOT EXISTS idx_follow_forums_fname ON user_follow_forums(fname);
 CREATE INDEX IF NOT EXISTS idx_user_posts_time ON user_posts(user_key, create_time);
 CREATE INDEX IF NOT EXISTS idx_user_threads_time ON user_threads(user_key, create_time);
+
+-- Generic "already collected" cache: forum compositions, user datasets, history payloads
+CREATE TABLE IF NOT EXISTS collection_cache (
+    cache_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    ref_id TEXT,
+    coverage_start_ts INTEGER,
+    coverage_end_ts INTEGER,
+    payload_json TEXT,
+    fetched_at TEXT NOT NULL
+);
+
+-- Raw activity events (archived so any future statistic can reuse them)
+CREATE TABLE IF NOT EXISTS activity_events (
+    forum_name TEXT NOT NULL,
+    user_key TEXT NOT NULL,
+    user_id INTEGER DEFAULT 0,
+    portrait TEXT DEFAULT '',
+    user_name TEXT DEFAULT '',
+    ts INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    PRIMARY KEY (forum_name, user_key, ts, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_activity_events_ts ON activity_events(forum_name, ts);
+
+-- Covered calendar window per forum for activity-mode archives
+CREATE TABLE IF NOT EXISTS activity_coverage (
+    forum_name TEXT PRIMARY KEY,
+    sort TEXT NOT NULL,
+    coverage_start_ts INTEGER NOT NULL,
+    coverage_end_ts INTEGER NOT NULL,
+    fetched_at TEXT NOT NULL
+);
 """
 
 
@@ -617,6 +651,165 @@ class ScholarDatabase:
                         ]
                     )
         return out
+
+    # ------------------------------------------------------------------ #
+    # Archive / cache for collected data
+    # ------------------------------------------------------------------ #
+    def put_cache(
+        self,
+        cache_key: str,
+        kind: str,
+        params: dict[str, Any],
+        *,
+        ref_id: str | None = None,
+        coverage_start_ts: int | None = None,
+        coverage_end_ts: int | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO collection_cache
+                    (cache_key, kind, params_json, ref_id, coverage_start_ts, coverage_end_ts, payload_json, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    kind = excluded.kind,
+                    params_json = excluded.params_json,
+                    ref_id = excluded.ref_id,
+                    coverage_start_ts = excluded.coverage_start_ts,
+                    coverage_end_ts = excluded.coverage_end_ts,
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    cache_key,
+                    kind,
+                    json.dumps(params, ensure_ascii=False),
+                    ref_id,
+                    coverage_start_ts,
+                    coverage_end_ts,
+                    json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                    utc_now_iso(),
+                ),
+            )
+
+    def get_cache(self, cache_key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM collection_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def save_profile_and_follows(
+        self, profile: UserProfile, followed_forums: list[FollowForumRecord]
+    ) -> None:
+        with self._connect() as conn:
+            self._upsert_user_cur(conn, profile)
+            ukey = profile.canonical_key
+            for ff in followed_forums:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO user_follow_forums
+                        (user_key, fname, fid, level, exp, source)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
+                )
+
+    def load_profile_and_follows(
+        self, user_key: str
+    ) -> tuple[UserProfile, list[FollowForumRecord]] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE user_key = ?", (user_key,)).fetchone()
+            if row is None:
+                return None
+            profile = self._row_to_user(row)
+            follows = [
+                FollowForumRecord(
+                    user_key=r["user_key"],
+                    fname=r["fname"],
+                    fid=r["fid"],
+                    level=r["level"],
+                    exp=r["exp"],
+                    source=r["source"],
+                )
+                for r in conn.execute(
+                    "SELECT * FROM user_follow_forums WHERE user_key = ?", (user_key,)
+                ).fetchall()
+            ]
+            return profile, follows
+
+    def add_activity_events(self, forum_name: str, events: list[dict[str, Any]]) -> int:
+        if not events:
+            return 0
+        rows = [
+            (
+                forum_name,
+                str(e.get("user_key", "")),
+                int(e.get("user_id", 0) or 0),
+                str(e.get("portrait", "")),
+                str(e.get("user_name", "")),
+                int(e.get("ts", 0) or 0),
+                str(e.get("kind", "post")),
+            )
+            for e in events
+        ]
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO activity_events
+                    (forum_name, user_key, user_id, portrait, user_name, ts, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_activity_events(
+        self, forum_name: str, start_ts: int, end_ts: int
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM activity_events
+                WHERE forum_name = ? AND ts >= ? AND ts <= ?
+                ORDER BY ts
+                """,
+                (forum_name, start_ts, end_ts),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_activity_coverage(self, forum_name: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM activity_coverage WHERE forum_name = ?", (forum_name,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def set_activity_coverage(
+        self, forum_name: str, sort: str, start_ts: int, end_ts: int
+    ) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM activity_coverage WHERE forum_name = ?", (forum_name,)
+            ).fetchone()
+            if row is not None and not (end_ts < row["coverage_start_ts"] or start_ts > row["coverage_end_ts"]):
+                # overlapping or adjacent windows -> union
+                start_ts = min(start_ts, row["coverage_start_ts"])
+                end_ts = max(end_ts, row["coverage_end_ts"])
+            conn.execute(
+                """
+                INSERT INTO activity_coverage
+                    (forum_name, sort, coverage_start_ts, coverage_end_ts, fetched_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(forum_name) DO UPDATE SET
+                    sort = excluded.sort,
+                    coverage_start_ts = excluded.coverage_start_ts,
+                    coverage_end_ts = excluded.coverage_end_ts,
+                    fetched_at = excluded.fetched_at
+                """,
+                (forum_name, sort, start_ts, end_ts, utc_now_iso()),
+            )
 
     @staticmethod
     def _row_to_user(row: sqlite3.Row) -> UserProfile:

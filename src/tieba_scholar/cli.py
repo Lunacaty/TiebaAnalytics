@@ -24,6 +24,7 @@ from .collector.forum_collector import ForumCollector
 from .collector.gateway import TiebaGateway
 from .collector.history_collector import ForumHistoryCollector
 from .collector.activity_history import ForumActivityHistoryCollector, build_periods
+from .collector.cache import CollectionService
 from .collector.user_collector import UserCollector
 from .config import AppConfig
 from .reporting.report_generator import (
@@ -77,6 +78,8 @@ def main(ctx: click.Context, db: str | None) -> None:
 @click.option("--level-out", default=4, show_default=True, help="目标吧准出等级")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None, help="报告输出目录")
 @click.pass_obj
 def forum(
@@ -87,6 +90,8 @@ def forum(
     level_out: int,
     level_valid: int,
     no_ai: bool,
+    refresh: bool,
+    max_age_hours: int,
     out_dir: str | None,
 ) -> None:
     """采集并分析单个贴吧的人员成分与多维生态指标。"""
@@ -94,15 +99,16 @@ def forum(
     async def _run() -> None:
         db = ScholarDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
-            collector = ForumCollector(gw)
-            meta, samples = await collector.collect_forum_composition(
+            service = CollectionService(db, gw)
+            meta, samples = await service.forum_composition(
                 forum_name,
                 strategy=strategy,
                 pages=pages,
                 level_to_out=level_out,
                 level_to_valid=level_valid,
+                refresh=refresh,
+                max_age_seconds=max_age_hours * 3600,
             )
-        db.save_forum_snapshot(meta, samples)
         report = analyze_forum_snapshot(meta, samples)
         ai_res = None if no_ai else await AIProfiler(cfg.llm).analyze_forum(report)
         if ai_res:
@@ -143,6 +149,8 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
 @click.option("--post-pages", default=5, show_default=True)
 @click.option("--follow-pages", default=10, show_default=True)
 @click.option("--no-ai", is_flag=True, help="禁用 AI 深度画像")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def user(
@@ -152,6 +160,8 @@ def user(
     post_pages: int,
     follow_pages: int,
     no_ai: bool,
+    refresh: bool,
+    max_age_hours: int,
     out_dir: str | None,
 ) -> None:
     """采集指定用户的历史主题帖、评论回复、关注信息并生成 AI 画像。"""
@@ -160,14 +170,15 @@ def user(
     async def _run() -> None:
         db = ScholarDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
-            collector = UserCollector(gw)
-            dataset = await collector.collect_user(
+            service = CollectionService(db, gw)
+            dataset = await service.user_dataset(
                 ident,
                 thread_pages=thread_pages,
                 post_pages=post_pages,
                 follow_forum_pages=follow_pages,
+                refresh=refresh,
+                max_age_seconds=max_age_hours * 3600,
             )
-        db.save_user_dataset(dataset)
         report = analyze_user_dataset(dataset)
         ai_res = None if no_ai else await AIProfiler(cfg.llm).analyze_user(dataset, report)
         if ai_res:
@@ -246,6 +257,8 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--sample", "sample_per_forum", default=120, show_default=True, help="每个吧最多分析的成员数")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def family(
@@ -258,6 +271,8 @@ def family(
     sample_per_forum: int,
     level_valid: int,
     distance_metric: str,
+    refresh: bool,
+    max_age_hours: int,
     out_dir: str | None,
 ) -> None:
     """分析多个贴吧之间的家族亲和度与成分距离（中心吧 + 衍生吧）。"""
@@ -266,16 +281,18 @@ def family(
     async def _run() -> None:
         names = [center_forum] + [x.strip() for x in forums.split(",") if x.strip()]
         async with TiebaGateway(cfg.tieba) as gw:
-            collector = ForumCollector(gw)
+            service = CollectionService(ScholarDatabase(cfg.db_path), gw)
 
             async def _collect(name: str):
-                _, samples = await collector.collect_forum_composition(
+                _, samples = await service.forum_composition(
                     name,
                     strategy="member_list",
                     pages=pages,
                     level_to_out=1,
                     level_to_valid=level_valid,
                     max_members=sample_per_forum,
+                    refresh=refresh,
+                    max_age_seconds=max_age_hours * 3600,
                 )
                 return samples
 
@@ -308,7 +325,7 @@ def family(
         )
 
         console.print(f"[bold]家族成员:[/bold] {', '.join(report.forums)}")
-        console.print(f"[bold]中心吧（特征向量中心性最高）:[/bold] [cyan]{report.center}[/cyan]")
+        console.print(f"[bold]中心吧（距离空间重心最近）:[/bold] [cyan]{report.center}[/cyan]")
 
         pair_table = Table(title="家族亲和度 Top 20（TF-IDF 余弦 / JSD 相似度）")
         pair_table.add_column("吧 A")
@@ -358,6 +375,8 @@ def family(
 @click.option("--sample", "sample_per_cohort", default=60, show_default=True, help="每批最多分析的成员数")
 @click.option("--max-pages", default=500, show_default=True, help="成员列表最多抓取页数（上限 500）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
+@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def history(
@@ -367,17 +386,22 @@ def history(
     sample_per_cohort: int,
     max_pages: int,
     level_valid: int,
+    refresh: bool,
+    max_age_hours: int,
     out_dir: str | None,
 ) -> None:
     """按成员加入顺序（新→旧）近似还原吧的成分发展历史。"""
     async def _run() -> None:
+        db = ScholarDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
-            collector = ForumHistoryCollector(gw)
-            dataset = await collector.collect_forum_history(
+            service = CollectionService(db, gw)
+            dataset = await service.member_history(
                 forum_name,
                 cohorts=cohorts,
                 sample_per_cohort=sample_per_cohort,
                 max_pages=max_pages,
+                refresh=refresh,
+                max_age_seconds=max_age_hours * 3600,
             )
         report = analyze_history(
             dataset.cohorts,
@@ -431,13 +455,15 @@ def history(
 @click.option("--start", required=True, help="开始日期 YYYY-MM-DD")
 @click.option("--end", required=True, help="结束日期 YYYY-MM-DD")
 @click.option("--segments", default=4, show_default=True, help="把时间区间等分为几段（分代数量）")
-@click.option("--sort", type=click.Choice(["reply", "create"]), default="reply", show_default=True, help="线程排序：reply=按最后回复时间(覆盖更全) / create=按发布时间")
+@click.option("--sort", type=click.Choice(["create", "reply"]), default="create", show_default=True, help="线程排序：create=按发布时间(默认，严格按发布日期) / reply=按最后回复时间(能覆盖老帖新回复)")
 @click.option("--max-pages", default=200, show_default=True, help="最多扫描线程页数")
 @click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
 @click.option("--comment-limit", default=10, show_default=True, help="每层最多抓取楼中楼条数")
 @click.option("--sample", "max_users_per_period", default=120, show_default=True, help="每段最多分析的用户数")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
+@click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
+@click.option("--max-age-hours", default=168, show_default=True, help="当前/新数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def activity(
@@ -453,6 +479,8 @@ def activity(
     comment_limit: int,
     max_users_per_period: int,
     level_valid: int,
+    refresh: bool,
+    max_age_hours: int,
     out_dir: str | None,
 ) -> None:
     """按真实发帖时间采集吧成分历史（精确时序，覆盖活跃发帖用户）。"""
@@ -462,9 +490,10 @@ def activity(
         raise click.BadParameter(str(exc)) from exc
 
     async def _run() -> None:
+        db = ScholarDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
-            collector = ForumActivityHistoryCollector(gw)
-            dataset = await collector.collect_forum_activity_history(
+            service = CollectionService(db, gw)
+            dataset = await service.activity_history(
                 forum_name,
                 periods,
                 sort=sort,
@@ -473,6 +502,8 @@ def activity(
                 with_comments=with_comments,
                 comment_limit=comment_limit,
                 max_users_per_period=max_users_per_period,
+                refresh=refresh,
+                max_age_seconds=max_age_hours * 3600,
             )
         report = analyze_history(
             dataset.cohorts,

@@ -1,4 +1,5 @@
 from .activity_history import ActivityHistoryDataset, ActivityPeriod, ForumActivityHistoryCollector, build_periods
+from .cache import CollectionService
 from .concurrency import fetch_pages, run_bounded
 from .forum_collector import ForumCollector
 from .gateway import TiebaGateway
@@ -11,6 +12,7 @@ __all__ = [
     "UserCollector",
     "ForumHistoryCollector",
     "ForumActivityHistoryCollector",
+    "CollectionService",
     "ActivityPeriod",
     "ActivityHistoryDataset",
     "build_periods",

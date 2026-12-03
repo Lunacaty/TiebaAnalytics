@@ -309,6 +309,29 @@ def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2)
     return Embedding(coordinates, [round(v, 4) for v in explained])
 
 
+def geometric_center(coordinates: dict[str, Sequence[float]]) -> str:
+    """Return the forum nearest the centroid of the embedding (the family hub).
+
+    This matches the "center = forum closest to the centre of mass in the
+    distance space" definition rather than a graph-centrality notion.
+    """
+    names = list(coordinates)
+    if not names:
+        return ""
+    dims = len(coordinates[names[0]])
+    if dims == 0:
+        return names[0]
+    centroid = [
+        sum(float(coordinates[name][d]) for name in names) / len(names) for d in range(dims)
+    ]
+    return min(
+        names,
+        key=lambda name: sum(
+            (float(coordinates[name][d]) - centroid[d]) ** 2 for d in range(dims)
+        ),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Family structure: communities + hub detection
 # --------------------------------------------------------------------------- #
@@ -444,7 +467,9 @@ def analyze_affinity(
     community = detect_communities(aff, threshold=cluster_threshold)
     clusters = {forum: community[i] for i, forum in enumerate(table.forums)}
     cent = centrality(aff, table.forums)
-    center = cent[0].forum if cent else table.forums[0]
+    # The family hub is defined geometrically: the forum nearest the centroid
+    # of the distance space, not the highest graph centrality.
+    center = geometric_center(embedding.coordinates) or (cent[0].forum if cent else table.forums[0])
 
     return AffinityReport(
         forums=table.forums,

@@ -1,11 +1,10 @@
 """Activity-based forum composition history with real calendar timestamps.
 
 This is the precise "third method": instead of guessing time from member-list
-order, it scans the forum's threads (newest activity first), reads each thread's
-replies and embedded comments, and assigns every author to the calendar period
-in which they actually posted. Threads that cannot contain any post inside the
-requested window are skipped, so the crawl stops as soon as it is provably past
-the window.
+order, it scans the forum's threads by **publish time** (newest first), reads
+each thread's replies and embedded comments, and assigns every author to the
+calendar period in which they actually posted. Threads are read until the page
+is provably older than the requested window, so the crawl stops early.
 
 Precision vs. coverage
 ----------------------
@@ -61,6 +60,7 @@ class ActivityHistoryDataset:
     truncated: bool
     note: str
     cohorts: list[CohortData] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {
@@ -144,7 +144,13 @@ class ForumActivityHistoryCollector:
         return False
 
     @staticmethod
-    def _add_user(store: dict[str, dict[str, Any]], user: Any) -> None:
+    def _record(
+        store: dict[str, dict[str, Any]],
+        events: list[dict[str, Any]],
+        user: Any,
+        ts: int,
+        kind: str,
+    ) -> None:
         if user is None:
             return
         portrait = str(getattr(user, "portrait", "") or "")
@@ -155,6 +161,17 @@ class ForumActivityHistoryCollector:
             return
         if key not in store:
             store[key] = {"user_id": uid, "portrait": portrait, "user_name": name}
+        if ts > 0:
+            events.append(
+                {
+                    "user_key": key,
+                    "user_id": uid,
+                    "portrait": portrait,
+                    "user_name": name,
+                    "ts": int(ts),
+                    "kind": kind,
+                }
+            )
 
     async def _locate_start_page(
         self, forum_name: str, end_ts: int, sort: str, total_page: int, max_pages: int, rn: int
@@ -199,6 +216,7 @@ class ForumActivityHistoryCollector:
         thread: Any,
         periods: list[ActivityPeriod],
         stores: list[dict[str, dict[str, Any]]],
+        events: list[dict[str, Any]],
         *,
         with_comments: bool,
         comment_limit: int,
@@ -233,12 +251,12 @@ class ForumActivityHistoryCollector:
                 pt = int(getattr(post, "create_time", 0) or 0)
                 idx = self._period_index(periods, pt)
                 if idx is not None:
-                    self._add_user(stores[idx], getattr(post, "user", None))
+                    self._record(stores[idx], events, getattr(post, "user", None), pt, "post")
                 for comment in getattr(post, "comments", []) or []:
                     ct = int(getattr(comment, "create_time", 0) or 0)
                     cidx = self._period_index(periods, ct)
                     if cidx is not None:
-                        self._add_user(stores[cidx], getattr(comment, "user", None))
+                        self._record(stores[cidx], events, getattr(comment, "user", None), ct, "comment")
             if not getattr(res, "has_more", False):
                 break
             pn += 1
@@ -249,7 +267,7 @@ class ForumActivityHistoryCollector:
         forum_name: str,
         periods: list[ActivityPeriod],
         *,
-        sort: str = "reply",
+        sort: str = "create",
         rn: int = 30,
         max_pages: int = 200,
         max_threads: int = 400,
@@ -275,7 +293,7 @@ class ForumActivityHistoryCollector:
 
         notes = [
             "本模式按真实发帖时间（线程/回复/楼中楼 create_time）划分时间段，时间精度高于按成员顺序的近似模式；"
-            "但只覆盖在对应时间段内**发过帖/回复/楼中楼**的活跃用户，纯潜水成员不可见。"
+            "线程默认按**发布时间**倒序扫描，读到早于区间即停；只覆盖在对应时间段内**发过帖/回复/楼中楼**的活跃用户，纯潜水成员不可见。"
         ]
         if with_comments:
             notes.append(f"楼中楼按每层最多 {comment_limit} 条抓取，更多需调大 comment_limit（请求量随之上升）。")
@@ -297,6 +315,7 @@ class ForumActivityHistoryCollector:
             return dataset
 
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
+        events: list[dict[str, Any]] = []
         truncated = False
         last_page = min(total_page, max_pages)
         pn = start_page
@@ -318,12 +337,13 @@ class ForumActivityHistoryCollector:
                 last = int(getattr(thread, "last_time", 0) or 0)
                 idx = self._period_index(periods, created)
                 if idx is not None:
-                    self._add_user(stores[idx], getattr(thread, "user", None))
+                    self._record(stores[idx], events, getattr(thread, "user", None), created, "thread")
                 if self._overlaps(periods, created, last):
                     dataset.posts_scanned += await self._collect_thread_replies(
                         thread,
                         periods,
                         stores,
+                        events,
                         with_comments=with_comments,
                         comment_limit=comment_limit,
                         max_reply_pages=max_reply_pages,
@@ -339,6 +359,7 @@ class ForumActivityHistoryCollector:
             pn += 1
 
         dataset.truncated = truncated
+        dataset.events = events
         if truncated:
             dataset.note += f" 已达线程预算 {max_threads}，采样可能不完整。"
         elif last_page < total_page:
@@ -384,7 +405,10 @@ class ForumActivityHistoryCollector:
             )
 
         for i, period in enumerate(periods):
-            entries = list(stores[i].values())
+            entries = sorted(
+                stores[i].values(),
+                key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
+            )
             if len(entries) > max_users_per_period:
                 rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
                 entries = rng.sample(entries, max_users_per_period)

@@ -1,0 +1,41 @@
+"""Serialization helpers for archived member samples / history datasets."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..models import FollowForumRecord, ForumMemberSample, UserProfile
+
+
+def profile_to_dict(profile: UserProfile) -> dict[str, Any]:
+    return profile.to_dict()
+
+
+def profile_from_dict(data: dict[str, Any]) -> UserProfile:
+    return UserProfile(**data)
+
+
+def follow_to_dict(record: FollowForumRecord) -> dict[str, Any]:
+    return record.to_dict()
+
+
+def follow_from_dict(data: dict[str, Any]) -> FollowForumRecord:
+    return FollowForumRecord(**data)
+
+
+def sample_to_dict(sample: ForumMemberSample) -> dict[str, Any]:
+    return {
+        "profile": profile_to_dict(sample.profile),
+        "target_forum_level": sample.target_forum_level,
+        "privacy_hidden": sample.privacy_hidden,
+        "followed_forums": [follow_to_dict(f) for f in sample.followed_forums],
+    }
+
+
+def sample_from_dict(data: dict[str, Any]) -> ForumMemberSample:
+    return ForumMemberSample(
+        profile=profile_from_dict(data["profile"]),
+        target_forum_level=int(data.get("target_forum_level", 0) or 0),
+        followed_forums=[follow_from_dict(f) for f in data.get("followed_forums", [])],
+        privacy_hidden=bool(data.get("privacy_hidden", False)),
+    )

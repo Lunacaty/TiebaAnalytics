@@ -1,0 +1,144 @@
+"""Publication-grade academic Matplotlib charts encoded as Base64 PNGs."""
+
+from __future__ import annotations
+
+import base64
+import io
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.font_manager as font_manager
+import matplotlib.pyplot as plt
+import numpy as np
+
+from ..analytics.forum_stats import ForumAnalyticsReport
+from ..analytics.user_stats import UserAnalyticsReport
+
+
+def _pick_cjk_font() -> str:
+    """Pick the first CJK-capable font actually installed on this machine.
+
+    Naively listing fonts in ``rcParams`` makes Matplotlib still attempt missing
+    weights, which logs "Failed to find font weight normal" and can render CJK
+    glyphs as tofu boxes. Selecting a concrete available family avoids that.
+    """
+    available = {f.name for f in font_manager.fontManager.ttflist}
+    for name in (
+        "Microsoft YaHei",
+        "SimHei",
+        "PingFang SC",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "WenQuanYi Zen Hei",
+        "Noto Serif CJK SC",
+        "DejaVu Sans",
+    ):
+        if name in available:
+            return name
+    return "DejaVu Sans"
+
+
+_CJK_FONT = _pick_cjk_font()
+plt.rcParams["font.sans-serif"] = [_CJK_FONT, "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+
+def _fig_to_b64(fig: plt.Figure) -> str:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def plot_forum_composition_ci(report: ForumAnalyticsReport, top_n: int = 15) -> str:
+    """Horizontal bar chart of Top-N related forums with 95% Wilson Score CI error bars."""
+    items = report.related_forums[:top_n]
+    if not items:
+        return ""
+    items = list(reversed(items))
+    labels = [f"{r.fname} (n={r.user_count})" for r in items]
+    covs = [r.coverage * 100.0 for r in items]
+    err_low = [(r.coverage - r.ci_low) * 100.0 for r in items]
+    err_high = [(r.ci_high - r.coverage) * 100.0 for r in items]
+
+    fig, ax = plt.subplots(figsize=(8.6, max(4.0, 0.36 * len(items) + 1.2)))
+    y = np.arange(len(items))
+    ax.barh(y, covs, xerr=[err_low, err_high], color="#2563EB", alpha=0.86, ecolor="#1E293B", capsize=3)
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=9)
+    ax.set_xlabel("Coverage Among Valid Users (%) with 95% Wilson CI", fontsize=9.5)
+    ax.set_title(f"Top-{len(items)} Cross-Forum Composition: {report.meta.forum_name}", fontsize=11, fontweight="bold")
+    ax.grid(axis="x", linestyle="--", alpha=0.35)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    return _fig_to_b64(fig)
+
+
+def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
+    """Bar chart of target forum member level distribution."""
+    if not report.level_distribution:
+        return ""
+    levels = sorted(report.level_distribution.keys())
+    counts = [report.level_distribution[lv] for lv in levels]
+
+    fig, ax = plt.subplots(figsize=(7.6, 3.6))
+    ax.bar([f"Lv.{lv}" for lv in levels], counts, color="#0D9488", alpha=0.88)
+    ax.set_ylabel("Member Count", fontsize=9.5)
+    ax.set_title(
+        f"Member Level Stratification (Gini={report.target_level_gini:.3f}, Mean={report.target_level_stats['mean']:.2f})",
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    return _fig_to_b64(fig)
+
+
+def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
+    """7x24 temporal activity heatmap (CST)."""
+    mat = np.asarray(report.heatmap_7x24, dtype=float)
+    if mat.sum() == 0:
+        return ""
+    fig, ax = plt.subplots(figsize=(9.2, 3.2))
+    im = ax.imshow(mat, aspect="auto", cmap="YlGnBu")
+    ax.set_yticks(range(7))
+    ax.set_yticklabels(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], fontsize=9)
+    ax.set_xticks(range(0, 24, 2))
+    ax.set_xticklabels([f"{h:02d}h" for h in range(0, 24, 2)], fontsize=8.5)
+    ax.set_xlabel("Hour of Day (UTC+8 / CST)", fontsize=9.5)
+    ax.set_title(
+        f"Temporal Activity Heatmap (Peak={report.peak_hour_cst:02d}:00, Burstiness B={report.burstiness:.2f})",
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    cbar = fig.colorbar(im, ax=ax, pad=0.02)
+    cbar.set_label("Posts + Threads", fontsize=8.5)
+    return _fig_to_b64(fig)
+
+
+def plot_user_top_forums(report: UserAnalyticsReport, top_n: int = 12) -> str:
+    """Horizontal bar chart of a user's top followed forums by effective experience."""
+    items = report.top_followed_forums[:top_n]
+    if not items:
+        return ""
+    items = list(reversed(items))
+    labels = [f"{x['fname']} (Lv.{x['level']})" for x in items]
+    exps = [x["exp"] for x in items]
+
+    fig, ax = plt.subplots(figsize=(8.2, max(3.4, 0.34 * len(items) + 1.0)))
+    y = np.arange(len(items))
+    ax.barh(y, exps, color="#4F46E5", alpha=0.86)
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=9)
+    ax.set_xlabel("Experience Points (Exp)", fontsize=9.5)
+    ax.set_title(
+        f"Top Followed Forums by Experience (Entropy H={report.forum_interest_entropy:.2f} bits)",
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    ax.grid(axis="x", linestyle="--", alpha=0.35)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    return _fig_to_b64(fig)

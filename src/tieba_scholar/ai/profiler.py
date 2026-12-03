@@ -1,0 +1,236 @@
+"""AI-assisted user profiling & forum ecology analyzer with deterministic statistical fallback."""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from ..analytics.forum_stats import ForumAnalyticsReport
+from ..analytics.user_stats import UserAnalyticsReport
+from ..config import LLMConfig
+from ..models import UserDataset
+from .llm_client import AsyncLLMClient
+from .prompts import FORUM_ECOLOGY_SYSTEM_PROMPT, USER_PROFILE_SYSTEM_PROMPT
+
+logger = logging.getLogger(__name__)
+
+
+class AIProfiler:
+    """Produces structured academic user portraits and forum ecology syntheses.
+
+    Uses the configured LLM when available, and gracefully falls back to a transparent
+    deterministic statistical baseline when offline or unconfigured.
+    """
+
+    def __init__(self, llm_config: LLMConfig | None = None) -> None:
+        self.llm_config = llm_config or LLMConfig(provider="offline")
+        self.client = AsyncLLMClient(self.llm_config)
+
+    async def analyze_user(
+        self,
+        dataset: UserDataset,
+        report: UserAnalyticsReport,
+        *,
+        max_sample_texts: int = 30,
+    ) -> dict[str, Any]:
+        payload = self._build_user_prompt_payload(dataset, report, max_sample_texts=max_sample_texts)
+        if self.llm_config.is_configured:
+            try:
+                res = await self.client.complete_json(
+                    USER_PROFILE_SYSTEM_PROMPT,
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                )
+                res["_meta"] = {
+                    "mode": "llm",
+                    "provider": self.llm_config.provider,
+                    "model": self.llm_config.model,
+                }
+                return res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LLM user profiling failed (%s); falling back to statistical baseline.", exc)
+
+        return self._baseline_user_portrait(dataset, report)
+
+    async def analyze_forum(self, report: ForumAnalyticsReport) -> dict[str, Any]:
+        payload = {
+            "meta": report.meta.to_dict(),
+            "summary": report.to_dict()["summary"],
+            "distributions": report.to_dict()["distributions"],
+            "top_related_forums": [r.to_dict() for r in report.related_forums[:20]],
+            "top_cooccurrence_edges": [e.to_dict() for e in report.cooccurrence_edges[:15]],
+        }
+        if self.llm_config.is_configured:
+            try:
+                res = await self.client.complete_json(
+                    FORUM_ECOLOGY_SYSTEM_PROMPT,
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                )
+                res["_meta"] = {
+                    "mode": "llm",
+                    "provider": self.llm_config.provider,
+                    "model": self.llm_config.model,
+                }
+                return res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LLM forum analysis failed (%s); falling back to statistical baseline.", exc)
+
+        return self._baseline_forum_ecology(report)
+
+    @staticmethod
+    def _build_user_prompt_payload(
+        dataset: UserDataset, report: UserAnalyticsReport, *, max_sample_texts: int
+    ) -> dict[str, Any]:
+        sample_threads = [
+            {
+                "fname": t.fname,
+                "title": t.title[:120],
+                "text": t.text[:200],
+                "reply_num": t.reply_num,
+                "agree": t.agree,
+            }
+            for t in dataset.threads[: max_sample_texts // 2]
+        ]
+        sample_posts = [
+            {
+                "fname": p.fname,
+                "thread_title": p.thread_title[:80],
+                "text": p.text[:200],
+                "is_comment": p.is_comment,
+            }
+            for p in dataset.posts[: max_sample_texts - len(sample_threads)]
+        ]
+        return {
+            "quantitative_report": report.to_dict(),
+            "sample_threads": sample_threads,
+            "sample_posts": sample_posts,
+        }
+
+    @staticmethod
+    def _baseline_user_portrait(
+        dataset: UserDataset, report: UserAnalyticsReport
+    ) -> dict[str, Any]:
+        top_f = [f["fname"] for f in report.top_followed_forums[:5]]
+        if report.total_collected_threads >= 5 and report.avg_thread_replies >= 10:
+            role = "核心内容生产者"
+        elif report.total_collected_posts >= 15:
+            role = "深度讨论参与者"
+        elif report.followed_forum_count >= 15 and report.forum_interest_evenness >= 0.7:
+            role = "跨吧游牧者"
+        else:
+            role = "低频互动/潜水签到型"
+
+        burst_desc = (
+            "高度阵发性（脉冲式集中上线）"
+            if report.burstiness > 0.3
+            else ("近似随机泊松分布" if report.burstiness > -0.2 else "高度规律周期型")
+        )
+        quotes = [p.text[:80] for p in dataset.posts[:3] if p.text.strip()]
+        if not quotes:
+            quotes = [t.title[:80] for t in dataset.threads[:3] if t.title.strip()]
+
+        limitations = []
+        if dataset.profile.follow_forums_hidden:
+            limitations.append("该用户隐藏了公开关注吧列表，兴趣广度存在系统性低估。")
+        if report.total_collected_threads + report.total_collected_posts < 20:
+            limitations.append("采集到的公开历史发言样本量偏少（<20条），语言风格结论置信度受限。")
+        if not limitations:
+            limitations.append("基于公开接口抽样时间窗统计，未覆盖已删除或私密贴吧内容。")
+
+        conf = min(
+            0.88,
+            round(
+                0.35
+                + 0.25 * min(1.0, (report.total_collected_threads + report.total_collected_posts) / 40)
+                + 0.28 * (0.0 if dataset.profile.follow_forums_hidden else 1.0),
+                2,
+            ),
+        )
+        return {
+            "executive_summary": (
+                f"用户 {dataset.profile.display_name}（吧龄 {dataset.profile.age:.1f} 年）在样本期内表现为「{role}」，"
+                f"共关注 {report.followed_forum_count} 个贴吧（兴趣熵 H={report.forum_interest_entropy:.2f} bits，"
+                f"经验基尼系数 {report.forum_exp_gini:.2f}），核心常驻阵地集中于 {', '.join(top_f[:3]) or '未知'}。"
+            ),
+            "community_role": role,
+            "interest_clusters": [
+                {
+                    "cluster": "高经验核心常驻圈层",
+                    "evidence_forums": top_f,
+                    "intensity": "高" if report.forum_exp_gini >= 0.45 else "中",
+                    "interpretation": (
+                        f"经验集中度 HHI={report.forum_exp_hhi:.3f}，Pielou 均匀度 J={report.forum_interest_evenness:.3f}。"
+                    ),
+                }
+            ],
+            "discourse_and_style": {
+                "tone_profile": (
+                    f"平均文本长度 {report.text_length_stats['mean']:.1f} 字（中位数 {report.text_length_stats['median']:.1f}），"
+                    f"词汇丰富度 TTR={report.type_token_ratio:.3f}。"
+                ),
+                "interaction_pattern": (
+                    f"提问率 {report.question_rate:.1%}，感叹率 {report.exclamation_rate:.1%}，"
+                    f"富媒体使用率 {report.rich_media_rate:.1%}，楼中楼占比 {report.comment_ratio:.1%}。"
+                ),
+                "evidence_quotes": quotes,
+            },
+            "temporal_behavior_insight": (
+                f"活跃高峰位于北京时间 {report.peak_hour_cst:02d}:00，凌晨（00:00-05:59）发言占比 "
+                f"{report.nocturnal_ratio:.1%}；时间动力学呈现{burst_desc}（Burstiness B={report.burstiness:.3f}）。"
+            ),
+            "social_capital_assessment": (
+                f"粉丝 {report.follower_count} / 关注 {report.following_count}（粉关比 {report.follower_following_ratio:.2f}），"
+                f"抽样互关率 {report.reciprocity_rate:.1%}。"
+            ),
+            "methodological_limitations": limitations,
+            "confidence_score": conf,
+            "_meta": {"mode": "statistical_baseline", "provider": "offline", "model": "rule-based-v2"},
+        }
+
+    @staticmethod
+    def _baseline_forum_ecology(report: ForumAnalyticsReport) -> dict[str, Any]:
+        top5 = report.related_forums[:5]
+        top_names = [f.fname for f in top5]
+        basis = "; ".join(
+            f"{f.fname} 覆盖率 {f.coverage:.1%} (95% CI: {f.ci_low:.1%}-{f.ci_high:.1%})"
+            for f in top5[:3]
+        )
+        openness = (
+            "高度多元开放型社区"
+            if report.pielou_evenness >= 0.78
+            else ("中等分化型社区" if report.pielou_evenness >= 0.55 else "高聚合核心圈层社区")
+        )
+        top_ips = ", ".join(f"{ip}({cnt})" for ip, cnt in report.ip_distribution[:5]) or "暂无IP数据"
+        return {
+            "executive_summary": (
+                f"「{report.meta.forum_name}吧」本次通过 {report.meta.sampling_strategy} 采集 "
+                f"{report.meta.total_sampled_users} 名达标成员（有效公开样本 {report.valid_user_count}，"
+                f"隐私隐藏率 {report.privacy_hidden_rate:.1%}），整体表现为{openness}（Shannon H={report.shannon_entropy_bits:.2f} bits）。"
+            ),
+            "subculture_clusters": [
+                {
+                    "cluster_name": "高重合度核心伴生圈层",
+                    "representative_forums": top_names,
+                    "statistical_basis": basis or "样本不足",
+                }
+            ],
+            "structural_diversity_assessment": (
+                f"跨吧分布 Shannon 熵为 {report.shannon_entropy_bits:.3f} bits，Pielou 均匀度为 "
+                f"{report.pielou_evenness:.3f}，HHI 集中度为 {report.hhi_concentration:.4f}，经验基尼系数为 {report.exp_gini:.3f}。"
+            ),
+            "stratification_and_geography": (
+                f"目标吧内成员等级均值 {report.target_level_stats['mean']:.2f}（中位数 {report.target_level_stats['median']:.1f}，"
+                f"基尼系数 {report.target_level_gini:.3f}），核心高阶用户(Lv12+)占比 "
+                f"{report.user_tiers['core_lv12_plus'] / max(1, report.meta.total_sampled_users):.1%}；"
+                f"主要 IP 属地：{top_ips}（地理熵 {report.ip_entropy_bits:.2f} bits）。"
+            ),
+            "methodological_caveats": [
+                f"隐私隐藏率为 {report.privacy_hidden_rate:.1%}，公开关注用户可能存在活跃度与开放度选择偏差。",
+                f"当前采样策略为 {report.meta.sampling_strategy}，建议结合 active_threads 与 rank_list 进行三角验证。",
+            ],
+            "research_hypotheses": [
+                "高阶成员（Lv12+）与普通成员（Lv4-7）的跨吧兴趣熵是否存在显著差异？",
+                "高 PMI 共现贴吧群落是否对应特定的跨社区信息扩散路径？",
+            ],
+            "_meta": {"mode": "statistical_baseline", "provider": "offline", "model": "rule-based-v2"},
+        }

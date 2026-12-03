@@ -1,0 +1,112 @@
+"""Async gateway wrapping lumina37/aiotieba with rate limiting, retries, and DI support."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any, Callable, Coroutine, TypeVar
+
+from ..config import TiebaConfig
+
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+class AsyncRateLimiter:
+    """Simple token-bucket rate limiter for polite Tieba API crawling."""
+
+    def __init__(self, rate_per_sec: float) -> None:
+        self.rate = max(rate_per_sec, 0.5)
+        self.interval = 1.0 / self.rate
+        self._lock = asyncio.Lock()
+        self._next_slot = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait = self._next_slot - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+                self._next_slot = time.monotonic() + self.interval
+            else:
+                self._next_slot = now + self.interval
+
+
+class TiebaGateway:
+    """Managed async wrapper around aiotieba.Client.
+
+    Supports injecting a mock/custom client for unit testing while defaulting
+    to `aiotieba.Client` in production.
+    """
+
+    def __init__(
+        self,
+        config: TiebaConfig | None = None,
+        client_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.config = config or TiebaConfig()
+        self._client_factory = client_factory
+        self._client: Any = None
+        self._semaphore = asyncio.Semaphore(max(1, self.config.max_concurrency))
+        self._limiter = AsyncRateLimiter(self.config.rate_limit_per_sec)
+
+    async def __aenter__(self) -> "TiebaGateway":
+        if self._client_factory is not None:
+            self._client = self._client_factory()
+        else:
+            import aiotieba  # Lazy import so offline/mocked tests run without aiotieba
+
+            kwargs: dict[str, Any] = {}
+            if self.config.bduss:
+                kwargs["BDUSS"] = self.config.bduss
+            if self.config.stoken:
+                kwargs["STOKEN"] = self.config.stoken
+            if self.config.proxy:
+                kwargs["proxy"] = aiotieba.ProxyConfig(self.config.proxy)
+            self._client = aiotieba.Client(**kwargs)
+
+        if hasattr(self._client, "__aenter__"):
+            await self._client.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._client is not None:
+            if hasattr(self._client, "__aexit__"):
+                await self._client.__aexit__(exc_type, exc, tb)
+            elif hasattr(self._client, "close"):
+                await self._client.close()
+        self._client = None
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            raise RuntimeError("TiebaGateway must be used inside an `async with` block.")
+        return self._client
+
+    async def call(self, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
+        """Execute an aiotieba client method with concurrency cap, rate limit, and retry."""
+        last_exc: Exception | None = None
+        for attempt in range(1, self.config.max_retries + 1):
+            await self._limiter.acquire()
+            async with self._semaphore:
+                try:
+                    res = await asyncio.wait_for(
+                        fn(*args, **kwargs), timeout=self.config.request_timeout
+                    )
+                    err = getattr(res, "err", None)
+                    if err is not None:
+                        # Privacy-restricted or not-found errors should not be retried indefinitely
+                        err_text = str(err).lower()
+                        if any(k in err_text for k in ("privacy", "hidden", "隐藏", "不存在", "权限")):
+                            return res
+                        raise err
+                    return res
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if attempt < self.config.max_retries:
+                        delay = self.config.retry_base_delay * (2 ** (attempt - 1))
+                        logger.debug("Retry %d/%d after error: %s", attempt, self.config.max_retries, exc)
+                        await asyncio.sleep(delay)
+        assert last_exc is not None
+        raise last_exc

@@ -1,0 +1,353 @@
+"""Deep user collector: profile, follow forums, threads, posts/comments, and social graph."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from ..models import (
+    FollowForumRecord,
+    UserDataset,
+    UserPostRecord,
+    UserProfile,
+    UserRelationRecord,
+    UserThreadRecord,
+)
+from .gateway import TiebaGateway
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_gender(raw: Any) -> str:
+    text = str(raw).lower()
+    if "male" in text and "female" not in text or text in ("1", "m", "男"):
+        return "male"
+    if "female" in text or text in ("2", "f", "女"):
+        return "female"
+    return "unknown"
+
+
+def _extract_profile(uinfo: Any, fallback_id: str | int = "") -> UserProfile:
+    """Normalize any aiotieba UserInfo / Homepage.user dataclass into UserProfile."""
+    return UserProfile(
+        user_id=int(getattr(uinfo, "user_id", 0) or 0),
+        portrait=str(getattr(uinfo, "portrait", "") or ""),
+        user_name=str(getattr(uinfo, "user_name", "") or ""),
+        nick_name=str(
+            getattr(uinfo, "nick_name_new", "")
+            or getattr(uinfo, "nick_name", "")
+            or getattr(uinfo, "show_name", "")
+            or ""
+        ),
+        tieba_uid=int(getattr(uinfo, "tieba_uid", 0) or 0),
+        gender=_parse_gender(getattr(uinfo, "gender", "unknown")),
+        age=float(getattr(uinfo, "age", 0.0) or 0.0),
+        ip_location=str(getattr(uinfo, "ip", "") or ""),
+        sign=str(getattr(uinfo, "sign", "") or ""),
+        post_num=int(getattr(uinfo, "post_num", 0) or 0),
+        thread_num=int(getattr(uinfo, "thread_num", 0) or 0),
+        fan_num=int(getattr(uinfo, "fan_num", 0) or 0),
+        follow_num=int(getattr(uinfo, "follow_num", 0) or 0),
+        forum_num=int(getattr(uinfo, "forum_num", 0) or 0),
+        is_vip=bool(getattr(uinfo, "is_vip", False)),
+    )
+
+
+class UserCollector:
+    """Collects comprehensive behavioral, content, and social-graph data for a Tieba user."""
+
+    def __init__(self, gateway: TiebaGateway) -> None:
+        self.gateway = gateway
+
+    async def resolve_profile(self, identifier: str | int) -> UserProfile:
+        """Resolve a user by user_id, portrait, user_name, or tieba_uid."""
+        client = self.gateway.client
+        profile = UserProfile()
+
+        # Try homepage first because it returns rich stats (age, ip, post_num, fan_num, follow_num)
+        try:
+            homepage = await self.gateway.call(client.get_homepage, identifier, pn=1)
+            user_obj = getattr(homepage, "user", None)
+            if user_obj is not None:
+                profile = _extract_profile(user_obj, identifier)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_homepage failed for %s: %s", identifier, exc)
+
+        # Fallback / enrich via get_user_info or tieba_uid2user_info
+        if not profile.portrait and not profile.user_id:
+            try:
+                uinfo = await self.gateway.call(client.get_user_info, identifier)
+                profile = _extract_profile(uinfo, identifier)
+            except Exception:  # noqa: BLE001
+                if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
+                    uinfo = await self.gateway.call(client.tieba_uid2user_info, int(identifier))
+                    profile = _extract_profile(uinfo, identifier)
+                else:
+                    raise
+        return profile
+
+    async def fetch_follow_forums(
+        self,
+        user_key: str,
+        id_arg: str | int,
+        max_pages: int = 20,
+        rn: int = 50,
+    ) -> tuple[list[FollowForumRecord], bool]:
+        """Fetch all followed forums for a user with automatic PC-API fallback.
+
+        Returns `(records, privacy_hidden)`.
+        """
+        client = self.gateway.client
+        records: dict[str, FollowForumRecord] = {}
+        privacy_hidden = False
+
+        for pn in range(1, max_pages + 1):
+            try:
+                res = await self.gateway.call(client.get_follow_forums, id_arg, pn=pn, rn=rn)
+                if getattr(res, "err", None) is not None:
+                    privacy_hidden = True
+                    break
+                objs = (res.objs if hasattr(res, "objs") else list(res))
+                if not objs:
+                    if pn == 1:
+                        privacy_hidden = True
+                    break
+                for ff in objs:
+                    fname = str(getattr(ff, "fname", "") or "")
+                    if not fname:
+                        continue
+                    records[fname] = FollowForumRecord(
+                        user_key=user_key,
+                        fname=fname,
+                        fid=int(getattr(ff, "fid", 0) or 0),
+                        level=int(getattr(ff, "level", 1) or 1),
+                        exp=int(getattr(ff, "exp", 0) or 0),
+                        source="follow_forums",
+                    )
+                if not getattr(res, "has_more", False):
+                    break
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_follow_forums failed for %s pn=%d: %s", id_arg, pn, exc)
+                if pn == 1:
+                    privacy_hidden = True
+                break
+
+        # Fallback to PC endpoint if app endpoint returned empty/hidden
+        if not records and hasattr(client, "get_follow_forums_pc"):
+            try:
+                for pn in range(1, min(max_pages, 5) + 1):
+                    res_pc = await self.gateway.call(client.get_follow_forums_pc, id_arg, pn=pn)
+                    if getattr(res_pc, "err", None) is not None:
+                        break
+                    objs = (res_pc.objs if hasattr(res_pc, "objs") else list(res_pc))
+                    if not objs:
+                        break
+                    privacy_hidden = False
+                    for ff in objs:
+                        fname = str(getattr(ff, "fname", "") or "")
+                        if not fname:
+                            continue
+                        records[fname] = FollowForumRecord(
+                            user_key=user_key,
+                            fname=fname,
+                            fid=int(getattr(ff, "fid", 0) or 0),
+                            level=int(getattr(ff, "level", 1) or 1),
+                            exp=int(getattr(ff, "exp", 0) or 0),
+                            source="follow_forums_pc",
+                        )
+                    if not getattr(res_pc, "has_more", False):
+                        break
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
+
+        return list(records.values()), (privacy_hidden and len(records) == 0)
+
+    async def fetch_user_threads(
+        self,
+        user_key: str,
+        id_arg: str | int,
+        max_pages: int = 5,
+    ) -> list[UserThreadRecord]:
+        """Fetch historical threads authored by the user via `client.get_user_threads`."""
+        client = self.gateway.client
+        threads: dict[int, UserThreadRecord] = {}
+        for pn in range(1, max_pages + 1):
+            try:
+                res = await self.gateway.call(client.get_user_threads, id_arg, pn=pn)
+                if getattr(res, "err", None) is not None:
+                    break
+                objs = (res.objs if hasattr(res, "objs") else list(res))
+                if not objs:
+                    break
+                for th in objs:
+                    tid = int(getattr(th, "tid", 0) or 0)
+                    if not tid:
+                        continue
+                    contents = getattr(th, "contents", None)
+                    threads[tid] = UserThreadRecord(
+                        user_key=user_key,
+                        tid=tid,
+                        pid=int(getattr(th, "pid", 0) or 0),
+                        fid=int(getattr(th, "fid", 0) or 0),
+                        fname=str(getattr(th, "fname", "") or ""),
+                        title=str(getattr(th, "title", "") or ""),
+                        text=str(getattr(th, "text", "") or ""),
+                        view_num=int(getattr(th, "view_num", 0) or 0),
+                        reply_num=int(getattr(th, "reply_num", 0) or 0),
+                        share_num=int(getattr(th, "share_num", 0) or 0),
+                        agree=int(getattr(th, "agree", 0) or 0),
+                        disagree=int(getattr(th, "disagree", 0) or 0),
+                        image_count=len(getattr(contents, "imgs", []) or []) if contents else 0,
+                        emoji_count=len(getattr(contents, "emojis", []) or []) if contents else 0,
+                        at_count=len(getattr(contents, "ats", []) or []) if contents else 0,
+                        create_time=int(getattr(th, "create_time", 0) or 0),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_user_threads failed for %s pn=%d: %s", id_arg, pn, exc)
+                break
+        return sorted(threads.values(), key=lambda x: x.create_time, reverse=True)
+
+    async def fetch_user_posts(
+        self,
+        user_key: str,
+        id_arg: str | int,
+        max_pages: int = 5,
+        rn: int = 20,
+    ) -> list[UserPostRecord]:
+        """Fetch historical replies/comments via `client.get_user_posts` (flattening UserPostss)."""
+        client = self.gateway.client
+        posts: dict[int, UserPostRecord] = {}
+        fid_name_cache: dict[int, str] = {}
+
+        for pn in range(1, max_pages + 1):
+            try:
+                res = await self.gateway.call(client.get_user_posts, id_arg, pn=pn, rn=rn)
+                if getattr(res, "err", None) is not None:
+                    break
+                groups = (res.objs if hasattr(res, "objs") else list(res))
+                if not groups:
+                    break
+                for group in groups:
+                    thread_meta = getattr(group, "thread", None)
+                    thread_title = str(getattr(thread_meta, "title", "") or "")
+                    group_posts = (group.objs if hasattr(group, "objs") else [group])
+                    for p in group_posts:
+                        pid = int(getattr(p, "pid", 0) or 0)
+                        tid = int(getattr(p, "tid", 0) or getattr(group, "tid", 0) or 0)
+                        fid = int(getattr(p, "fid", 0) or getattr(group, "fid", 0) or 0)
+                        if not pid:
+                            continue
+                        fname = str(getattr(p, "fname", "") or "")
+                        if not fname and fid and fid not in fid_name_cache and hasattr(client, "get_fname"):
+                            try:
+                                fname = str(await self.gateway.call(client.get_fname, fid) or "")
+                            except Exception:  # noqa: BLE001
+                                fname = ""
+                            fid_name_cache[fid] = fname
+                        elif not fname and fid in fid_name_cache:
+                            fname = fid_name_cache[fid]
+
+                        contents = getattr(p, "contents", None)
+                        ctype = str(getattr(p, "content_type", "")).lower()
+                        posts[pid] = UserPostRecord(
+                            user_key=user_key,
+                            pid=pid,
+                            tid=tid,
+                            fid=fid,
+                            fname=fname,
+                            thread_title=thread_title,
+                            text=str(getattr(p, "text", "") or ""),
+                            is_comment=("comment" in ctype or "lzl" in ctype),
+                            image_count=len(getattr(contents, "imgs", []) or []) if contents else 0,
+                            at_count=len(getattr(contents, "ats", []) or []) if contents else 0,
+                            create_time=int(getattr(p, "create_time", 0) or 0),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_user_posts failed for %s pn=%d: %s", id_arg, pn, exc)
+                break
+        return sorted(posts.values(), key=lambda x: x.create_time, reverse=True)
+
+    async def fetch_social_relations(
+        self,
+        user_key: str,
+        id_arg: str | int,
+        max_pages: int = 3,
+    ) -> tuple[list[UserRelationRecord], list[UserRelationRecord]]:
+        """Fetch user followings (`get_follows`) and followers (`get_fans`)."""
+        client = self.gateway.client
+        followings: list[UserRelationRecord] = []
+        followers: list[UserRelationRecord] = []
+
+        for rel_type, method_name, bucket in (
+            ("following", "get_follows", followings),
+            ("follower", "get_fans", followers),
+        ):
+            method = getattr(client, method_name, None)
+            if method is None:
+                continue
+            for pn in range(1, max_pages + 1):
+                try:
+                    res = await self.gateway.call(method, id_arg, pn=pn)
+                    if getattr(res, "err", None) is not None:
+                        break
+                    objs = (res.objs if hasattr(res, "objs") else list(res))
+                    if not objs:
+                        break
+                    for item in objs:
+                        bucket.append(
+                            UserRelationRecord(
+                                user_key=user_key,
+                                target_user_id=int(getattr(item, "user_id", 0) or 0),
+                                target_portrait=str(getattr(item, "portrait", "") or ""),
+                                target_name=str(
+                                    getattr(item, "show_name", "")
+                                    or getattr(item, "nick_name", "")
+                                    or getattr(item, "user_name", "")
+                                    or ""
+                                ),
+                                relation_type=rel_type,
+                            )
+                        )
+                    if not getattr(res, "has_more", False):
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("%s failed for %s pn=%d: %s", method_name, id_arg, pn, exc)
+                    break
+
+        return followings, followers
+
+    async def collect_user(
+        self,
+        identifier: str | int,
+        *,
+        thread_pages: int = 5,
+        post_pages: int = 5,
+        follow_forum_pages: int = 10,
+        relation_pages: int = 3,
+    ) -> UserDataset:
+        """Collect complete user profile, follow forums, threads, posts, and social relations."""
+        profile = await self.resolve_profile(identifier)
+        id_arg: str | int = profile.user_id or profile.portrait or identifier
+        ukey = profile.canonical_key
+
+        (follows, hidden), threads, posts, (followings, followers) = await asyncio.gather(
+            self.fetch_follow_forums(ukey, id_arg, max_pages=follow_forum_pages),
+            self.fetch_user_threads(ukey, id_arg, max_pages=thread_pages),
+            self.fetch_user_posts(ukey, id_arg, max_pages=post_pages),
+            self.fetch_social_relations(ukey, id_arg, max_pages=relation_pages),
+        )
+        profile.follow_forums_hidden = hidden
+        if not profile.forum_num and follows:
+            profile.forum_num = len(follows)
+        if not profile.thread_num and threads:
+            profile.thread_num = len(threads)
+
+        return UserDataset(
+            profile=profile,
+            followed_forums=follows,
+            threads=threads,
+            posts=posts,
+            followings=followings,
+            followers=followers,
+        )

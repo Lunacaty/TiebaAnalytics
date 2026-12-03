@@ -1,0 +1,312 @@
+"""Academic HTML and Markdown report generators for forum and user analytics."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Template
+
+from ..analytics.forum_stats import ForumAnalyticsReport
+from ..analytics.user_stats import UserAnalyticsReport
+from .charts import (
+    plot_forum_composition_ci,
+    plot_forum_level_distribution,
+    plot_user_activity_heatmap,
+    plot_user_top_forums,
+)
+
+FORUM_HTML_TEMPLATE = Template("""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TiebaScholar 学术分析报告 - {{ report.meta.forum_name }}吧</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Noto Sans SC", "Segoe UI", sans-serif; color: #0F172A; background: #F8FAFC; margin: 0; padding: 28px; line-height: 1.6; }
+  .container { max-width: 1080px; margin: 0 auto; background: #FFFFFF; border-radius: 12px; padding: 36px 42px; box-shadow: 0 4px 24px rgba(15,23,42,0.06); }
+  h1 { margin: 0 0 8px 0; font-size: 26px; color: #0F172A; }
+  .subtitle { color: #475569; font-size: 13.5px; margin-bottom: 24px; }
+  h2 { font-size: 18px; border-left: 4px solid #2563EB; padding-left: 10px; margin-top: 30px; color: #1E293B; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 18px 0 26px 0; }
+  .kpi { background: #F1F5F9; border-radius: 8px; padding: 14px 16px; }
+  .kpi .label { font-size: 12px; color: #64748B; }
+  .kpi .value { font-size: 22px; font-weight: 700; color: #0F172A; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; }
+  th, td { border-bottom: 1px solid #E2E8F0; padding: 8px 10px; text-align: left; }
+  th { background: #F8FAFC; font-weight: 600; color: #334155; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .chart { text-align: center; margin: 18px 0; }
+  .chart img { max-width: 100%; border: 1px solid #E2E8F0; border-radius: 8px; }
+  .ai-box { background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 8px; padding: 16px 20px; margin: 16px 0; }
+  .badge { display: inline-block; background: #DBEAFE; color: #1D4ED8; font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .footer { margin-top: 32px; font-size: 12px; color: #64748B; border-top: 1px solid #E2E8F0; padding-top: 14px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>{{ report.meta.forum_name }}吧 — 多维度社区成分学术报告</h1>
+  <div class="subtitle">
+    快照 ID: <code>{{ report.meta.snapshot_id }}</code> · 采样策略: <strong>{{ report.meta.sampling_strategy }}</strong> ·
+    准出等级 ≥ Lv.{{ report.meta.level_to_out }} · 准入等级 ≥ Lv.{{ report.meta.level_to_valid }} ·
+    生成时间: {{ report.meta.created_at }}
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="label">有效公开样本 / 总采样</div><div class="value">{{ report.valid_user_count }} / {{ report.meta.total_sampled_users }}</div></div>
+    <div class="kpi"><div class="label">隐私隐藏率 (缺失诊断)</div><div class="value">{{ "%.1f"|format(report.privacy_hidden_rate * 100) }}%</div></div>
+    <div class="kpi"><div class="label">跨吧兴趣 Shannon 熵</div><div class="value">{{ "%.2f"|format(report.shannon_entropy_bits) }} bits</div></div>
+    <div class="kpi"><div class="label">Pielou 均匀度 / HHI</div><div class="value">{{ "%.3f"|format(report.pielou_evenness) }} / {{ "%.4f"|format(report.hhi_concentration) }}</div></div>
+  </div>
+
+  {% if ai_analysis %}
+  <h2>AI 社区生态综述 <span class="badge">{{ ai_analysis.get('_meta', {}).get('mode', 'ai') }}</span></h2>
+  <div class="ai-box">
+    <p><strong>核心结论：</strong>{{ ai_analysis.executive_summary }}</p>
+    <p><strong>结构多样性评估：</strong>{{ ai_analysis.structural_diversity_assessment }}</p>
+    <p><strong>分层与地理特征：</strong>{{ ai_analysis.stratification_and_geography }}</p>
+    {% if ai_analysis.methodological_caveats %}
+    <p><strong>方法论局限：</strong>{{ ai_analysis.methodological_caveats | join("；") }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if chart_composition %}
+  <h2>一、跨吧人员成分与 95% Wilson 置信区间</h2>
+  <div class="chart"><img src="data:image/png;base64,{{ chart_composition }}" alt="Composition Chart" /></div>
+  {% endif %}
+
+  <table>
+    <thead>
+      <tr>
+        <th>排名</th><th>关联贴吧</th><th class="num">重合人数</th><th class="num">覆盖率</th>
+        <th class="num">95% Wilson CI</th><th class="num">平均等级</th><th class="num">累计经验</th><th class="num">经验亲和度</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in report.related_forums[:25] %}
+      <tr>
+        <td>{{ loop.index }}</td>
+        <td><strong>{{ r.fname }}</strong></td>
+        <td class="num">{{ r.user_count }}</td>
+        <td class="num">{{ "%.2f"|format(r.coverage * 100) }}%</td>
+        <td class="num">[{{ "%.1f"|format(r.ci_low * 100) }}%, {{ "%.1f"|format(r.ci_high * 100) }}%]</td>
+        <td class="num">Lv.{{ "%.1f"|format(r.mean_level) }}</td>
+        <td class="num">{{ "{:,}".format(r.total_exp) }}</td>
+        <td class="num">{{ "%.2f"|format(r.exp_weighted_affinity * 100) }}%</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if chart_levels %}
+  <h2>二、群体等级分层与人口统计特征</h2>
+  <div class="chart"><img src="data:image/png;base64,{{ chart_levels }}" alt="Level Distribution" /></div>
+  {% endif %}
+
+  {% if report.cooccurrence_edges %}
+  <h2>三、跨吧显著共现网络（Top PMI / Jaccard）</h2>
+  <table>
+    <thead>
+      <tr><th>节点 A</th><th>节点 B</th><th class="num">共现人数</th><th class="num">Jaccard</th><th class="num">PMI (bits)</th><th class="num">Lift 提升度</th></tr>
+    </thead>
+    <tbody>
+      {% for e in report.cooccurrence_edges[:15] %}
+      <tr>
+        <td>{{ e.source }}</td><td>{{ e.target }}</td><td class="num">{{ e.co_users }}</td>
+        <td class="num">{{ "%.3f"|format(e.jaccard) }}</td><td class="num">{{ "%.3f"|format(e.pmi) }}</td><td class="num">{{ "%.2f"|format(e.lift) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <div class="footer">Generated by TiebaScholar v2.0 (built on lumina37/aiotieba). Statistical intervals use Wilson Score (α=0.05).</div>
+</div>
+</body>
+</html>
+""")
+
+
+USER_HTML_TEMPLATE = Template("""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TiebaScholar 用户画像报告 - {{ report.profile.display_name }}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Noto Sans SC", "Segoe UI", sans-serif; color: #0F172A; background: #F8FAFC; margin: 0; padding: 28px; line-height: 1.6; }
+  .container { max-width: 1040px; margin: 0 auto; background: #FFFFFF; border-radius: 12px; padding: 36px 42px; box-shadow: 0 4px 24px rgba(15,23,42,0.06); }
+  h1 { margin: 0 0 8px 0; font-size: 26px; }
+  .subtitle { color: #475569; font-size: 13.5px; margin-bottom: 22px; }
+  h2 { font-size: 18px; border-left: 4px solid #4F46E5; padding-left: 10px; margin-top: 28px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 16px 0 24px 0; }
+  .kpi { background: #F1F5F9; border-radius: 8px; padding: 14px 16px; }
+  .kpi .label { font-size: 12px; color: #64748B; }
+  .kpi .value { font-size: 21px; font-weight: 700; margin-top: 4px; }
+  .ai-box { background: #EEF2FF; border: 1px solid #C7D2FE; border-radius: 8px; padding: 16px 20px; margin: 16px 0; }
+  .chart { text-align: center; margin: 18px 0; }
+  .chart img { max-width: 100%; border: 1px solid #E2E8F0; border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; }
+  th, td { border-bottom: 1px solid #E2E8F0; padding: 8px 10px; text-align: left; }
+  th { background: #F8FAFC; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .tag { display: inline-block; background: #E2E8F0; color: #1E293B; padding: 2px 9px; border-radius: 999px; font-size: 12px; margin: 3px 4px 3px 0; }
+  .footer { margin-top: 32px; font-size: 12px; color: #64748B; border-top: 1px solid #E2E8F0; padding-top: 14px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>{{ report.profile.display_name }} — 学术级用户行为与画像报告</h1>
+  <div class="subtitle">
+    UID: <code>{{ report.profile.user_id }}</code> · 吧龄: {{ "%.1f"|format(report.profile.age) }} 年 ·
+    性别: {{ report.profile.gender }} · IP属地: {{ report.profile.ip_location or "未知" }} ·
+    粉丝/关注: {{ report.follower_count }} / {{ report.following_count }}
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="label">关注贴吧 / 兴趣熵</div><div class="value">{{ report.followed_forum_count }} / {{ "%.2f"|format(report.forum_interest_entropy) }}b</div></div>
+    <div class="kpi"><div class="label">采集主题帖 / 回复</div><div class="value">{{ report.total_collected_threads }} / {{ report.total_collected_posts }}</div></div>
+    <div class="kpi"><div class="label">爆发性指数 Burstiness</div><div class="value">{{ "%.3f"|format(report.burstiness) }}</div></div>
+    <div class="kpi"><div class="label">熬夜率 / 词汇丰富度</div><div class="value">{{ "%.1f"|format(report.nocturnal_ratio * 100) }}% / {{ "%.3f"|format(report.type_token_ratio) }}</div></div>
+  </div>
+
+  {% if ai_analysis %}
+  <h2>AI 深度画像分析 ({{ ai_analysis.get('_meta', {}).get('mode', 'ai') }})</h2>
+  <div class="ai-box">
+    <p><strong>核心画像：</strong>{{ ai_analysis.executive_summary }}</p>
+    <p><strong>社区角色定位：</strong>{{ ai_analysis.community_role }}（置信度 {{ ai_analysis.confidence_score }}）</p>
+    <p><strong>时间行为动力学：</strong>{{ ai_analysis.temporal_behavior_insight }}</p>
+    <p><strong>语言风格与互动：</strong>{{ ai_analysis.discourse_and_style.tone_profile }} {{ ai_analysis.discourse_and_style.interaction_pattern }}</p>
+    <p><strong>社交资本评估：</strong>{{ ai_analysis.social_capital_assessment }}</p>
+    {% if ai_analysis.methodological_limitations %}
+    <p><strong>方法论局限：</strong>{{ ai_analysis.methodological_limitations | join("；") }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if chart_heatmap %}
+  <h2>一、24×7 时间行为热力图</h2>
+  <div class="chart"><img src="data:image/png;base64,{{ chart_heatmap }}" alt="Activity Heatmap" /></div>
+  {% endif %}
+
+  {% if chart_forums %}
+  <h2>二、核心常驻贴吧与经验结构</h2>
+  <div class="chart"><img src="data:image/png;base64,{{ chart_forums }}" alt="Top Forums" /></div>
+  {% endif %}
+
+  {% if report.top_keywords %}
+  <h2>三、高频关键词提取</h2>
+  <div>
+    {% for kw, cnt in report.top_keywords[:20] %}
+    <span class="tag">{{ kw }} ({{ cnt }})</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <div class="footer">Generated by TiebaScholar v2.0 (built on lumina37/aiotieba).</div>
+</div>
+</body>
+</html>
+""")
+
+
+def generate_forum_html_report(
+    report: ForumAnalyticsReport,
+    output_path: str | Path,
+    ai_analysis: dict[str, Any] | None = None,
+) -> Path:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    html = FORUM_HTML_TEMPLATE.render(
+        report=report,
+        ai_analysis=ai_analysis,
+        chart_composition=plot_forum_composition_ci(report),
+        chart_levels=plot_forum_level_distribution(report),
+    )
+    out.write_text(html, encoding="utf-8")
+    return out
+
+
+def generate_user_html_report(
+    report: UserAnalyticsReport,
+    output_path: str | Path,
+    ai_analysis: dict[str, Any] | None = None,
+) -> Path:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    html = USER_HTML_TEMPLATE.render(
+        report=report,
+        ai_analysis=ai_analysis,
+        chart_heatmap=plot_user_activity_heatmap(report),
+        chart_forums=plot_user_top_forums(report),
+    )
+    out.write_text(html, encoding="utf-8")
+    return out
+
+
+def generate_forum_markdown_report(
+    report: ForumAnalyticsReport,
+    output_path: str | Path,
+    ai_analysis: dict[str, Any] | None = None,
+) -> Path:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# {report.meta.forum_name}吧 — 多维度社区成分统计报告",
+        "",
+        f"- 快照 ID: `{report.meta.snapshot_id}`",
+        f"- 采样策略: `{report.meta.sampling_strategy}`（准出 ≥ Lv.{report.meta.level_to_out}，准入 ≥ Lv.{report.meta.level_to_valid}）",
+        f"- 有效公开样本 / 总采样: **{report.valid_user_count} / {report.meta.total_sampled_users}**（隐私隐藏率 {report.privacy_hidden_rate:.1%}）",
+        f"- 信息论与集中度: Shannon 熵 `{report.shannon_entropy_bits:.3f} bits`，Pielou 均匀度 `{report.pielou_evenness:.3f}`，HHI `{report.hhi_concentration:.4f}`，目标吧等级 Gini `{report.target_level_gini:.3f}`",
+        "",
+    ]
+    if ai_analysis:
+        lines += [
+            "## AI 社区生态综述",
+            "",
+            ai_analysis.get("executive_summary", ""),
+            "",
+        ]
+    lines += [
+        "## Top 20 关联贴吧成分（含 95% Wilson 置信区间）",
+        "",
+        "| 排名 | 贴吧 | 重合人数 | 覆盖率 | 95% Wilson CI | 平均等级 | 累计经验 | 经验亲和度 |",
+        "|---:|---|---:|---:|---|---:|---:|---:|",
+    ]
+    for idx, r in enumerate(report.related_forums[:20], 1):
+        lines.append(
+            f"| {idx} | {r.fname} | {r.user_count} | {r.coverage:.2%} | "
+            f"[{r.ci_low:.1%}, {r.ci_high:.1%}] | Lv.{r.mean_level:.1f} | {r.total_exp:,} | {r.exp_weighted_affinity:.2%} |"
+        )
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def generate_user_markdown_report(
+    report: UserAnalyticsReport,
+    output_path: str | Path,
+    ai_analysis: dict[str, Any] | None = None,
+) -> Path:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# {report.profile.display_name} — 用户行为与画像分析报告",
+        "",
+        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP `{report.profile.ip_location or '未知'}`",
+        f"- 关注结构: 关注 `{report.followed_forum_count}` 个吧（兴趣熵 `{report.forum_interest_entropy:.3f} bits`，经验 Gini `{report.forum_exp_gini:.3f}`）",
+        f"- 时间动力学: 主题帖 `{report.total_collected_threads}` · 回复 `{report.total_collected_posts}` · 峰值 `{report.peak_hour_cst:02d}:00` · 熬夜率 `{report.nocturnal_ratio:.1%}` · Burstiness `{report.burstiness:.3f}`",
+        f"- 社交资本: 粉丝 `{report.follower_count}` / 关注 `{report.following_count}`（粉关比 `{report.follower_following_ratio:.2f}`，互关率 `{report.reciprocity_rate:.1%}`）",
+        "",
+    ]
+    if ai_analysis:
+        lines += [
+            "## AI 用户画像结论",
+            "",
+            f"- **角色定位**: {ai_analysis.get('community_role', '')}（置信度 {ai_analysis.get('confidence_score', '')}）",
+            f"- **摘要**: {ai_analysis.get('executive_summary', '')}",
+            f"- **时间行为**: {ai_analysis.get('temporal_behavior_insight', '')}",
+            "",
+        ]
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out

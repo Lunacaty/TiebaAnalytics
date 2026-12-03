@@ -1,4 +1,4 @@
-"""Academic behavioral, temporal, textual, and social-graph analytics for a single Tieba user."""
+"""Behavioral, temporal, textual, and social-graph analytics for a single Tieba user."""
 
 from __future__ import annotations
 

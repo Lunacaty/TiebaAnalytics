@@ -59,7 +59,7 @@ def _print_forum_table(report: Any, top_n: int = 15) -> None:
 @click.option("--db", default=None, help="SQLite 数据库路径（默认读取 TIEBA_DB_PATH）")
 @click.pass_context
 def main(ctx: click.Context, db: str | None) -> None:
-    """TiebaScholar: 基于 aiotieba 的学术级贴吧数据分析与 AI 画像工具。"""
+    """TiebaScholar: 基于 aiotieba 的贴吧数据分析与 AI 画像工具。"""
     cfg = AppConfig.from_env()
     if db:
         cfg.db_path = Path(db)

@@ -39,7 +39,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>TiebaScholar — 学术级贴吧数据分析台</title>
+<title>TiebaScholar — 贴吧数据分析台</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Noto Sans SC", sans-serif; background: #0F172A; color: #E2E8F0; margin: 0; padding: 32px; }
   .wrap { max-width: 920px; margin: 0 auto; }
@@ -53,7 +53,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <body>
 <div class="wrap">
   <h1>TiebaScholar v2.0</h1>
-  <p>基于 <code>lumina37/aiotieba</code> 的学术级贴吧多维成分统计、用户历史行为采集与 AI 画像平台。完整 API 文档见 <a href="/docs" style="color:#60A5FA">/docs</a>。</p>
+  <p>基于 <code>lumina37/aiotieba</code> 的贴吧多维成分统计、用户历史行为采集与 AI 画像平台。完整 API 文档见 <a href="/docs" style="color:#60A5FA">/docs</a>。</p>
   <div class="card">
     <h3>1. 单吧人员成分多维分析</h3>
     <input id="fname" placeholder="输入吧名（如 显卡）" />
@@ -105,9 +105,9 @@ def create_app(
     profiler = AIProfiler(cfg.llm)
 
     app = FastAPI(
-        title="TiebaScholar Academic Analytics API",
+        title="TiebaScholar Analytics API",
         version="2.0.0",
-        description="Academic-grade Baidu Tieba community & user analytics built on lumina37/aiotieba.",
+        description="Baidu Tieba community & user analytics built on lumina37/aiotieba.",
     )
 
     @app.get("/", response_class=HTMLResponse)

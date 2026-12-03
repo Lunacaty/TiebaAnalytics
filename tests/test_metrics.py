@@ -1,4 +1,4 @@
-"""Unit tests verifying academic statistical & information-theoretic primitives."""
+"""Unit tests verifying statistical & information-theoretic primitives."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from tieba_scholar.analytics.metrics import (
 )
 
 
-class TestAcademicMetrics(unittest.TestCase):
+class TestMetrics(unittest.TestCase):
     def test_wilson_ci_bounds(self) -> None:
         p, lo, hi = wilson_ci(50, 100)
         self.assertAlmostEqual(p, 0.5, places=4)

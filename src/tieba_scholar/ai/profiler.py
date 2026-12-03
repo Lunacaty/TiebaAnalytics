@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class AIProfiler:
-    """Produces structured academic user portraits and forum ecology syntheses.
+    """Produces structured user portraits and forum ecology syntheses.
 
     Uses the configured LLM when available, and gracefully falls back to a transparent
     deterministic statistical baseline when offline or unconfigured.

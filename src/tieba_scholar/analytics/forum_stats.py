@@ -1,4 +1,4 @@
-"""Multi-dimensional academic forum composition, demographic, and co-occurrence network analysis."""
+"""Multi-dimensional forum composition, demographic, and co-occurrence network analysis."""
 
 from __future__ import annotations
 
@@ -154,7 +154,7 @@ def analyze_forum_snapshot(
     network_top_n: int = 25,
     exclude_target_forum: bool = True,
 ) -> ForumAnalyticsReport:
-    """Compute academic-grade multi-dimensional statistics for a forum snapshot."""
+    """Compute multi-dimensional statistics for a forum snapshot."""
     total_sampled = len(samples)
     hidden_count = sum(1 for s in samples if s.privacy_hidden)
     privacy_hidden_rate = hidden_count / total_sampled if total_sampled > 0 else 0.0

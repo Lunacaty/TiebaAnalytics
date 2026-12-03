@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 class ForumCollector:
     """Collects members of a Tieba forum and their cross-forum composition.
 
-    Supports three academic sampling strategies:
+    Supports three sampling strategies:
     - `member_list`: Recent followers via `client.get_member_users` (preserves original tiebachengfen behavior)
     - `rank_list`: High-level core members via `client.get_rank_users`
     - `active_threads`: Recently active posters/repliers via `client.get_threads`

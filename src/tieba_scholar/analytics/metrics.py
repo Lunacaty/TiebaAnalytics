@@ -1,4 +1,4 @@
-"""Academic-grade statistical, information-theoretic, and hypothesis-testing primitives."""
+"""Statistical, information-theoretic, and hypothesis-testing primitives."""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def burstiness_index(timestamps: Sequence[int | float]) -> float:
 
 
 def descriptive_stats(values: Sequence[float]) -> dict[str, float]:
-    """Return robust academic descriptive summary (mean, std, median, IQR, min, max, p90)."""
+    """Return a descriptive summary (mean, std, median, IQR, min, max, p90)."""
     arr = np.asarray(values, dtype=float)
     if arr.size == 0:
         return {

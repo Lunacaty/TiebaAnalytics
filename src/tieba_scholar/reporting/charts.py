@@ -1,4 +1,4 @@
-"""Publication-grade academic Matplotlib charts encoded as Base64 PNGs."""
+"""Matplotlib charts encoded as Base64 PNGs."""
 
 from __future__ import annotations
 

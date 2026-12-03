@@ -1,4 +1,4 @@
-"""High-fidelity mock of lumina37/aiotieba v4.9 dataclasses & async Client for offline testing."""
+"""Mock of lumina37/aiotieba v4.9 dataclasses & async Client for offline testing."""
 
 from __future__ import annotations
 

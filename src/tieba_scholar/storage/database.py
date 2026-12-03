@@ -1,4 +1,4 @@
-"""SQLite WAL persistence layer for reproducible academic datasets and snapshots."""
+"""SQLite WAL persistence layer for datasets and snapshots."""
 
 from __future__ import annotations
 

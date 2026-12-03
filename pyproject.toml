@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tieba-scholar"
 version = "2.0.0"
-description = "Academic-grade Baidu Tieba community composition, user history, and AI-assisted profiling platform built on aiotieba."
+description = "Baidu Tieba community composition, user history, and AI-assisted profiling platform built on aiotieba."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }
 requires-python = ">=3.11"

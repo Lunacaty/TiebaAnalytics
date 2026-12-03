@@ -1,4 +1,4 @@
-"""Academic HTML and Markdown report generators for forum and user analytics."""
+"""HTML and Markdown report generators for forum and user analytics."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ FORUM_HTML_TEMPLATE = Template("""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>TiebaScholar 学术分析报告 - {{ report.meta.forum_name }}吧</title>
+<title>TiebaScholar 分析报告 - {{ report.meta.forum_name }}吧</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Noto Sans SC", "Segoe UI", sans-serif; color: #0F172A; background: #F8FAFC; margin: 0; padding: 28px; line-height: 1.6; }
   .container { max-width: 1080px; margin: 0 auto; background: #FFFFFF; border-radius: 12px; padding: 36px 42px; box-shadow: 0 4px 24px rgba(15,23,42,0.06); }
@@ -45,7 +45,7 @@ FORUM_HTML_TEMPLATE = Template("""<!DOCTYPE html>
 </head>
 <body>
 <div class="container">
-  <h1>{{ report.meta.forum_name }}吧 — 多维度社区成分学术报告</h1>
+  <h1>{{ report.meta.forum_name }}吧 — 多维度社区成分分析报告</h1>
   <div class="subtitle">
     快照 ID: <code>{{ report.meta.snapshot_id }}</code> · 采样策略: <strong>{{ report.meta.sampling_strategy }}</strong> ·
     准出等级 ≥ Lv.{{ report.meta.level_to_out }} · 准入等级 ≥ Lv.{{ report.meta.level_to_valid }} ·
@@ -157,7 +157,7 @@ USER_HTML_TEMPLATE = Template("""<!DOCTYPE html>
 </head>
 <body>
 <div class="container">
-  <h1>{{ report.profile.display_name }} — 学术级用户行为与画像报告</h1>
+  <h1>{{ report.profile.display_name }} — 用户行为与画像报告</h1>
   <div class="subtitle">
     UID: <code>{{ report.profile.user_id }}</code> · 吧龄: {{ "%.1f"|format(report.profile.age) }} 年 ·
     性别: {{ report.profile.gender }} · IP属地: {{ report.profile.ip_location or "未知" }} ·

@@ -101,8 +101,15 @@ def build_composition_table(
     level_to_valid: int = 1,
     exclude_self: bool = True,
     exclude_forums: set[str] | None = None,
+    min_component_share: float = 0.0,
+    min_component_count: int = 0,
 ) -> CompositionTable:
-    """Aggregate per-forum member samples into a forum x context-forum count table."""
+    """Aggregate per-forum member samples into a forum x context-forum count table.
+
+    ``min_component_share`` / ``min_component_count`` drop rare components per row
+    (e.g. a forum followed by only a handful of members). This denoises distance
+    and affinity metrics and cuts computation.
+    """
     forums = list(samples_by_forum.keys())
     counters: dict[str, Counter[str]] = {}
     valid_members: list[int] = []
@@ -134,6 +141,17 @@ def build_composition_table(
     for i, forum in enumerate(forums):
         for name, value in counters[forum].items():
             counts[i, index[name]] = value
+
+    if min_component_share > 0 or min_component_count > 0:
+        filtered = np.zeros_like(counts)
+        for i in range(len(forums)):
+            threshold = max(float(min_component_count), float(min_component_share) * valid_members[i])
+            for j in range(len(contexts)):
+                if counts[i, j] >= threshold:
+                    filtered[i, j] = counts[i, j]
+        keep = [j for j in range(len(contexts)) if filtered[:, j].sum() > 0]
+        contexts = [contexts[j] for j in keep]
+        counts = filtered[:, keep]
 
     return CompositionTable(
         forums=forums,
@@ -446,6 +464,93 @@ def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRo
 
 
 # --------------------------------------------------------------------------- #
+# Axis projection & centrifugality
+# --------------------------------------------------------------------------- #
+def axis_projection(table: CompositionTable, axes: Sequence[str]) -> dict[str, list[float]]:
+    """Project each forum onto user-chosen context-forum axes (coverage values)."""
+    props = table.proportions()
+    index = {name: j for j, name in enumerate(table.contexts)}
+    coords: dict[str, list[float]] = {}
+    for i, forum in enumerate(table.forums):
+        coords[forum] = [
+            round(float(props[i, index[ax]]), 5) if ax in index else 0.0 for ax in axes
+        ]
+    return coords
+
+
+@dataclass(slots=True)
+class CentrifugalityRow:
+    forum: str
+    distance: float
+    score: float
+    is_outlier: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "forum": self.forum,
+            "distance_to_centroid": round(self.distance, 5),
+            "score": round(self.score, 3),
+            "is_outlier": self.is_outlier,
+        }
+
+
+def _clr_rows(props: np.ndarray, delta: float = 1e-6) -> np.ndarray:
+    safe = np.asarray(props, dtype=float) + delta
+    safe = safe / safe.sum(axis=1, keepdims=True)
+    logv = np.log(safe)
+    return logv - logv.mean(axis=1, keepdims=True)
+
+
+def centrifugality(
+    table: CompositionTable,
+    *,
+    metric: str = "aitchison",
+    k: float = 3.0,
+) -> tuple[list[CentrifugalityRow], float]:
+    """Distance of each forum from the group centroid (beta dispersion / PERMDISP).
+
+    Score is a robust z-like value ``(d - median) / (1.4826 * MAD)``; a forum is
+    flagged as "leaving the circle" when its distance exceeds
+    ``median + k * 1.4826 * MAD`` (k ~ 3, analogous to the common 3-sigma rule;
+    Mahalanobis distance would use a chi-square quantile instead).
+    """
+    n = len(table.forums)
+    if n == 0:
+        return [], 0.0
+    props = table.proportions()
+    if metric == "hellinger":
+        x = np.sqrt(props)
+        centroid = x.mean(axis=0)
+        dists = np.linalg.norm(x - centroid, axis=1) / math.sqrt(2.0)
+    elif metric == "jsd":
+        centroid = props.mean(axis=0)
+        dists = np.array([math.sqrt(_jsd(props[i], centroid)) for i in range(n)])
+    else:  # aitchison
+        x = _clr_rows(props)
+        centroid = x.mean(axis=0)
+        dists = np.linalg.norm(x - centroid, axis=1)
+
+    median = float(np.median(dists))
+    mad = float(np.median(np.abs(dists - median)))
+    scale = 1.4826 * mad
+    if scale <= 1e-12:
+        scale = float(np.std(dists)) or 1.0
+    scores = (dists - median) / scale
+    threshold = median + max(0.0, float(k)) * scale
+    rows = [
+        CentrifugalityRow(
+            forum=table.forums[i],
+            distance=float(dists[i]),
+            score=float(scores[i]),
+            is_outlier=bool(dists[i] > threshold),
+        )
+        for i in range(n)
+    ]
+    rows.sort(key=lambda r: r.distance, reverse=True)
+    return rows, float(threshold)
+
+
+# --------------------------------------------------------------------------- #
 # Aggregate report
 # --------------------------------------------------------------------------- #
 @dataclass(slots=True)
@@ -459,6 +564,12 @@ class AffinityReport:
     clusters: dict[str, int]
     centrality: list[CentralityRow]
     center: str
+    center_method: str = "centroid"
+    axes: list[str] = field(default_factory=list)
+    axis_coordinates: dict[str, list[float]] = field(default_factory=dict)
+    center_axis: list[float] = field(default_factory=list)
+    centrifugality: list[CentrifugalityRow] = field(default_factory=list)
+    centrifugality_threshold: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -470,6 +581,12 @@ class AffinityReport:
             "clusters": self.clusters,
             "centrality": [c.to_dict() for c in self.centrality],
             "center": self.center,
+            "center_method": self.center_method,
+            "axes": self.axes,
+            "axis_coordinates": self.axis_coordinates,
+            "center_axis": self.center_axis,
+            "centrifugality": [c.to_dict() for c in self.centrifugality],
+            "centrifugality_threshold": round(self.centrifugality_threshold, 5),
         }
 
 
@@ -481,9 +598,19 @@ def analyze_affinity(
     distance_metric: str = "hellinger",
     embedding_method: str = "ca",
     cluster_threshold: float = 0.25,
+    center_forum: str | None = None,
+    axes: Sequence[str] | None = None,
+    min_component_share: float = 0.02,
+    min_component_count: int = 0,
+    centrifugality_k: float = 3.0,
 ) -> AffinityReport:
-    """Full affinity + distance + family-structure analysis."""
-    table = build_composition_table(samples_by_forum, level_to_valid=level_to_valid)
+    """Full affinity + distance + family-structure + axis + centrifugality analysis."""
+    table = build_composition_table(
+        samples_by_forum,
+        level_to_valid=level_to_valid,
+        min_component_share=min_component_share,
+        min_component_count=min_component_count,
+    )
     if len(table.forums) < 2:
         raise ValueError("至少需要两个贴吧才能计算亲和度")
 
@@ -499,9 +626,17 @@ def analyze_affinity(
     community = detect_communities(aff, threshold=cluster_threshold)
     clusters = {forum: community[i] for i, forum in enumerate(table.forums)}
     cent = centrality(aff, table.forums)
-    # The family hub is defined geometrically: the forum nearest the centroid
-    # of the distance space, not the highest graph centrality.
-    center = geometric_center(embedding.coordinates) or (cent[0].forum if cent else table.forums[0])
+    if center_forum and center_forum in table.forums:
+        center = center_forum
+        center_method = "manual"
+    else:
+        center = geometric_center(embedding.coordinates) or (cent[0].forum if cent else table.forums[0])
+        center_method = "centroid"
+
+    axis_list = list(axes) if axes else []
+    axis_coords = axis_projection(table, axis_list) if axis_list else {}
+    center_axis = axis_coords.get(center, []) if axis_list else []
+    cent_rows, cent_threshold = centrifugality(table, metric=distance_metric, k=centrifugality_k)
 
     distances: dict[str, list[list[float]]] = {
         distance_metric: np.round(dist, 4).tolist()
@@ -520,4 +655,10 @@ def analyze_affinity(
         clusters=clusters,
         centrality=cent,
         center=center,
+        center_method=center_method,
+        axes=axis_list,
+        axis_coordinates=axis_coords,
+        center_axis=center_axis,
+        centrifugality=cent_rows,
+        centrifugality_threshold=cent_threshold,
     )

@@ -110,6 +110,37 @@ class TestAffinity(unittest.TestCase):
         self.assertIn("hellinger", report.distances)
         self.assertIn("jsd", report.distances)
 
+    def test_manual_center_override(self) -> None:
+        report = analyze_affinity(_dataset(), level_to_valid=1, center_forum="C")
+        self.assertEqual(report.center, "C")
+        self.assertEqual(report.center_method, "manual")
+
+    def test_axis_projection(self) -> None:
+        report = analyze_affinity(_dataset(), level_to_valid=1, axes=["X", "Y"])
+        self.assertEqual(report.axes, ["X", "Y"])
+        self.assertIn("A", report.axis_coordinates)
+        self.assertEqual(len(report.axis_coordinates["A"]), 2)
+        self.assertEqual(len(report.center_axis), 2)
+
+    def test_centrifugality_flags_far_forum(self) -> None:
+        report = analyze_affinity(_dataset(), level_to_valid=1, centrifugality_k=1.5)
+        rows = {r.forum: r for r in report.centrifugality}
+        self.assertGreater(rows["C"].distance, rows["A"].distance)
+        self.assertTrue(rows["C"].is_outlier)
+
+    def test_min_component_filter(self) -> None:
+        data = {
+            "A": [_sample(i, {"X": 8, "Z": 5}) for i in range(1, 101)],
+            "B": [_sample(i + 200, {"X": 8, "Y": 5}) for i in range(1, 101)],
+        }
+        # Z appears in 100/100 members here; make one member only with a separate
+        # tiny component to test filtering.
+        data["A"] = [_sample(i, {"X": 8}) for i in range(1, 100)] + [_sample(1000, {"X": 8, "Z": 5})]
+        table = build_composition_table(data, level_to_valid=1, min_component_count=2)
+        self.assertNotIn("Z", table.contexts)
+        table_keep = build_composition_table(data, level_to_valid=1, min_component_count=1)
+        self.assertIn("Z", table_keep.contexts)
+
 
 if __name__ == "__main__":
     unittest.main()

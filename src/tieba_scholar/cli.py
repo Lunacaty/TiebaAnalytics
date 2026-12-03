@@ -286,6 +286,11 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--sample", "sample_per_forum", default=120, show_default=True, help="每个吧最多分析的成员数")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
+@click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
+@click.option("--axes", default="", help="降维坐标轴，逗号分隔，如 A吧,B吧（看相对中心的亲近/排斥）")
+@click.option("--min-share", default=0.02, show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
+@click.option("--min-count", default=0, show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
+@click.option("--centrifugality-k", default=3.0, show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
@@ -300,6 +305,11 @@ def family(
     sample_per_forum: int,
     level_valid: int,
     distance_metric: str,
+    manual_center: str,
+    axes: str,
+    min_share: float,
+    min_count: int,
+    centrifugality_k: float,
     refresh: bool,
     max_age_hours: int,
     out_dir: str | None,
@@ -355,14 +365,50 @@ def family(
                 "请用 --forums 显式指定更多吧名，或增大 --discover/--sample 以便发现更多成员吧。"
             )
 
+        axis_list = [x.strip() for x in axes.split(",") if x.strip()]
         report = analyze_affinity(
             samples_by_forum,
             level_to_valid=level_valid,
             distance_metric=distance_metric,
+            center_forum=manual_center or None,
+            axes=axis_list,
+            min_component_share=max(0.0, float(min_share)),
+            min_component_count=max(0, int(min_count)),
+            centrifugality_k=float(centrifugality_k),
         )
 
         console.print(f"[bold]家族成员:[/bold] {', '.join(report.forums)}")
-        console.print(f"[bold]中心吧（距离空间重心最近）:[/bold] [cyan]{report.center}[/cyan]")
+        method = "手动指定" if report.center_method == "manual" else "距离空间重心最近"
+        console.print(f"[bold]中心吧（{method}）:[/bold] [cyan]{escape(report.center)}[/cyan]")
+
+        if report.axes and report.axis_coordinates:
+            axis_table = Table(title="指定坐标轴投影（各吧覆盖率；Δ = 相对中心）")
+            axis_table.add_column("吧")
+            for ax in report.axes:
+                axis_table.add_column(f"{ax} 覆盖", justify="right")
+                axis_table.add_column(f"Δ{ax}", justify="right")
+            for forum in report.forums:
+                vals = report.axis_coordinates.get(forum, [])
+                row = [escape(forum)]
+                for j in range(len(report.axes)):
+                    value = vals[j] if j < len(vals) else 0.0
+                    base = report.center_axis[j] if j < len(report.center_axis) else 0.0
+                    row += [f"{value:.3f}", f"{value - base:+.3f}"]
+                axis_table.add_row(*row)
+            console.print(axis_table)
+
+        if report.centrifugality:
+            cent_table = Table(title=f"离心度（到组质心距离；阈值 {report.centrifugality_threshold:.3f}）")
+            cent_table.add_column("吧")
+            cent_table.add_column("离心距离", justify="right")
+            cent_table.add_column("稳健分数", justify="right")
+            cent_table.add_column("判定")
+            for row in report.centrifugality:
+                cent_table.add_row(
+                    escape(row.forum), f"{row.distance:.3f}", f"{row.score:+.2f}",
+                    "可能不属于圈子" if row.is_outlier else "",
+                )
+            console.print(cent_table)
 
         pair_table = Table(title="家族亲和度 Top 20（TF-IDF 余弦 / JSD 相似度）")
         pair_table.add_column("吧 A")

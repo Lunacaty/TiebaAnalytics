@@ -64,17 +64,24 @@ class UserProfile:
 
     @property
     def has_identity(self) -> bool:
-        return bool(self.portrait or self.user_id or self.user_name)
+        # L-02: 空白 portrait 与非正 user_id 不构成有效身份。
+        return bool(
+            (self.portrait or "").strip()
+            or (self.user_id is not None and self.user_id > 0)
+            or (self.user_name or "").strip()
+        )
 
     @property
     def canonical_key(self) -> str:
         """Stable unique key across endpoints (portrait > user_id > user_name)."""
-        if self.portrait:
-            return self.portrait
-        if self.user_id:
+        portrait = (self.portrait or "").strip()
+        if portrait:
+            return portrait
+        if self.user_id is not None and self.user_id > 0:
             return f"uid:{self.user_id}"
-        if self.user_name:
-            return f"un:{self.user_name}"
+        user_name = (self.user_name or "").strip()
+        if user_name:
+            return f"un:{user_name}"
         raise ValueError("UserProfile has no identity (portrait/user_id/user_name are all empty)")
 
     @property

@@ -295,7 +295,10 @@ def create_app(
     db = ScholarDatabase(cfg.db_path)
     profiler = AIProfiler(cfg.llm)
     lazy: dict[str, Any] = {"runtime": None, "loop": None, "users": 0}
-    lazy_lock = asyncio.Lock()
+    # M-16: 跨事件循环共享的 asyncio.Lock 存在跨线程唤醒竞态（循环 A 释放锁时
+    # 直接唤醒循环 B 的 Future）；改用同步 threading.Lock 保护 lazy 字典的
+    # 同步读写区间，所有 await 都在锁外进行。
+    lazy_lock = threading.Lock()
 
     def _upstream_failure(exc: BaseException) -> HTTPException:
         logger.warning("upstream collection failed: %s", exc)
@@ -339,38 +342,55 @@ def create_app(
         # that is what keeps an unmanaged gateway from leaking.
         loop = asyncio.get_running_loop()
         stale: _CollectionRuntime | None = None
-        async with lazy_lock:
+        runtime: _CollectionRuntime | None = None
+        with lazy_lock:
             if lazy["runtime"] is None or lazy["loop"] is not loop:
                 # Detach under the lock; close after releasing it. Closing inside
                 # the lock would await a thread join while holding it, but closing
                 # outside without detaching let a concurrent request reuse the
                 # runtime that was already being torn down.
                 stale, lazy["runtime"] = lazy["runtime"], None
-                try:
-                    lazy["runtime"] = await _open_runtime()
-                except BaseException:
-                    lazy["loop"] = None
-                    # 重建失败时生成器不会再执行锁外代码：必须在抛出前回收旧
-                    # runtime，否则后台线程与网关会话永久泄漏。
-                    if stale is not None:
-                        try:
-                            await stale.aclose()
-                        except Exception:  # noqa: BLE001 - shutdown must not raise
-                            logger.warning("failed to close stale collection runtime", exc_info=True)
-                    raise
-                lazy["loop"] = loop
-                # 每个 runtime 实例的引用计数独立：跨循环重建时旧循环残留的
-                # 正计数会让新 runtime 永远无法归零关闭。
-                lazy["users"] = 0
-            lazy["users"] += 1
-            runtime = lazy["runtime"]
-        if stale is not None:
-            await stale.aclose()
+                lazy["loop"] = None
+            else:
+                runtime = lazy["runtime"]
+        unused: _CollectionRuntime | None = None
+        if runtime is None:
+            # H-07/M-16: 重建在锁外 await；任何取消/异常都必须先于引用计数
+            # 递增发生，否则计数会永久滞留。
+            try:
+                opened = await _open_runtime()
+            except BaseException:
+                if stale is not None:
+                    try:
+                        await stale.aclose()
+                    except Exception:  # noqa: BLE001 - shutdown must not raise
+                        logger.warning("failed to close stale collection runtime", exc_info=True)
+                raise
+            with lazy_lock:
+                if lazy["runtime"] is None:
+                    lazy["runtime"] = opened
+                    lazy["loop"] = loop
+                    # 每个 runtime 实例的引用计数独立：跨循环重建时旧循环残留的
+                    # 正计数会让新 runtime 永远无法归零关闭。
+                    lazy["users"] = 0
+                    runtime = opened
+                else:
+                    runtime = lazy["runtime"]
+                    unused = opened  # 并发协程已完成重建，本实例从未被登记
         try:
+            # H-07: stale / 未采用实例的关闭都在 try 内进行——此前位于
+            # try/finally 之外，客户端断开触发的 CancelledError 会跳过 finally，
+            # 让引用计数永久滞留并泄漏后台线程。
+            if stale is not None:
+                await stale.aclose()
+            if unused is not None:
+                await unused.aclose()
+            with lazy_lock:
+                lazy["users"] += 1
             yield runtime
         finally:
             to_close: _CollectionRuntime | None = None
-            async with lazy_lock:
+            with lazy_lock:
                 # 仅当共享槽位仍是本请求使用的 runtime 时才递减与关闭：旧循环
                 # 请求退出时不得误减新 runtime 的计数、更不能提前关闭活跃实例。
                 if lazy["runtime"] is runtime:
@@ -457,8 +477,9 @@ def create_app(
     # ------------------------------------------------------------------ #
     @app.post("/api/v1/collect/forum", tags=["collect"], summary="单吧成分采集 + 多维统计 + AI 综述")
     async def collect_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
-        async with _shared_service() as runtime:
-            try:
+        # M-14: 网关/runtime 初始化失败也必须走统一的脱敏 502，而不是裸 500。
+        try:
+            async with _shared_service() as runtime:
                 meta, samples = await runtime.call(
                     "forum_composition",
                     req.forum_name,
@@ -471,10 +492,10 @@ def create_app(
                     restart=req.restart,
                     max_age_seconds=req.max_age_hours * 3600,
                 )
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
-                raise _upstream_failure(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
+            raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = await profiler.analyze_forum(report) if req.with_ai else None
         if ai_res:
@@ -556,72 +577,76 @@ def create_app(
                 detail=f"去重后只有 {len(names)} 个贴吧，至少需要 2 个（或用 discover 自动发现）",
             )
 
-        async with _shared_service() as runtime:
-            sem = asyncio.Semaphore(4)  # cap concurrent forum fan-out
+        # M-14: gateway/runtime init failures must map to the unified 502.
+        try:
+            async with _shared_service() as runtime:
+                sem = asyncio.Semaphore(4)  # cap concurrent forum fan-out
 
-            async def _collect(name: str):
-                async with sem:
-                    _, samples = await runtime.call(
-                        "forum_composition",
-                        name,
-                        strategy="member_list",
-                        pages=req.pages,
-                        level_to_out=1,
-                        level_to_valid=req.level_valid,
-                        max_members=(req.sample_per_forum or None),
-                        refresh=req.refresh,
-                        restart=req.restart,
-                        max_age_seconds=req.max_age_hours * 3600,
+                async def _collect(name: str):
+                    async with sem:
+                        _, samples = await runtime.call(
+                            "forum_composition",
+                            name,
+                            strategy="member_list",
+                            pages=req.pages,
+                            level_to_out=1,
+                            level_to_valid=req.level_valid,
+                            max_members=(req.sample_per_forum or None),
+                            refresh=req.refresh,
+                            restart=req.restart,
+                            max_age_seconds=req.max_age_hours * 3600,
+                        )
+                    return samples
+
+                try:
+                    center_samples = await _collect(center)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
+                    raise _upstream_failure(exc) from exc
+                samples_by_forum: dict[str, Any] = {center: center_samples}
+                failed_forums = 0
+                skipped: list[str] = []
+
+                if req.discover:
+                    counter: dict[str, int] = {}
+                    for s in center_samples:
+                        if s.privacy_hidden:
+                            continue
+                        for ff in s.followed_forums:
+                            if ff.level >= req.level_valid and ff.fname != center:
+                                counter[ff.fname] = counter.get(ff.fname, 0) + 1
+                    candidates = [
+                        n for n, _ in sorted(counter.items(), key=lambda kv: kv[1], reverse=True)
+                    ]
+                    if req.match:
+                        candidates = [n for n in candidates if req.match in n]
+                    names += [n for n in candidates if n not in names][: req.discover]
+
+                others = names[1:]
+                if others:
+                    collected = await asyncio.gather(
+                        *(_collect(n) for n in others), return_exceptions=True
                     )
-                return samples
+                    for name, samples in zip(others, collected):
+                        if isinstance(samples, asyncio.CancelledError):
+                            # gather(return_exceptions=True) also catches cancellation;
+                            # a disconnect must still unwind the whole fan-out.
+                            raise samples
+                        if isinstance(samples, BaseException):
+                            logger.warning("family collect failed for %s: %s", name, samples)
+                            skipped.append(name)
+                            failed_forums += 1
+                            continue
+                        samples_by_forum[name] = samples
+                    if len(samples_by_forum) < 2:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"可用贴吧不足 2 个（失败 {failed_forums} 个）",
+                        )
 
-            try:
-                center_samples = await _collect(center)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
-                raise _upstream_failure(exc) from exc
-            samples_by_forum: dict[str, Any] = {center: center_samples}
-            failed_forums = 0
-            skipped: list[str] = []
-
-            if req.discover:
-                counter: dict[str, int] = {}
-                for s in center_samples:
-                    if s.privacy_hidden:
-                        continue
-                    for ff in s.followed_forums:
-                        if ff.level >= req.level_valid and ff.fname != center:
-                            counter[ff.fname] = counter.get(ff.fname, 0) + 1
-                candidates = [
-                    n for n, _ in sorted(counter.items(), key=lambda kv: kv[1], reverse=True)
-                ]
-                if req.match:
-                    candidates = [n for n in candidates if req.match in n]
-                names += [n for n in candidates if n not in names][: req.discover]
-
-            others = names[1:]
-            if others:
-                collected = await asyncio.gather(
-                    *(_collect(n) for n in others), return_exceptions=True
-                )
-                for name, samples in zip(others, collected):
-                    if isinstance(samples, asyncio.CancelledError):
-                        # gather(return_exceptions=True) also catches cancellation;
-                        # a disconnect must still unwind the whole fan-out.
-                        raise samples
-                    if isinstance(samples, BaseException):
-                        logger.warning("family collect failed for %s: %s", name, samples)
-                        skipped.append(name)
-                        failed_forums += 1
-                        continue
-                    samples_by_forum[name] = samples
-                if len(samples_by_forum) < 2:
-                    raise HTTPException(
-                        status_code=502,
-                        detail=f"可用贴吧不足 2 个（失败 {failed_forums} 个）",
-                    )
-
+        except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
+            raise _upstream_failure(exc) from exc
         if len(samples_by_forum) < 2:
             raise HTTPException(status_code=400, detail="至少需要 2 个贴吧")
         try:
@@ -847,7 +872,7 @@ def create_app(
                 )
             # json.dumps 对大报告是纯 CPU 同步操作，移出事件循环避免阻塞并发请求。
             payload = await asyncio.to_thread(
-                json.dumps, report.to_dict(), ensure_ascii=False, indent=2
+                json.dumps, report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False
             )
             return Response(
                 payload.encode("utf-8"),

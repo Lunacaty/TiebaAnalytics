@@ -21,6 +21,35 @@ _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _THINK_OPEN = re.compile(r"<think\b", re.IGNORECASE)
 
 
+def _unclosed_think_error(text: str) -> bool:
+    """True when the response is a truncated reasoning block (H-06 判定规则).
+
+    A think-block open tag that has no closing tag after it marks a truncated
+    chain of thought — unless the tag itself sits INSIDE an already complete
+    top-level JSON object (quoted Tieba prose), which must not be rejected.
+    """
+    decoder = json.JSONDecoder()
+    first_obj_start: int | None = None
+    index = text.find("{")
+    while index != -1:
+        try:
+            _, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            index = text.find("{", index + 1)
+            continue
+        first_obj_start = index
+        break
+    for match in _THINK_OPEN.finditer(text):
+        if re.search(r"</think\s*>", text[match.start():], flags=re.IGNORECASE):
+            continue  # 该开标签有闭合：完整推理块，交给清理分支
+        if first_obj_start is None or match.start() < first_obj_start:
+            # 开标签位于任何完整 JSON 对象之前且无闭合：整个响应是截断的
+            # 思维链，其中的草稿 JSON 不得当作答案。
+            return True
+        # 开标签落在完整对象内部（字符串字段引用贴吧原文）：引用，非截断。
+    return False
+
+
 def _strip_outer_fence(text: str) -> str:
     """Remove one enclosing ``` / ```json fence, keeping the body intact."""
     lines = text.splitlines()
@@ -49,29 +78,26 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     #    "</think>" 字样（讨论推理模型）并不会破坏它；若先做思考块清洗，从
     #    行首到该标签的合法 JSON 前半段会被整体截断。这里只做严格整段解析，
     #    不能用围栏/扫描回退，否则思考块里的示例 JSON 会被误当成答案。
-    try:
-        whole = json.loads(text.strip())
-    except json.JSONDecodeError:
-        whole = None
-    if isinstance(whole, dict):
-        return whole
+    stripped = text.strip()
+    # H-05/H-06: 对裸文本与一层围栏包裹的整段都先做严格解析——带围栏/前缀的
+    # 合法 JSON 引用 <think>/</think> 文本不应触发思考块清洗与未闭合判定。
+    for candidate in (stripped, _strip_outer_fence(stripped)):
+        try:
+            whole = json.loads(candidate)
+        except json.JSONDecodeError:
+            whole = None
+        if isinstance(whole, dict):
+            return whole
+
+    # M-10 截断判定先于任何 raw_decode 挖掘：开标签在首个完整对象之前且无
+    # 闭合 = 整个响应是截断的思维链，其中的草稿 JSON 不得当作答案；开标签
+    # 落在完整对象内部（字符串字段引用贴吧原文）= 引用，不拒绝。
+    if _unclosed_think_error(text):
+        raise ValueError("LLM 推理块未闭合（可能被 max_tokens 截断）")
 
     cleaned, explicit = re.subn(
         r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.DOTALL | re.IGNORECASE
     )
-    # A reasoning model truncated by max_tokens answers with an unterminated
-    # reasoning block; scanning that text would return the schema example from
-    # inside the chain of thought as if it were the final answer. After removing
-    # every complete block, a residual opening tag whose tail holds no closing
-    # tag means the chain of thought did not close (truncated tail, a nested
-    # tag, or a second truncated segment after a closed first one) — reject
-    # instead of mining draft JSON from it. The closing tag may legitimately sit
-    # inside the open tag's own [^>]* span (a deformed "</think\n>" that ends
-    # the open tag), so the check is "<think exists, no </think...> after it"
-    # rather than a plain residual-tag search.
-    for match in _THINK_OPEN.finditer(cleaned):
-        if not re.search(r"</think\s*>", cleaned[match.start():], flags=re.IGNORECASE):
-            raise ValueError("LLM 推理块未闭合（可能被 max_tokens 截断）")
     if explicit:
         # 显式思考块已整体移除；正文里残留的 "</think>" 属于内容，不能再截断。
         candidates = [cleaned]
@@ -81,15 +107,24 @@ def _extract_json_block(text: str) -> dict[str, Any]:
         # 文本作为回退候选，以免误伤正文里仅被"引用"的该标签。
         implicit = re.sub(r"^.*?</think\s*>", "", text, count=1, flags=re.DOTALL | re.IGNORECASE)
         candidates = [implicit, text] if implicit != text else [text]
-    for candidate in candidates:
-        obj = _parse_json_candidate(candidate)
+    for i, candidate in enumerate(candidates):
+        # H-05: 隐式清洗候选是截断残片，禁止退化到 raw_decode 抓取任意内层
+        # 子对象——那会把残缺的内层字典当作最终答案，且永远不会回退尝试
+        # 原始 text。仅允许严格整段/围栏解析。
+        # strict 仅作用于隐式残片候选（implicit）；显式清洗后的正文是完整
+        # 响应，保留 raw_decode 回退。
+        obj = _parse_json_candidate(candidate, strict=(not explicit and candidates[0] is not text and i == 0))
         if obj is not None:
             return obj
     raise ValueError("LLM 未返回合法 JSON 对象")
 
 
-def _parse_json_candidate(chunk: str) -> dict[str, Any] | None:
-    """Parse one candidate chunk; return the intended object or None."""
+def _parse_json_candidate(chunk: str, *, strict: bool = False) -> dict[str, Any] | None:
+    """Parse one candidate chunk; return the intended object or None.
+
+    strict 禁用末位的 raw_decode 线性扫描（用于截断残片候选，防止挖出
+    内层子对象冒充答案）。
+    """
     stripped = chunk.strip()
     # 1) 整体即合法 JSON（JSON Mode 下常态）：先于围栏解析，
     #    否则字符串字段里回显的 ```json 片段会劫持外层对象。
@@ -114,7 +149,26 @@ def _parse_json_candidate(chunk: str) -> dict[str, Any] | None:
         if isinstance(obj, dict):
             return obj
 
-    # 3) Last valid fenced block wins (models put the final answer at the end).
+    # 3) 围栏感知提取（M-13）：非语法感知的 findall 会被字符串字段内部的
+    #    围栏提前截断；这里按行首围栏定位块，从块内首个 { 直接 raw_decode
+    #    （天然感知字符串转义与引号嵌套），并校验解码结束紧跟闭合围栏。
+    #    多个合法块时取最后一个（模型把最终答案放在末尾）。
+    decoder = json.JSONDecoder()
+    fence_found: dict[str, Any] | None = None
+    for opening in re.finditer("(?m)^```(?:json)?[ \\t]*$", chunk, flags=re.IGNORECASE):
+        body_start = chunk.find("{", opening.end())
+        if body_start == -1:
+            continue
+        try:
+            obj, end = decoder.raw_decode(chunk, body_start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and re.match("\\s*```", chunk[end:]):
+            fence_found = obj
+    if fence_found is not None:
+        return fence_found
+
+    # 3b) Last valid fenced block wins (models put the final answer at the end).
     # re.IGNORECASE: models emit ```JSON too, and a missed fence falls through to
     # the raw scan below, which prefers a trailing {...} over the real answer.
     blocks = re.findall(r"```(?:json)?\s*(.*?)```", chunk, flags=re.DOTALL | re.IGNORECASE)
@@ -126,8 +180,10 @@ def _parse_json_candidate(chunk: str) -> dict[str, Any] | None:
         if isinstance(obj, dict):
             return obj
 
+    if strict:
+        return None
+
     # 4) Linear scan over raw text; return the last complete object.
-    decoder = json.JSONDecoder()
     index = chunk.find("{")
     last: dict[str, Any] | None = None
     while index != -1:

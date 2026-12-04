@@ -326,7 +326,7 @@ class _SoftErrPageClient:
     async def __aexit__(self, *args) -> None:
         return None
 
-    async def get_user_threads(self, user_key, id_, pn: int = 1):
+    async def get_user_threads(self, id_, pn: int = 1):
         if pn == 1:
             return SimpleNamespace(objs=[SimpleNamespace(tid=1)], err=None)
         return SimpleNamespace(objs=[], err=RuntimeError("该内容已被隐私保护"))

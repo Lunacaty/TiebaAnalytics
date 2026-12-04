@@ -96,7 +96,18 @@ def _safe_name(value: Any, default: str = "unknown") -> str:
     cleaned = "".join(ch if (ch.isalnum() or ch in "-_.() ") else "_" for ch in text)
     cleaned = cleaned.replace(" ", "_").strip("._")
     cleaned = cleaned.replace("..", "_")
-    return cleaned[:80] or default
+    # M-15: 按 UTF-8 字节预算截断而非字符数——中文 3 字节/字，80 个中文
+    # 字符拼上前后缀即超过 Linux NAME_MAX=255 字节，写盘触发 ENAMETOOLONG。
+    max_bytes = 180
+    out: list[str] = []
+    used = 0
+    for ch in cleaned:
+        size = len(ch.encode("utf-8"))
+        if used + size > max_bytes:
+            break
+        out.append(ch)
+        used += size
+    return ("".join(out) or default)
 
 
 def _print_rows(rows: list[dict[str, Any]], columns: list[tuple[str, str]], title: str) -> None:
@@ -375,7 +386,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--dims", default=0, type=click.IntRange(min=0), show_default=True, help="非降维时保留的维度数（0=按圈子规模自动：2×吧数）")
 @click.option("--min-share", default=0.02, type=click.FloatRange(0.0, 1.0), show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
 @click.option("--min-count", default=0, type=click.IntRange(min=0), show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
-@click.option("--centrifugality-k", default=3.0, type=click.FloatRange(min=0.0), show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
+@click.option("--centrifugality-k", default=3.0, type=click.FloatRange(0.0, 1000.0), show_default=True, help="离心度阈值 k（median + k*1.4826*MAD，上限与 REST API 一致为 1000）")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前数据的缓存有效期（小时）")
@@ -420,6 +431,9 @@ def family(
         raw_names = [center] + [x.strip() for x in forums.split(",") if x.strip()]
         seen_names: set[str] = set()
         names = [n for n in raw_names if not (n in seen_names or seen_names.add(n))]
+        # L-09: 成员吧数量上限与 REST API（forums <= 30）对齐。
+        if len(names) > 31:
+            raise click.ClickException(f"成员吧数量上限为 30（当前 {len(names) - 1} 个），与 REST API 一致")
         if len(names) < 2 and not discover_n:
             raise click.ClickException(
                 "至少需要 2 个贴吧（中心吧 + 成员吧），或用 --discover 自动发现"
@@ -831,7 +845,7 @@ def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bo
 
 @db_group.command("users")
 @click.option("--keyword", "-k", default="", help="按 user_key/用户名/昵称/签名模糊搜索")
-@click.option("--gender", default="", type=click.Choice(["", "male", "female", "unknown"]), help="male / female / unknown")
+@click.option("--gender", default="", type=click.Choice(["", "male", "female", "unknown", "m", "f"]), help="male/female/unknown（或简写 m/f，与 REST API 一致）")
 @click.option("--ip", default="", help="IP 属地模糊匹配")
 @click.option("--min-post", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True, help="最低发帖数")
 @click.option("--order", type=click.Choice(["fetched_at", "post_num", "fan_num", "age", "name"]), default="fetched_at", show_default=True)

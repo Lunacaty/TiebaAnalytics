@@ -105,7 +105,9 @@ def _validate_user_result(result: dict[str, Any]) -> None:
         ("evidence_forums",),
     )
     _require_string_list(result, "methodological_limitations", required=True)
-    _require_string_list(discourse, "evidence_quotes")
+    # L-04: evidence_quotes 是用户画像 schema 的必填键（prompts.py），漏传
+    # required=True 会让漏输出的响应静默通过、与离线基线结构不一致。
+    _require_string_list(discourse, "evidence_quotes", required=True)
     # The user-profile schema has no research_hypotheses field; requiring it here
     # rejected perfectly valid responses.
     score = result.get("confidence_score")
@@ -130,7 +132,7 @@ def _validate_forum_result(result: dict[str, Any]) -> None:
         ("representative_forums",),
     )
     _require_string_list(result, "methodological_caveats", required=True)
-    _require_string_list(result, "research_hypotheses")
+    _require_string_list(result, "research_hypotheses", required=True)
 
 
 class AIProfiler:
@@ -266,10 +268,17 @@ class AIProfiler:
         else:
             role = "低频互动/潜水签到型"
 
+        # L-05: 有效发言样本 < 3 时 burstiness 是哨兵值 0.0，不得解读为
+        # “近似随机泊松分布”。
+        samples_enough = sum(report.hourly_activity) >= 3
         burst_desc = (
             "高度阵发性（脉冲式集中上线）"
-            if report.burstiness > 0.3
-            else ("近似随机泊松分布" if report.burstiness > -0.2 else "高度规律周期型")
+            if samples_enough and report.burstiness > 0.3
+            else (
+                "近似随机泊松分布"
+                if samples_enough and report.burstiness > -0.2
+                else ("高度规律周期型" if samples_enough else "样本不足，无法评估阵发性与周期性")
+            )
         )
         # 先过滤非空再取前 3 条：最近 3 条为纯图帖时不应丢弃后续有效发言。
         quotes = [p.text[:80] for p in dataset.posts if p.text.strip()][:3]

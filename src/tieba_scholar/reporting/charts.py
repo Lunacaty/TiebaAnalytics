@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import math
 import os
 import threading
 
@@ -123,14 +124,25 @@ def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
     if not report.level_distribution:
         return ""
     levels = sorted(report.level_distribution.keys())
-    counts = [report.level_distribution[lv] for lv in levels]
+    counts = [float(report.level_distribution[lv]) for lv in levels]
+    # L-08: 反序列化或外部构造的对象可能缺失 mean 键、counts 可能含
+    # NaN/inf，直接下标访问会抛 KeyError/产生坏图。
+    counts = [c if math.isfinite(c) else 0.0 for c in counts]
+    mean = 0.0
+    if isinstance(report.target_level_stats, dict):
+        try:
+            mean = float(report.target_level_stats.get("mean", 0.0))
+        except (TypeError, ValueError):
+            mean = 0.0
+        if not math.isfinite(mean):
+            mean = 0.0
 
     fig = Figure(figsize=(7.6, 3.6))
     ax = fig.subplots()
     ax.bar([f"Lv.{lv}" for lv in levels], counts, color="#0D9488", alpha=0.88)
     ax.set_ylabel("Member Count", fontsize=9.5)
     ax.set_title(
-        f"Member Level Stratification (Gini={report.target_level_gini:.3f}, Mean={report.target_level_stats['mean']:.2f})",
+        f"Member Level Stratification (Gini={report.target_level_gini:.3f}, Mean={mean:.2f})",
         fontsize=10.5,
         fontweight="bold",
     )

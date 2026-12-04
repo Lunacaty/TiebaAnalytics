@@ -42,6 +42,9 @@ def shannon_entropy(counts: Sequence[float], base: float = 2.0) -> float:
     # 概率归一化对整体缩放不变，结果语义不受影响。
     arr = arr / arr.max()
     probs = arr / arr.sum()
+    # M-11: 跨度极大的输入在归一化后极小项下溢为 0.0，0*log(0)=NaN 会被
+    # max(0.0, NaN) 静默吞成 0.0；先把 0 概率项过滤掉再求熵。
+    probs = probs[probs > 0]
     return float(max(0.0, float(-np.sum(probs * (np.log(probs) / math.log(base))))))
 
 

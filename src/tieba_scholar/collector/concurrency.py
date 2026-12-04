@@ -13,6 +13,8 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, TypeVar
 
+from .gateway import _PermanentUpstreamError
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -41,6 +43,10 @@ async def run_bounded(
             try:
                 return index, await worker(item)
             except asyncio.CancelledError:
+                raise
+            except _PermanentUpstreamError:
+                # 永久上游错误必须穿透，否则论坛成分采集会把“无权访问/不存在”
+                # 误标成可重试的 None，最终留下 running 僵尸断点（H-02）。
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("bounded worker failed for item %r: %s", item, exc)

@@ -544,6 +544,32 @@ class ScholarDatabase:
             )
             if user_sig[0] != user_sig[1] or thread_sig[0] != thread_sig[1] or post_sig[0] != post_sig[1]:
                 self._rebuild_fts_conn(conn)
+            else:
+                # M-10: 等长文本漂移（如 nick_name "AAA" -> "BBB"）不会改变
+                # COUNT/SUM(LENGTH) 签名；逐行比对基表与 FTS 的实际内容。
+                drift = False
+                for sql in (
+                    "SELECT EXISTS(SELECT 1 FROM users u LEFT JOIN users_fts f ON f.rowid = u.rowid "
+                    "WHERE f.rowid IS NULL OR f.user_key != u.user_key "
+                    "OR COALESCE(f.nick_name,'') != COALESCE(u.nick_name,'') "
+                    "OR COALESCE(f.user_name,'') != COALESCE(u.user_name,'') "
+                    "OR COALESCE(f.sign,'') != COALESCE(u.sign,''))",
+                    "SELECT EXISTS(SELECT 1 FROM user_threads t LEFT JOIN user_threads_fts f ON f.rowid = t.rowid "
+                    "WHERE f.rowid IS NULL OR f.user_key != t.user_key OR f.tid != t.tid "
+                    "OR COALESCE(f.fname,'') != COALESCE(t.fname,'') "
+                    "OR COALESCE(f.title,'') != COALESCE(t.title,'') "
+                    "OR COALESCE(f.text,'') != COALESCE(t.text,''))",
+                    "SELECT EXISTS(SELECT 1 FROM user_posts p LEFT JOIN user_posts_fts f ON f.rowid = p.rowid "
+                    "WHERE f.rowid IS NULL OR f.user_key != p.user_key OR f.pid != p.pid "
+                    "OR COALESCE(f.fname,'') != COALESCE(p.fname,'') "
+                    "OR COALESCE(f.thread_title,'') != COALESCE(p.thread_title,'') "
+                    "OR COALESCE(f.text,'') != COALESCE(p.text,''))",
+                ):
+                    if conn.execute(sql).fetchone()[0]:
+                        drift = True
+                        break
+                if drift:
+                    self._rebuild_fts_conn(conn)
             conn.commit()
             return True
         except sqlite3.OperationalError as exc:
@@ -659,8 +685,8 @@ class ScholarDatabase:
             # 先读后写（_upsert_user_cur 内含 SELECT + 合并），锁库串行化，
             # 避免并发写同一旧身份键时的 TOCTOU 竞态。
             conn.execute("BEGIN IMMEDIATE")
-            self._upsert_user_cur(conn, profile)
-            self._fts_refresh_user(conn, profile.canonical_key)
+            ukey = self._upsert_user_cur(conn, profile)
+            self._fts_refresh_user(conn, ukey)
 
     #: Every table keyed by ``user_key`` that must follow a key upgrade.
     _USER_KEY_TABLES = (
@@ -751,6 +777,88 @@ class ScholarDatabase:
                         conn.execute(
                             f"DELETE FROM {fts_table} WHERE rowid IN ({placeholders})", ids
                         )
+            # H-04: 主键冲突时先把旧键的可合并指标并入目标行，再清理旧键残留，
+            # 避免 UPDATE OR IGNORE + DELETE 永久丢弃旧键下更高的等级/经验/正文。
+            conn.execute(
+                """
+                INSERT INTO user_follow_forums (user_key, fname, fid, level, exp, source)
+                SELECT ?, fname, fid, level, exp, source FROM user_follow_forums WHERE user_key = ?
+                ON CONFLICT(user_key, fname) DO UPDATE SET
+                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                    level = MAX(user_follow_forums.level, excluded.level),
+                    exp = MAX(user_follow_forums.exp, excluded.exp),
+                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
+                """,
+                (key, old),
+            )
+            conn.execute(
+                """
+                INSERT INTO snapshot_member_follows (snapshot_id, user_key, fname, fid, level, exp, source)
+                SELECT snapshot_id, ?, fname, fid, level, exp, source FROM snapshot_member_follows WHERE user_key = ?
+                ON CONFLICT(snapshot_id, user_key, fname) DO UPDATE SET
+                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE snapshot_member_follows.fid END,
+                    level = MAX(snapshot_member_follows.level, excluded.level),
+                    exp = MAX(snapshot_member_follows.exp, excluded.exp),
+                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE snapshot_member_follows.source END
+                """,
+                (key, old),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_threads (user_key, tid, pid, fid, fname, title, text,
+                    view_num, reply_num, share_num, agree, disagree,
+                    image_count, emoji_count, at_count, create_time)
+                SELECT ?, tid, pid, fid, fname, title, text,
+                    view_num, reply_num, share_num, agree, disagree,
+                    image_count, emoji_count, at_count, create_time FROM user_threads WHERE user_key = ?
+                ON CONFLICT(user_key, tid) DO UPDATE SET
+                    pid = excluded.pid,
+                    fid = excluded.fid,
+                    fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_threads.fname END,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE user_threads.title END,
+                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_threads.text END,
+                    view_num = MAX(user_threads.view_num, excluded.view_num),
+                    reply_num = MAX(user_threads.reply_num, excluded.reply_num),
+                    share_num = MAX(user_threads.share_num, excluded.share_num),
+                    agree = MAX(user_threads.agree, excluded.agree),
+                    disagree = MAX(user_threads.disagree, excluded.disagree),
+                    image_count = MAX(user_threads.image_count, excluded.image_count),
+                    emoji_count = MAX(user_threads.emoji_count, excluded.emoji_count),
+                    at_count = MAX(user_threads.at_count, excluded.at_count),
+                    create_time = CASE WHEN excluded.create_time > 0 THEN excluded.create_time ELSE user_threads.create_time END
+                """,
+                (key, old),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_posts (user_key, pid, tid, fid, fname, thread_title, text,
+                    is_comment, image_count, at_count, create_time)
+                SELECT ?, pid, tid, fid, fname, thread_title, text,
+                    is_comment, image_count, at_count, create_time FROM user_posts WHERE user_key = ?
+                ON CONFLICT(user_key, pid) DO UPDATE SET
+                    tid = excluded.tid,
+                    fid = excluded.fid,
+                    fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_posts.fname END,
+                    thread_title = CASE WHEN excluded.thread_title != '' THEN excluded.thread_title ELSE user_posts.thread_title END,
+                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_posts.text END,
+                    is_comment = MAX(user_posts.is_comment, excluded.is_comment),
+                    image_count = MAX(user_posts.image_count, excluded.image_count),
+                    at_count = MAX(user_posts.at_count, excluded.at_count),
+                    create_time = CASE WHEN excluded.create_time > 0 THEN excluded.create_time ELSE user_posts.create_time END
+                """,
+                (key, old),
+            )
+            conn.execute(
+                """
+                INSERT INTO snapshot_members (snapshot_id, user_key, target_forum_level, privacy_hidden, weight)
+                SELECT snapshot_id, ?, target_forum_level, privacy_hidden, weight FROM snapshot_members WHERE user_key = ?
+                ON CONFLICT(snapshot_id, user_key) DO UPDATE SET
+                    target_forum_level = MAX(snapshot_members.target_forum_level, excluded.target_forum_level),
+                    privacy_hidden = MAX(snapshot_members.privacy_hidden, excluded.privacy_hidden),
+                    weight = MAX(snapshot_members.weight, excluded.weight)
+                """,
+                (key, old),
+            )
             for table in self._USER_KEY_TABLES:
                 conn.execute(
                     f"UPDATE OR IGNORE {table} SET user_key = ? WHERE user_key = ?", (key, old)
@@ -769,11 +877,24 @@ class ScholarDatabase:
                 (key, old),
             )
 
-    def _upsert_user_cur(self, conn: sqlite3.Connection, p: UserProfile) -> None:
+    def _upsert_user_cur(self, conn: sqlite3.Connection, p: UserProfile) -> str:
         # A user first stored without a portrait lands under "uid:<id>"; once the
         # portrait is known the canonical key changes and ON CONFLICT(user_key)
         # no longer matches, leaving a second row for the same person. Fold the
         # legacy rows in first so one user is always one row.
+        # H-03（反向身份冲突）：已以强键入库的用户，后续入口可能只携带弱身份
+        # （portrait 为空）再次写入，canonical_key 会落在 uid:/un: 上，与已有
+        # 强键行不命中 ON CONFLICT(user_key)，users 表分裂为多行。先按
+        # user_id / user_name 反查已存在的强键行并复用其 portrait。
+        if not p.portrait:
+            row = conn.execute(
+                "SELECT * FROM users WHERE portrait != '' AND ("
+                "(? > 0 AND user_id = ?) OR (? != '' AND user_name = ?)) "
+                "ORDER BY fetched_at DESC LIMIT 1",
+                (p.user_id, p.user_id, p.user_name, p.user_name),
+            ).fetchone()
+            if row is not None:
+                p = self._merge_user_fields(p, row)
         legacy_keys = self._legacy_user_keys(conn, p)
         for old in legacy_keys:
             row = conn.execute("SELECT * FROM users WHERE user_key = ?", (old,)).fetchone()
@@ -801,7 +922,7 @@ class ScholarDatabase:
                 fan_num = MAX(users.fan_num, excluded.fan_num),
                 follow_num = MAX(users.follow_num, excluded.follow_num),
                 forum_num = MAX(users.forum_num, excluded.forum_num),
-                follow_forums_hidden = CASE WHEN ? THEN excluded.follow_forums_hidden ELSE users.follow_forums_hidden END,
+                follow_forums_hidden = CASE WHEN ? THEN excluded.follow_forums_hidden ELSE MAX(users.follow_forums_hidden, excluded.follow_forums_hidden) END,
                 is_vip = MAX(users.is_vip, excluded.is_vip),
                 fetched_at = MAX(users.fetched_at, excluded.fetched_at)
             """,
@@ -832,6 +953,8 @@ class ScholarDatabase:
             # The moved thread/post rows still carry the old key in the UNINDEXED
             # FTS column, which is what `db search` reports back.
             self._fts_refresh_contents(conn, p.canonical_key)
+        # 调用方的子表写入与 FTS 刷新必须使用最终解析出的 user_key（H-03）。
+        return p.canonical_key
 
     def save_forum_snapshot(
         self,
@@ -1021,8 +1144,7 @@ class ScholarDatabase:
     def save_user_dataset(self, dataset: UserDataset) -> None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._upsert_user_cur(conn, dataset.profile)
-            ukey = dataset.profile.canonical_key
+            ukey = self._upsert_user_cur(conn, dataset.profile)
             self._fts_refresh_user(conn, ukey)
             for ff in dataset.followed_forums:
                 conn.execute(
@@ -1049,18 +1171,18 @@ class ScholarDatabase:
                     ON CONFLICT(user_key, tid) DO UPDATE SET
                         pid = excluded.pid,
                         fid = excluded.fid,
-                        fname = excluded.fname,
-                        title = excluded.title,
-                        text = excluded.text,
-                        view_num = excluded.view_num,
-                        reply_num = excluded.reply_num,
-                        share_num = excluded.share_num,
-                        agree = excluded.agree,
-                        disagree = excluded.disagree,
-                        image_count = excluded.image_count,
-                        emoji_count = excluded.emoji_count,
-                        at_count = excluded.at_count,
-                        create_time = excluded.create_time
+                        fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_threads.fname END,
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE user_threads.title END,
+                        text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_threads.text END,
+                        view_num = MAX(user_threads.view_num, excluded.view_num),
+                        reply_num = MAX(user_threads.reply_num, excluded.reply_num),
+                        share_num = MAX(user_threads.share_num, excluded.share_num),
+                        agree = MAX(user_threads.agree, excluded.agree),
+                        disagree = MAX(user_threads.disagree, excluded.disagree),
+                        image_count = MAX(user_threads.image_count, excluded.image_count),
+                        emoji_count = MAX(user_threads.emoji_count, excluded.emoji_count),
+                        at_count = MAX(user_threads.at_count, excluded.at_count),
+                        create_time = CASE WHEN excluded.create_time > 0 THEN excluded.create_time ELSE user_threads.create_time END
                     """,
                     (
                         ukey,
@@ -1091,13 +1213,13 @@ class ScholarDatabase:
                     ON CONFLICT(user_key, pid) DO UPDATE SET
                         tid = excluded.tid,
                         fid = excluded.fid,
-                        fname = excluded.fname,
-                        thread_title = excluded.thread_title,
-                        text = excluded.text,
-                        is_comment = excluded.is_comment,
-                        image_count = excluded.image_count,
-                        at_count = excluded.at_count,
-                        create_time = excluded.create_time
+                        fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_posts.fname END,
+                        thread_title = CASE WHEN excluded.thread_title != '' THEN excluded.thread_title ELSE user_posts.thread_title END,
+                        text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_posts.text END,
+                        is_comment = MAX(user_posts.is_comment, excluded.is_comment),
+                        image_count = MAX(user_posts.image_count, excluded.image_count),
+                        at_count = MAX(user_posts.at_count, excluded.at_count),
+                        create_time = CASE WHEN excluded.create_time > 0 THEN excluded.create_time ELSE user_posts.create_time END
                     """,
                     (
                         ukey,
@@ -1114,6 +1236,14 @@ class ScholarDatabase:
                     ),
                 )
             for rel in (*dataset.followings, *dataset.followers):
+                if rel.target_portrait and rel.target_user_id > 0:
+                    # M-07: 同一对象此前以弱形态(portrait='', uid)入库时，升级
+                    # 写入前先清理旧行，否则复合主键允许两行并存、关系边重复计数。
+                    conn.execute(
+                        "DELETE FROM user_relations WHERE user_key = ? AND relation_type = ? "
+                        "AND target_portrait = '' AND target_user_id = ?",
+                        (ukey, rel.relation_type, rel.target_user_id),
+                    )
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO user_relations (
@@ -1387,8 +1517,7 @@ class ScholarDatabase:
     ) -> None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._upsert_user_cur(conn, profile)
-            ukey = profile.canonical_key
+            ukey = self._upsert_user_cur(conn, profile)
             self._fts_refresh_user(conn, ukey)
             for ff in followed_forums:
                 conn.execute(
@@ -2314,6 +2443,9 @@ class ScholarDatabase:
                 (utc_now_iso(), run_key),
             )
             conn.execute("DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,))
+            # M-06: 与 start_run / clear_run 对齐，完结时清理 member_history 的
+            # partial:{run_key} 分期缓存，否则大体积分期 JSON 永久滞留。
+            conn.execute("DELETE FROM collection_cache WHERE cache_key = ?", (f"partial:{run_key}",))
 
     def clear_run(self, run_key: str) -> None:
         with self._connect() as conn:
@@ -2463,7 +2595,15 @@ class ScholarDatabase:
                 ).fetchone()
                 if snap_meta is None:
                     continue
-                scoped = bool(snap_meta["scoped_follows"])
+                # L-01: level_to_valid 允许 NULL，直接 int() 会抛 TypeError 并
+                # 回滚整个删人事务；scoped 判定需兼容旧库标志位为 0 但
+                # snapshot_member_follows 已有数据的情况（与 load_forum_snapshot
+                # 的 has_scoped 判定保持一致）。
+                ltv = snap_meta["level_to_valid"] if snap_meta["level_to_valid"] is not None else 1
+                scoped = bool(snap_meta["scoped_follows"]) or conn.execute(
+                    "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1",
+                    (sid,),
+                ).fetchone() is not None
                 follow_table = "snapshot_member_follows" if scoped else "user_follow_forums"
                 scope_clause = "AND f.snapshot_id = sm.snapshot_id" if scoped else ""
                 valid_sql = (
@@ -2473,7 +2613,7 @@ class ScholarDatabase:
                     f"AND f.fname != ? AND f.level >= ? {scope_clause})"
                 )
                 valid = conn.execute(
-                    valid_sql, (sid, snap_meta["forum_name"], int(snap_meta["level_to_valid"]))
+                    valid_sql, (sid, snap_meta["forum_name"], int(ltv))
                 ).fetchone()[0]
                 conn.execute(
                     "UPDATE forum_snapshots SET "

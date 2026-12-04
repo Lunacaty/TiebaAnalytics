@@ -371,20 +371,26 @@ class TestCliValidation(unittest.TestCase):
         return CliRunner().invoke(cli_main, ["--db", self.db, *args])
 
     def test_non_finite_floats_are_rejected(self) -> None:
-        # -inf is already caught by FloatRange; nan/inf are not, hence the explicit check.
-        for value in ("nan", "inf"):
-            res = self._invoke(
-                "family", "显卡", "--forums", "图拉丁", "--centrifugality-k", value
-            )
-            self.assertNotEqual(res.exit_code, 0, value)
-            self.assertIn("有限数值", res.output)
+        # 第十一轮审计 M-14：--centrifugality-k 加了 0..1000 上界——inf 会被
+        # FloatRange 直接拒绝（range 错误消息）；nan 的比较恒为 False 会穿过
+        # Range，由 analyze_affinity 的有限值校验拒绝（消息含“有限数值”）。
+        res = self._invoke(
+            "family", "显卡", "--forums", "图拉丁", "--centrifugality-k", "inf"
+        )
+        self.assertNotEqual(res.exit_code, 0)
+        self.assertIn("not in the range", res.output)
+        res = self._invoke(
+            "family", "显卡", "--forums", "图拉丁", "--centrifugality-k", "nan"
+        )
+        self.assertNotEqual(res.exit_code, 0)
+        self.assertIn("有限数值", res.output)
 
-            res = self._invoke(
-                "activity", "显卡", "--start", "2023-01-01", "--end", "2023-02-01",
-                "--activity-window-hours", value,
-            )
-            self.assertNotEqual(res.exit_code, 0, value)
-            self.assertIn("有限数值", res.output)
+        res = self._invoke(
+            "activity", "显卡", "--start", "2023-01-01", "--end", "2023-02-01",
+            "--activity-window-hours", "nan",
+        )
+        self.assertNotEqual(res.exit_code, 0)
+        self.assertIn("有限数值", res.output)
 
     def test_blank_positional_arguments_are_rejected(self) -> None:
         for args in (

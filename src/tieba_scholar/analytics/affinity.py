@@ -559,8 +559,16 @@ def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRo
         return [CentralityRow(forum=labels[i], weighted_degree=0.0, eigenvector=0.0) for i in range(n)]
 
     try:
-        _, eigvecs = np.linalg.eigh(weights)
-        vec = np.abs(eigvecs[:, -1])
+        eigvals, eigvecs = np.linalg.eigh(weights)
+        top = float(eigvals[-1])
+        # M-12: 不连通的同谱分量（最大特征值重根）会让末列特征向量只落在
+        # 单个分量上，同构分量被失真为 1.0 vs 0.0；对重根特征空间内各列
+        # 取模长合成，得到与分量归属无关的中心度。
+        mask = eigvals >= top - 1e-9 * max(1.0, abs(top))
+        if int(mask.sum()) > 1:
+            vec = np.linalg.norm(np.abs(eigvecs[:, mask]), axis=1)
+        else:
+            vec = np.abs(eigvecs[:, -1])
     except np.linalg.LinAlgError:  # pragma: no cover - defensive
         vec = degree.astype(float)
     vmax = float(vec.max()) if vec.size else 0.0

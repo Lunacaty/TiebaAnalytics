@@ -206,8 +206,11 @@ Authorization: Bearer <token>
 | GET | `/api/v1/archive/events` | `forum`、`user_key`、`start_ts`、`end_ts` |
 | GET | `/api/v1/archive/search` | `kind=users\|threads\|posts`、`q` |
 
-`order`：`fetched_at` | `post_num` | `fan_num` | `age` | `name`。
-列表类接口统一返回 `{"total": N, "items": [...]}`。
+`order`：`fetched_at` | `post_num` | `fan_num` | `age` | `name`；`gender`：`male` | `female` | `unknown`（兼容简写 `m` / `f`）。
+
+列表类接口的响应结构并非完全统一：`GET /api/v1/archive/*` 返回 `{"total": N, "items": [...]}`；
+`GET /api/v1/snapshots` 直接返回快照数组 `[...]`；`GET /api/v1/maintenance/runs` 与 `/maintenance/cache`
+返回无 `total` 的 `{"items": [...]}`。以实际响应为准。
 
 全文检索走 FTS5 trigram（中文可子串匹配），关键词不足 3 字时自动回落 `LIKE`。
 

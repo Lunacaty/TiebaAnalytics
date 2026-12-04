@@ -38,19 +38,25 @@ def load_dotenv(dotenv_path: str | Path = ".env") -> None:
         if value and value[0] in ("'", '"'):
             quote = value[0]
             body = value[1:]
-            decoded: list[str] = []
-            index = 0
-            while index < len(body):
-                char = body[index]
-                if char == "\\" and index + 1 < len(body) and body[index + 1] in ("\\", quote):
-                    decoded.append(body[index + 1])
-                    index += 2
-                    continue
-                if char == quote:
-                    break
-                decoded.append(char)
-                index += 1
-            value = "".join(decoded)
+            if quote == "'":
+                # M-09: 单引号是字面量语义（POSIX shell 约定），不处理反斜杠
+                # 转义——否则 Windows 路径 'C:\\Users\\foo' 会被静默改写。
+                end = body.find("'")
+                value = body if end == -1 else body[:end]
+            else:
+                decoded: list[str] = []
+                index = 0
+                while index < len(body):
+                    char = body[index]
+                    if char == "\\" and index + 1 < len(body) and body[index + 1] in ("\\", quote):
+                        decoded.append(body[index + 1])
+                        index += 2
+                        continue
+                    if char == quote:
+                        break
+                    decoded.append(char)
+                    index += 1
+                value = "".join(decoded)
         else:
             # Inline comment only for unquoted values.
             for marker in (" #", "\t#"):
@@ -74,10 +80,13 @@ def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: in
         value = int(raw)
     except (TypeError, ValueError):
         value = default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
+    # M-08: 越界（而非仅 NaN/垃圾值）一律回退默认值，与 .env.example 的
+    # “越界回退默认”契约及 LLMConfig 行为一致；截断会让 TIEBA_REQUEST_TIMEOUT=0
+    # 变成 1.0 秒、TIEBA_RATE_LIMIT_PER_SEC=0 变成 0.1（10 请求/秒）。
+    if minimum is not None and value < minimum:
+        return default
+    if maximum is not None and value > maximum:
+        return default
     return value
 
 
@@ -89,21 +98,21 @@ def _env_float(name: str, default: float, *, minimum: float | None = None) -> fl
         value = default
     if not math.isfinite(value):
         value = default
-    if minimum is not None:
-        value = max(minimum, value)
+    if minimum is not None and value < minimum:
+        return default
     return value
 
 
 def _finite_float(value: Any, default: float, *, minimum: float | None = None) -> float:
-    """Coerce a value to a finite float, falling back on NaN/inf/garbage."""
+    """Coerce a value to a finite float, falling back on NaN/inf/garbage/out-of-range."""
     try:
         parsed = float(value)
     except (TypeError, ValueError):
         parsed = default
     if not math.isfinite(parsed):
         parsed = default
-    if minimum is not None:
-        parsed = max(minimum, parsed)
+    if minimum is not None and parsed < minimum:
+        parsed = default
     return parsed
 
 
@@ -112,8 +121,8 @@ def _finite_int(value: Any, default: int, *, minimum: int | None = None) -> int:
         parsed = int(value)
     except (TypeError, ValueError, OverflowError):
         parsed = default
-    if minimum is not None:
-        parsed = max(minimum, parsed)
+    if minimum is not None and parsed < minimum:
+        parsed = default
     return parsed
 
 
@@ -181,7 +190,8 @@ class LLMConfig:
             temperature = float(self.temperature)
         except (TypeError, ValueError):
             temperature = 0.2
-        if not math.isfinite(temperature) or temperature < 0:
+        if not math.isfinite(temperature) or temperature < 0 or temperature > 2.0:
+            # L-03: OpenAI/Gemini 的 temperature 合法上限为 2.0，越界回退默认。
             temperature = 0.2
         self.temperature = temperature
         try:

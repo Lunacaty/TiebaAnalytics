@@ -14,7 +14,7 @@ from ..models import (
     UserRelationRecord,
     UserThreadRecord,
 )
-from .gateway import TiebaGateway
+from .gateway import TiebaGateway, _PermanentUpstreamError
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,17 @@ def _extract_profile(uinfo: Any, fallback_id: str | int = "") -> UserProfile:
         forum_num=int(getattr(uinfo, "forum_num", 0) or 0),
         is_vip=bool(getattr(uinfo, "is_vip", False)),
     )
+
+
+def _reraise_permanent(exc: BaseException) -> None:
+    """永久性上游错误与调用方语义错误直接穿透（H-02）。
+
+    吞掉 _PermanentUpstreamError 并包装成“瞬态网络错误”会让
+    CollectionService._mark_interrupted 把永久失败标成 running 僵尸断点，
+    后续非 restart 请求将永久跳过历史缓存。
+    """
+    if isinstance(exc, (_PermanentUpstreamError, ValueError, TypeError)):
+        raise exc
 
 
 class UserCollector:
@@ -108,6 +119,12 @@ class UserCollector:
                 logger.debug("tieba_uid2user_info failed for %s: %s", identifier, exc)
                 network_errors.append(exc)
         if not profile.has_identity and network_errors:
+            permanent = next(
+                (e for e in network_errors if isinstance(e, (_PermanentUpstreamError, ValueError, TypeError))),
+                None,
+            )
+            if permanent is not None:
+                raise permanent
             raise RuntimeError(f"用户身份解析失败（瞬态网络错误）: {identifier!r}") from network_errors[-1]
         return profile
 
@@ -165,6 +182,7 @@ class UserCollector:
             except Exception as exc:  # noqa: BLE001
                 # A transient network/timeout error must NOT be recorded as privacy-hidden.
                 logger.warning("get_follow_forums failed for %s pn=%d: %s", id_arg, pn, exc)
+                _reraise_permanent(exc)
                 network_error = exc
                 break
 
@@ -274,6 +292,7 @@ class UserCollector:
                     break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_threads failed for %s pn=%d: %s", id_arg, pn, exc)
+                _reraise_permanent(exc)
                 raise RuntimeError(f"主题帖抓取失败（瞬态网络错误）: {id_arg}") from exc
         return sorted(threads.values(), key=lambda x: x.create_time, reverse=True)
 
@@ -361,6 +380,7 @@ class UserCollector:
                     break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_posts failed for %s pn=%d: %s", id_arg, pn, exc)
+                _reraise_permanent(exc)
                 raise RuntimeError(f"回复抓取失败（瞬态网络错误）: {id_arg}") from exc
         return sorted(posts.values(), key=lambda x: x.create_time, reverse=True)
 
@@ -424,6 +444,7 @@ class UserCollector:
                         break
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("%s failed for %s pn=%d: %s", method_name, id_arg, pn, exc)
+                    _reraise_permanent(exc)
                     raise RuntimeError(f"{method_name} 抓取失败（瞬态网络错误）: {id_arg}") from exc
 
         return followings, followers

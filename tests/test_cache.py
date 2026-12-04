@@ -204,11 +204,12 @@ class TestMemberHistoryResume(unittest.TestCase):
                     )
 
             ds = asyncio.run(_resume())
-            # The remaining batches all succeeded, but the first one did not:
-            # the result stays incomplete and must not reach the long-term cache.
-            self.assertTrue(ds.truncated)
-            self.assertIsNone(db.get_cache(key))
-            self.assertIn("未写入长期缓存", ds.note)
+            # C-01 修复：断点续采重跑失败的批次（本轮已全部成功）后必须完结
+            # 并写入长期缓存——truncated 不再从历史游标粘滞，否则任务永远
+            # 卡在 running 且每次续采都白拉全量成员页。
+            self.assertFalse(ds.truncated)
+            self.assertIsNotNone(db.get_cache(key))
+            self.assertEqual(db.get_run(f"run:{key}")["status"], "done")
 
     def test_page_capped_run_is_cached(self) -> None:
         """BUG-10: a max_pages cut-off is normal coverage, so caching is allowed."""

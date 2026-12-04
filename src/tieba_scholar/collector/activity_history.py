@@ -788,8 +788,9 @@ class ForumActivityHistoryCollector:
                 break
             pn += 1
 
-        if done_threads >= max_threads:
-            truncated = True  # thread budget exhausted (e.g. resumed after last page)
+        # M-01: 预算恰好用满（done_threads == max_threads）不算截断——循环内
+        # 只有在准备处理第 max_threads+1 个线程时才置位 truncated 并随游标
+        # 持久化，这里的旧置位会把“刚好完整扫完”误标为不完整。
         if not stopped_by_time and last_page < total_page:
             truncated = True  # stopped by page budget before reaching the window floor
         if reply_failures:
@@ -925,11 +926,22 @@ class ForumActivityHistoryCollector:
                 # weights computed from still-uid-keyed events resolve to it.
                 for alias in aliases:
                     self._identity.setdefault(alias, canonical)
-                    if alias != canonical:
-                        remap.setdefault(alias, s.profile)
+                    if alias == canonical:
+                        continue
+                    # 强键守卫（H-01）：alias 比本样本键更强、或已有更强的解析
+                    # 结果时，不得把 alias 降级映射回弱键续采样本。
+                    if self._key_rank(alias) < self._key_rank(canonical):
+                        continue
+                    resolved = self._resolve_identity(alias)
+                    if resolved and self._key_rank(resolved) < self._key_rank(canonical):
+                        continue
+                    remap.setdefault(alias, s.profile)
                 self._identity.setdefault(canonical, canonical)
             entries = sorted(
-                (e for e in stores[i].values() if e["user_key"] not in existing_keys),
+                (
+                    e for e in stores[i].values()
+                    if not (set(self._identity_keys(e)) & existing_keys)
+                ),
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
             )
             cap = int(max_users_per_period)
@@ -989,13 +1001,20 @@ class ForumActivityHistoryCollector:
         # uid:100 still has no target, and SQLite later moves un:alice into the
         # just-emptied uid:100 bucket instead of onto the final portrait.
         for old, profile in remap.items():
-            self._identity[old] = profile.canonical_key
+            target = profile.canonical_key
+            # 强键守卫（H-01）：别名已有更强（rank 更小）的解析结果时不覆盖，
+            # 防止弱键续采样本把 uid:/un: 降级拉回弱键。
+            current = self._resolve_identity(old)
+            if not current or self._key_rank(target) <= self._key_rank(current):
+                self._identity[old] = target
             for alias in self._identity_keys({
                 "portrait": profile.portrait,
                 "user_id": profile.user_id,
                 "user_name": profile.user_name,
             }):
-                self._identity[alias] = profile.canonical_key
+                cur = self._resolve_identity(alias)
+                if not cur or self._key_rank(target) <= self._key_rank(cur):
+                    self._identity[alias] = target
         # Folded aliases (uid: -> portrait) must be written back even when the
         # profile happened to resolve without an extra remap entry. Targets are
         # normalized to the *final* canonical key and profile-backed entries are

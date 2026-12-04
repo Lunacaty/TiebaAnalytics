@@ -155,11 +155,16 @@ class CollectionService:
         return await asyncio.to_thread(fn, *args, **kwargs)
 
     def _mark_interrupted(self, run_key: str, exc: BaseException) -> None:
-        if isinstance(exc, (ValueError, TypeError, _PermanentUpstreamError)):
-            # 永久性上游错误（如“吧不存在”）重试也不会成功，不应残留
-            # running 断点阻断历史缓存回退。
-            self.db.update_run(run_key, stage="failed", status="failed")
-        elif isinstance(exc, asyncio.CancelledError):
+        # 永久性上游错误（如“吧不存在”）重试也不会成功，不应残留
+        # running 断点阻断历史缓存回退。UserCollector 会把上游错误包装成
+        # RuntimeError（瞬态网络错误），因此沿 __cause__ 链回溯识别。
+        cursor_exc: BaseException | None = exc
+        while cursor_exc is not None:
+            if isinstance(cursor_exc, (ValueError, TypeError, _PermanentUpstreamError)):
+                self.db.update_run(run_key, stage="failed", status="failed")
+                return
+            cursor_exc = cursor_exc.__cause__
+        if isinstance(exc, asyncio.CancelledError):
             self.db.update_run(run_key, stage="cancelled", status="running")
         else:
             self.db.update_run(run_key, stage="interrupted", status="running")
@@ -425,27 +430,24 @@ class CollectionService:
         }, cursor={"done_cohorts": len(existing_cohorts), "bounds": bounds or [],
                   "failed_cohorts": sorted(retry_cohorts)})
 
-        collected: list[CohortData] = []
+        # 按批次索引对齐的合并列表：重跑批次原位替换（C-02），新批次追加。
+        # 旧实现无条件 append，使续采中断后的断点缓存出现批次重复、计数漂移，
+        # 并让 resume_from 越过尚未采集的后续批次（永久跳批）。
+        merged_cohorts: list[CohortData] = list(existing_cohorts)
         current_bounds: list[tuple[int, int]] = list(bounds or [])
         current_total: int = int(saved_cursor.get("total", 0) or 0)
-        initial_truncated = bool(saved_cursor.get("truncated"))
-        partial_truncated = initial_truncated or any(
-            c.sampled == 0 and c.member_count > 0 for c in existing_cohorts
-        )
 
         def _on_bounds(new_bounds: list[tuple[int, int]], total: int, page_failed: int = 0) -> None:
-            nonlocal current_bounds, current_total, partial_truncated
+            nonlocal current_bounds, current_total
             current_bounds = list(new_bounds)
             current_total = int(total)
-            if page_failed > 0:
-                partial_truncated = True
             self.db.update_run(
                 run_key, stage="cohort",
                 cursor={
-                    "done_cohorts": len(existing_cohorts) + len(collected),
+                    "done_cohorts": len(merged_cohorts),
                     "bounds": [[s, e] for s, e in current_bounds],
                     "total": current_total,
-                    "truncated": partial_truncated,
+                    "truncated": _incomplete_now(),
                     "failed_cohorts": sorted(retry_cohorts),
                 },
             )
@@ -456,11 +458,14 @@ class CollectionService:
                     return i
             return -1
 
+        def _incomplete_now() -> bool:
+            """基于当前合并结果判定是否仍不完整（C-01：不做历史粘滞）。"""
+            return bool(
+                retry_cohorts
+                or any(c.sampled == 0 and c.member_count > 0 for c in merged_cohorts)
+            )
+
         def _on_cohort(cohort: CohortData, failed: int = 0) -> None:
-            nonlocal partial_truncated
-            collected.append(cohort)
-            if failed > 0 or (cohort.sampled == 0 and cohort.member_count > 0):
-                partial_truncated = True
             # 按批次记录失败标记：成员抓取失败（failed > 0）的批次续采时重跑，
             # 成功后清除；成员列表缩水（sampled == 0）属正常截断，不重跑。
             idx = _cohort_index(cohort)
@@ -469,10 +474,14 @@ class CollectionService:
                     retry_cohorts.add(idx)
                 else:
                     retry_cohorts.discard(idx)
+            if 0 <= idx < len(merged_cohorts):
+                merged_cohorts[idx] = cohort
+            else:
+                merged_cohorts.append(cohort)
             partial_ds = ForumHistoryDataset(
                 forum_name=forum_name, total_pages=0, total_members_listed=0,
-                truncated=partial_truncated, max_pages=max_pages,
-                cohorts=existing_cohorts + collected,
+                truncated=_incomplete_now(), max_pages=max_pages,
+                cohorts=list(merged_cohorts),
             )
             self.db.put_cache(
                 partial_key, "member_history_partial", {"run": run_key},
@@ -481,10 +490,10 @@ class CollectionService:
             self.db.update_run(
                 run_key, stage="cohort",
                 cursor={
-                    "done_cohorts": len(existing_cohorts) + len(collected),
+                    "done_cohorts": len(merged_cohorts),
                     "bounds": [[s, e] for s, e in current_bounds],
                     "total": current_total,
-                    "truncated": partial_truncated,
+                    "truncated": _incomplete_now(),
                     "failed_cohorts": sorted(retry_cohorts),
                 },
             )
@@ -522,7 +531,14 @@ class CollectionService:
         # caching; ``page_capped`` only reports the coverage range (a normal
         # max_pages or Baidu 500-page cut-off) and must not block the cache,
         # otherwise every forum above ~12,000 members re-crawls forever.
-        incomplete = bool(dataset.truncated or initial_truncated or partial_truncated)
+        # C-01：历史游标里的 truncated 不再粘滞——续采后的成员页是本轮全量
+        # 重新抓取的，其失败由本轮 dataset.truncated 覆盖；剩余失败批次由
+        # retry_cohorts 表达；缩水批次按最终合并结果重算。
+        incomplete = bool(
+            dataset.truncated
+            or retry_cohorts
+            or any(c.sampled == 0 and c.member_count > 0 for c in dataset.cohorts)
+        )
         dataset.truncated = incomplete
         if not incomplete:
             await self._off_loop(
@@ -842,5 +858,11 @@ class CollectionService:
             dataset.note += " 传入时间段不连续，未登记为连续覆盖区间（下次查询将重新抓取）。"
         if end_ts > now:
             dataset.note += " 请求区间包含未来时间，覆盖范围仅登记到当前时刻。"
-        self.db.finish_run(run_key)
+        # M-02: 预算截断（线程/页预算）属正常覆盖范围，正常完结；由瞬态抓取
+        # 失败导致的 truncated 不登记覆盖区间，此时保留断点以便下次续采补齐，
+        # 否则结果既无缓存又无断点，下次必须从第 1 页重跑。
+        if dataset.truncated and "抓取失败" in dataset.note:
+            self.db.update_run(run_key, stage="interrupted", status="running")
+        else:
+            self.db.finish_run(run_key)
         return dataset

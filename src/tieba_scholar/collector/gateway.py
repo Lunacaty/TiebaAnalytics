@@ -76,12 +76,18 @@ class TiebaGateway:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._client is not None:
-            if hasattr(self._client, "__aexit__"):
-                await self._client.__aexit__(exc_type, exc, tb)
-            elif hasattr(self._client, "close"):
-                await self._client.close()
+        client = self._client
         self._client = None
+        if client is None:
+            return
+        try:
+            if hasattr(client, "__aexit__"):
+                await client.__aexit__(exc_type, exc, tb)
+            elif hasattr(client, "close"):
+                await client.close()
+        except BaseException:
+            logger.warning("failed to close aiotieba client", exc_info=True)
+            raise
 
     @property
     def client(self) -> Any:

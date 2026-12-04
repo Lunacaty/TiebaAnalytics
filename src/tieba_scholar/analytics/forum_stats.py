@@ -157,13 +157,21 @@ def analyze_forum_snapshot(
     network_top_n: int = 25,
     exclude_target_forum: bool = True,
 ) -> ForumAnalyticsReport:
-    """Compute multi-dimensional statistics for a forum snapshot."""
+    """Compute multi-dimensional statistics for a forum snapshot.
+
+Note: single-forum composition statistics are intentionally **equal-weight**
+(one member = one unit). Temporal weights (``ForumMemberSample.weight``) are
+applied by the cross-forum affinity and history analyses; applying them here
+would make coverage numerators and the valid-member denominator disagree.
+"""
     total_sampled = len(samples)
     hidden_count = sum(1 for s in samples if s.privacy_hidden)
     privacy_hidden_rate = hidden_count / total_sampled if total_sampled > 0 else 0.0
 
     # Target forum demographics (computed over all sampled members)
-    target_levels = [s.target_forum_level for s in samples]
+    all_levels = [s.target_forum_level for s in samples]
+    # Unknown / not-yet-ranked members must not distort level statistics.
+    target_levels = [lv for lv in all_levels if lv > 0]
     level_dist = dict(sorted(Counter(target_levels).items()))
     ages = [s.profile.age for s in samples if s.profile.age > 0]
     gender_dist = dict(Counter(s.profile.gender for s in samples))
@@ -172,9 +180,14 @@ def analyze_forum_snapshot(
     ip_entropy = shannon_entropy(list(ip_counts.values()))
 
     # User stratification tiers based on target forum level
-    tiers = {"core_lv12_plus": 0, "active_lv8_11": 0, "regular_lv4_7": 0, "newcomer_lv1_3": 0}
-    for lv in target_levels:
-        if lv >= 12:
+    tiers = {
+        "core_lv12_plus": 0, "active_lv8_11": 0, "regular_lv4_7": 0,
+        "newcomer_lv1_3": 0, "unranked_or_unknown": 0,
+    }
+    for lv in all_levels:
+        if lv <= 0:
+            tiers["unranked_or_unknown"] += 1
+        elif lv >= 12:
             tiers["core_lv12_plus"] += 1
         elif lv >= 8:
             tiers["active_lv8_11"] += 1
@@ -250,7 +263,6 @@ def analyze_forum_snapshot(
         for a, b in itertools.combinations(sub, 2):
             pair_counts[(a, b)] += 1
 
-    edges: list[CooccurrenceEdge] = []
     weighted_deg: dict[str, float] = defaultdict(float)
     degree_cnt: dict[str, int] = defaultdict(int)
     edge_rows: list[tuple[str, str, int, float]] = []
@@ -260,10 +272,6 @@ def analyze_forum_snapshot(
         ca, cb = count_map[a], count_map[b]
         union = ca + cb - co_cnt
         jaccard = co_cnt / union if union > 0 else 0.0
-        weighted_deg[a] += jaccard
-        weighted_deg[b] += jaccard
-        degree_cnt[a] += 1
-        degree_cnt[b] += 1
         edge_rows.append((a, b, co_cnt, jaccard))
 
     edges: list[CooccurrenceEdge] = []
@@ -280,6 +288,11 @@ def analyze_forum_snapshot(
                 lift=lift,
             )
         )
+        # Degrees must describe the exported edge set, not all truncated pairs.
+        weighted_deg[a] += jaccard
+        weighted_deg[b] += jaccard
+        degree_cnt[a] += 1
+        degree_cnt[b] += 1
 
     centrality = sorted(
         [
@@ -328,13 +341,14 @@ def compare_forum_snapshots(
 ) -> ForumComparisonReport:
     """Statistically compare two forums' composition via chi-square + Benjamini-Hochberg FDR."""
     if report_a.valid_user_count <= 0 or report_b.valid_user_count <= 0:
+        both_empty = report_a.valid_user_count <= 0 and report_b.valid_user_count <= 0
         return ForumComparisonReport(
             forum_a=report_a.meta.forum_name,
             forum_b=report_b.meta.forum_name,
             n_a=report_a.valid_user_count,
             n_b=report_b.valid_user_count,
             cosine_similarity=0.0,
-            jensen_shannon_divergence=0.0,
+            jensen_shannon_divergence=0.0 if both_empty else 1.0,
             items=[],
         )
     # Prefer the full (untruncated) counts so forums ranked outside the display

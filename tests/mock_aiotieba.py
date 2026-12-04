@@ -242,13 +242,18 @@ class MockAioTiebaClient:
     async def get_member_users(self, fname: str, pn: int = 1) -> MockMemberUsers:
         if pn > 1:
             return MockMemberUsers(objs=[], has_more=False)
+        if fname == "显卡":
+            indexes = range(1, 25)
+        else:
+            start = 3 + (len(fname) % 5)
+            indexes = [((start + i) % 24) + 1 for i in range(18)]
         members = [
             MockMemberUser(
                 user_name=f"user_{i}",
                 portrait=f"tb.1.mock{i:03d}",
-                level=(2 if i == 1 else min(16, 4 + (i % 11))),
+                level=(2 if i == 1 else min(16, 4 + ((i + len(fname)) % 11))),
             )
-            for i in range(1, 25)
+            for i in indexes
         ]
         return MockMemberUsers(objs=members, has_more=False)
 
@@ -262,7 +267,17 @@ class MockAioTiebaClient:
                     return MockHomepage(user=u)
         if str(id_) in self._users:
             return MockHomepage(user=self._users[str(id_)])
-        return MockHomepage(user=next(iter(self._users.values())))
+        if isinstance(id_, int):
+            for u in self._users.values():
+                if u.portrait == str(id_) or u.user_name == str(id_):
+                    return MockHomepage(user=u)
+        return MockHomepage(user=MockUserInfo(user_id=0, portrait="", user_name="", nick_name_new=""))
+
+    async def tieba_uid2user_info(self, tieba_uid: int) -> MockUserInfo:
+        for u in self._users.values():
+            if u.tieba_uid == tieba_uid:
+                return u
+        return MockUserInfo(user_id=0, portrait="", user_name="", nick_name_new="")
 
     async def get_user_info(self, id_: str | int) -> MockUserInfo:
         return (await self.get_homepage(id_)).user
@@ -412,7 +427,10 @@ class MockAioTiebaClient:
     async def get_threads(
         self, fname: str, pn: int = 1, rn: int = 30, sort: int = 1, is_good: bool = False
     ) -> MockForumThreads:
-        threads = sorted(self._forum_threads(), key=lambda t: t.create_time, reverse=True)
+        key = (lambda t: t.last_time) if int(sort) == 6 else (lambda t: t.create_time)
+        threads = sorted(self._forum_threads(), key=key, reverse=True)
+        if is_good:
+            threads = [t for t in threads if t.reply_num >= 1]
         start = (pn - 1) * rn
         chunk = threads[start : start + rn]
         total = max(1, (len(threads) + rn - 1) // rn)

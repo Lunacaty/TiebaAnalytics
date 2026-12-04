@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import secrets
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -34,6 +38,8 @@ from ..collector.user_collector import UserCollector
 from ..config import AppConfig
 from ..storage.database import ScholarDatabase
 
+logger = logging.getLogger(__name__)
+
 TAGS = [
     {"name": "meta", "description": "健康检查与服务信息"},
     {"name": "collect", "description": "联网采集：吧成分 / 用户 / 家族 / 两种时序历史"},
@@ -56,7 +62,7 @@ class ForumAnalyzeRequest(BaseModel):
     pages: int = Field(10, ge=1, le=500, description="成员/列表页数")
     level_to_out: int = Field(4, ge=1, le=18, description="目标吧准出等级")
     level_to_valid: int = Field(4, ge=1, le=18, description="关联吧准入等级")
-    max_members: int = Field(7000, ge=0, description="成员采样上限，0=不限（仍受 12000 硬上限）")
+    max_members: int = Field(7000, ge=0, le=12000, description="成员采样上限，0=不限（仍受 12000 硬上限）")
     with_ai: bool = True
     refresh: bool = Field(False, description="忽略缓存重新采集（仍可断点续采）")
     restart: bool = Field(False, description="忽略断点从头采集")
@@ -77,14 +83,14 @@ class UserAnalyzeRequest(BaseModel):
 
 
 class FamilyAnalyzeRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
 
     center_forum: str = Field(..., min_length=1, description="中心吧")
-    forums: list[str] = Field(default_factory=list, description="其它成员吧")
-    discover: int = Field(0, ge=0, description="从中心吧成分自动发现 Top N 关联吧")
+    forums: list[str] = Field(default_factory=list, max_length=30, description="其它成员吧")
+    discover: int = Field(0, ge=0, le=30, description="从中心吧成分自动发现 Top N 关联吧")
     match: str = Field("", description="discover 时只保留名字含该子串的吧")
     pages: int = Field(3, ge=1, le=500)
-    sample_per_forum: int = Field(7000, ge=1)
+    sample_per_forum: int = Field(7000, ge=1, le=12000)
     level_valid: int = Field(4, ge=1, le=18)
     distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"
     weight: Literal["tfidf", "count", "binary"] = "tfidf"
@@ -116,19 +122,19 @@ class MemberHistoryRequest(BaseModel):
 
 
 class ActivityHistoryRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
 
     forum_name: str = Field(..., min_length=1)
     start: str = Field(..., description="起始日期 YYYY-MM-DD")
     end: str = Field(..., description="结束日期 YYYY-MM-DD")
     segments: int = Field(4, ge=1, le=100)
     max_pages: int = Field(200, ge=1, le=500)
-    max_threads: int = Field(400, ge=1)
+    max_threads: int = Field(400, ge=1, le=5000)
     with_comments: bool = True
     comment_limit: int = Field(10, ge=1, le=50)
     max_reply_pages: int = Field(3, ge=1, le=20)
     activity_window_hours: float = Field(8.0, gt=0.0, description="同人多条发言的对数加权时间窗")
-    sample_per_period: int = Field(7000, ge=1)
+    sample_per_period: int = Field(7000, ge=1, le=12000)
     follow_forum_pages: int = Field(5, ge=1, le=20)
     level_valid: int = Field(1, ge=1, le=18)
     refresh: bool = False
@@ -161,6 +167,11 @@ def create_app(
     cfg = config or AppConfig.from_env()
     db = ScholarDatabase(cfg.db_path)
     profiler = AIProfiler(cfg.llm)
+
+    def _upstream_failure(exc: BaseException) -> HTTPException:
+        logger.warning("upstream collection failed: %s", exc)
+        # Do not leak internal exception details to clients.
+        return HTTPException(status_code=502, detail="上游采集失败，请稍后重试")
 
     app = FastAPI(
         title="TiebaScholar Analytics API",
@@ -239,6 +250,8 @@ def create_app(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = await profiler.analyze_forum(report) if req.with_ai else None
         if ai_res:
@@ -259,7 +272,7 @@ def create_app(
         raw = req.identifier
         ident: str | int = raw
         if raw.isascii() and raw.isdigit():
-            if len(raw) > 19:
+            if len(raw) > 19 or (raw.isascii() and raw.isdigit() and int(raw) > (1 << 63) - 1):
                 raise HTTPException(status_code=400, detail="user_id 超出 64 位整数范围")
             ident = int(raw)
             if ident <= 0:
@@ -302,6 +315,12 @@ def create_app(
     @app.post("/api/v1/collect/family", tags=["collect"], summary="家族亲和度 / 距离 / 坐标轴 / 离心度")
     async def collect_family(req: FamilyAnalyzeRequest) -> dict[str, Any]:
         center = req.center_forum.strip()
+        if not center:
+            raise HTTPException(status_code=400, detail="center_forum 不能为空")
+        if not req.forums and not req.discover:
+            raise HTTPException(
+                status_code=400, detail="至少提供一个成员吧（forums）或启用 discover"
+            )
         names: list[str] = []
         for name in [center, *(x.strip() for x in req.forums)]:
             if name and name not in names:
@@ -309,23 +328,32 @@ def create_app(
 
         async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
             service = CollectionService(db, gw)
+            sem = asyncio.Semaphore(4)  # cap concurrent forum fan-out
 
             async def _collect(name: str):
-                _, samples = await service.forum_composition(
-                    name,
-                    strategy="member_list",
-                    pages=req.pages,
-                    level_to_out=1,
-                    level_to_valid=req.level_valid,
-                    max_members=req.sample_per_forum,
-                    refresh=req.refresh,
-                    restart=req.restart,
-                    max_age_seconds=req.max_age_hours * 3600,
-                )
+                async with sem:
+                    _, samples = await service.forum_composition(
+                        name,
+                        strategy="member_list",
+                        pages=req.pages,
+                        level_to_out=1,
+                        level_to_valid=req.level_valid,
+                        max_members=req.sample_per_forum,
+                        refresh=req.refresh,
+                        restart=req.restart,
+                        max_age_seconds=req.max_age_hours * 3600,
+                    )
                 return samples
 
-            center_samples = await _collect(center)
+            try:
+                center_samples = await _collect(center)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                raise _upstream_failure(exc) from exc
             samples_by_forum: dict[str, Any] = {center: center_samples}
+            failed_forums = 0
+            skipped: list[str] = []
 
             if req.discover:
                 counter: dict[str, int] = {}
@@ -350,19 +378,22 @@ def create_app(
                 skipped: list[dict[str, str]] = []
                 for name, samples in zip(others, collected):
                     if isinstance(samples, BaseException):
-                        skipped.append({"forum": name, "error": str(samples)})
+                        logger.warning("family collect failed for %s: %s", name, samples)
+                        skipped.append(name)
+                        failed_forums += 1
                         continue
                     samples_by_forum[name] = samples
                 if len(samples_by_forum) < 2:
                     raise HTTPException(
                         status_code=502,
-                        detail=f"可用贴吧不足 2 个：{skipped}",
+                        detail=f"可用贴吧不足 2 个（失败 {failed_forums} 个）",
                     )
 
         if len(samples_by_forum) < 2:
             raise HTTPException(status_code=400, detail="至少需要 2 个贴吧")
         try:
-            report = analyze_affinity(
+            report = await asyncio.to_thread(
+                analyze_affinity,
                 samples_by_forum,
                 level_to_valid=req.level_valid,
                 weight=req.weight,
@@ -389,19 +420,25 @@ def create_app(
         summary="成员加入顺序近似的成分历史",
     )
     async def collect_member_history(req: MemberHistoryRequest) -> dict[str, Any]:
-        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            service = CollectionService(db, gw)
-            dataset = await service.member_history(
-                req.forum_name,
-                cohorts=req.cohorts,
-                sample_per_cohort=(req.sample_per_cohort or None),
-                max_pages=req.max_pages,
-                follow_forum_pages=req.follow_forum_pages,
-                refresh=req.refresh,
-                restart=req.restart,
-                max_age_seconds=req.max_age_hours * 3600,
-            )
-        report = analyze_history(
+        try:
+            async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+                service = CollectionService(db, gw)
+                dataset = await service.member_history(
+                    req.forum_name,
+                    cohorts=req.cohorts,
+                    sample_per_cohort=(req.sample_per_cohort or None),
+                    max_pages=req.max_pages,
+                    follow_forum_pages=req.follow_forum_pages,
+                    refresh=req.refresh,
+                    restart=req.restart,
+                    max_age_seconds=req.max_age_hours * 3600,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            raise _upstream_failure(exc) from exc
+        report = await asyncio.to_thread(
+            analyze_history,
             dataset.cohorts,
             forum_name=req.forum_name,
             level_to_valid=req.level_valid,
@@ -424,24 +461,30 @@ def create_app(
             periods = build_periods(req.start, req.end, req.segments)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            service = CollectionService(db, gw)
-            dataset = await service.activity_history(
-                req.forum_name,
-                periods,
-                max_pages=req.max_pages,
-                max_threads=req.max_threads,
-                with_comments=req.with_comments,
-                comment_limit=req.comment_limit,
-                max_reply_pages=req.max_reply_pages,
-                max_users_per_period=req.sample_per_period,
-                follow_forum_pages=req.follow_forum_pages,
-                activity_window_hours=req.activity_window_hours,
-                refresh=req.refresh,
-                restart=req.restart,
-                max_age_seconds=req.max_age_hours * 3600,
-            )
-        report = analyze_history(
+        try:
+            async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+                service = CollectionService(db, gw)
+                dataset = await service.activity_history(
+                    req.forum_name,
+                    periods,
+                    max_pages=req.max_pages,
+                    max_threads=req.max_threads,
+                    with_comments=req.with_comments,
+                    comment_limit=req.comment_limit,
+                    max_reply_pages=req.max_reply_pages,
+                    max_users_per_period=req.sample_per_period,
+                    follow_forum_pages=req.follow_forum_pages,
+                    activity_window_hours=req.activity_window_hours,
+                    refresh=req.refresh,
+                    restart=req.restart,
+                    max_age_seconds=req.max_age_hours * 3600,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            raise _upstream_failure(exc) from exc
+        report = await asyncio.to_thread(
+            analyze_history,
             dataset.cohorts,
             forum_name=req.forum_name,
             level_to_valid=req.level_valid,
@@ -474,10 +517,13 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"快照不存在: {snapshot_id}") from exc
 
     @app.get("/api/v1/snapshots/{snapshot_id}", tags=["snapshots"], summary="快照重新分析")
-    def snapshot_report(snapshot_id: str, with_ai: bool = False) -> dict[str, Any]:
+    async def snapshot_report(snapshot_id: str, with_ai: bool = False) -> dict[str, Any]:
         meta, samples = _load(snapshot_id)
-        report = analyze_forum_snapshot(meta, samples)
-        return {"snapshot_id": snapshot_id, "report": report.to_dict()}
+        report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
+        ai_res = None
+        if with_ai:
+            ai_res = await asyncio.to_thread(db.load_ai_analysis, "forum", snapshot_id)
+        return {"snapshot_id": snapshot_id, "report": report.to_dict(), "ai_analysis": ai_res}
 
     @app.get("/api/v1/snapshots/{snapshot_id}/ai", tags=["snapshots"], summary="读取已保存的 AI 分析")
     def snapshot_ai(snapshot_id: str) -> dict[str, Any]:
@@ -516,29 +562,32 @@ def create_app(
     ) -> Response:
         meta, samples = _load(snapshot_id)
         report = analyze_forum_snapshot(meta, samples)
-        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in snapshot_id) or "snapshot"
-        if format == "csv":
-            target = cfg.output_dir / f"{safe}_edges.csv"
-            path = db.export_snapshot_csv(snapshot_id, target)
-            return PlainTextResponse(
-                path.read_text(encoding="utf-8-sig"),
-                media_type="text/csv",
-                headers={"Content-Disposition": f'attachment; filename="{safe}_edges.csv"'},
-            )
-        if format == "gexf":
-            target = cfg.output_dir / f"network_{safe}.gexf"
-            path = export_cooccurrence_gexf(report, target)
+        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in snapshot_id)
+        safe = safe.replace("..", "_").strip("._") or "snapshot"
+        with tempfile.TemporaryDirectory(prefix="tieba_export_") as tmp:
+            tmpdir = Path(tmp)
+            if format == "csv":
+                path = db.export_snapshot_csv(snapshot_id, tmpdir / f"{safe}_edges.csv", base_dir=tmpdir)
+                content = path.read_text(encoding="utf-8-sig")
+                return PlainTextResponse(
+                    content,
+                    media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{safe}_edges.csv"'},
+                )
+            if format == "gexf":
+                path = export_cooccurrence_gexf(report, tmpdir / f"network_{safe}.gexf")
+                content = path.read_bytes()
+                return Response(
+                    content,
+                    media_type="application/gexf+xml",
+                    headers={"Content-Disposition": f'attachment; filename="network_{safe}.gexf"'},
+                )
+            payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             return Response(
-                path.read_bytes(),
-                media_type="application/gexf+xml",
-                headers={"Content-Disposition": f'attachment; filename="network_{safe}.gexf"'},
+                payload.encode("utf-8"),
+                media_type="application/json",
+                headers={"Content-Disposition": f'attachment; filename="{safe}_stats.json"'},
             )
-        payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
-        return Response(
-            payload.encode("utf-8"),
-            media_type="application/json",
-            headers={"Content-Disposition": f'attachment; filename="{safe}_stats.json"'},
-        )
 
     # ------------------------------------------------------------------ #
     # archive: read
@@ -689,7 +738,18 @@ def create_app(
             rows = db.run_readonly_query(req.sql, limit=req.limit)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"rows": rows, "count": len(rows)}
+        safe_rows: list[dict[str, Any]] = []
+        for row in rows:
+            clean: dict[str, Any] = {}
+            for key, value in row.items():
+                if isinstance(value, (bytes, bytearray, memoryview)):
+                    clean[key] = bytes(value).hex()
+                elif isinstance(value, float) and not math.isfinite(value):
+                    clean[key] = None
+                else:
+                    clean[key] = value
+            safe_rows.append(clean)
+        return {"rows": safe_rows, "count": len(safe_rows)}
 
     @app.delete("/api/v1/maintenance/users/{user_key}", tags=["maintenance"], summary="删除用户档案")
     def delete_user(user_key: str) -> dict[str, Any]:
@@ -740,5 +800,28 @@ def create_app(
     )
     def legacy_compare(a: str, b: str) -> dict[str, Any]:
         return compare(a, b)
+
+    if cfg.api_token:
+        _build_openapi = app.openapi
+
+        def _openapi_with_security() -> dict[str, Any]:
+            if app.openapi_schema:
+                return app.openapi_schema
+            schema = _build_openapi()
+            components = schema.setdefault("components", {})
+            components.setdefault("securitySchemes", {})["bearerAuth"] = {
+                "type": "http",
+                "scheme": "bearer",
+            }
+            for path, operations in schema.get("paths", {}).items():
+                if path in {"/", "/health"}:
+                    continue
+                for operation in operations.values():
+                    if isinstance(operation, dict):
+                        operation.setdefault("security", [{"bearerAuth": []}])
+            app.openapi_schema = schema
+            return schema
+
+        app.openapi = _openapi_with_security  # type: ignore[method-assign]
 
     return app

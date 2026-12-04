@@ -51,7 +51,7 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     nb = float(np.linalg.norm(b))
     if na <= 0.0 or nb <= 0.0:
         return 0.0
-    return float(np.dot(a, b) / (na * nb))
+    return float(np.clip(float(np.dot(a, b)) / (na * nb), -1.0, 1.0))
 
 
 def _hellinger(p: np.ndarray, q: np.ndarray) -> float:
@@ -190,9 +190,8 @@ def filter_top_components(
         return table
     overall = table.counts.sum(axis=0)
     index = {name: j for j, name in enumerate(table.contexts)}
-    priority = [
-        index[name] for name in [*(must_keep or []), *(priority_forums or [])] if name in index
-    ]
+    names = [*(must_keep or []), *(priority_forums or [])]
+    priority = list(dict.fromkeys(index[name] for name in names if name in index))
     priority_set = set(priority)
     rest = sorted(
         [j for j in range(len(table.contexts)) if j not in priority_set],
@@ -322,6 +321,9 @@ def distance_matrix(table: CompositionTable, *, metric: str = "hellinger") -> np
 
 
 def _aitchison(p: np.ndarray, q: np.ndarray, delta: float = 0.5) -> float:
+    if np.asarray(p).size == 0 or np.asarray(q).size == 0:
+        return 0.0
+
     def clr(vec: np.ndarray) -> np.ndarray:
         safe = vec + delta
         safe = safe / safe.sum()
@@ -520,13 +522,20 @@ def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRo
 # Axis projection & centrifugality
 # --------------------------------------------------------------------------- #
 def axis_projection(table: CompositionTable, axes: Sequence[str]) -> dict[str, list[float]]:
-    """Project each forum onto user-chosen context-forum axes (coverage values)."""
-    props = table.proportions()
+    """Project each forum onto user-chosen axes using member coverage.
+
+    Denominator is ``valid_members`` (not the truncated follow-share), so an axis
+    followed by every valid member reads 1.0 even after column filtering.
+    """
     index = {name: j for j, name in enumerate(table.contexts)}
+    valid = np.asarray(table.valid_members, dtype=float)
     coords: dict[str, list[float]] = {}
     for i, forum in enumerate(table.forums):
+        denom = float(valid[i]) if i < len(valid) else 0.0
         coords[forum] = [
-            round(float(props[i, index[ax]]), 5) if ax in index else 0.0 for ax in axes
+            round(float(table.counts[i, index[ax]] / denom), 5)
+            if ax in index and denom > 0 else 0.0
+            for ax in axes
         ]
     return coords
 

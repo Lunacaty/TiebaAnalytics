@@ -246,17 +246,32 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
             keys.add(f"uid:{uid}")
         return keys
 
-    following_sets = [ids for r in dataset.followings if (ids := _relation_ids(r))]
+    def _entity(r: Any) -> str:
+        portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0]
+        if portrait:
+            return portrait
+        uid = int(getattr(r, "target_user_id", 0) or 0)
+        return f"uid:{uid}" if uid else ""
+
+    following_entities: dict[str, set[str]] = {}
+    for r in dataset.followings:
+        entity = _entity(r)
+        if not entity:
+            continue
+        following_entities.setdefault(entity, set()).update(_relation_ids(r))
     follower_union: set[str] = set()
+    follower_entities: set[str] = set()
     for r in dataset.followers:
+        entity = _entity(r)
+        if entity:
+            follower_entities.add(entity)
         follower_union.update(_relation_ids(r))
+    following_sets = list(following_entities.values())
     mutual_cnt = sum(1 for ids in following_sets if ids & follower_union)
-    following_keys = set().union(*following_sets) if following_sets else set()
-    follower_keys = follower_union
-    f_out = max(dataset.profile.follow_num, len(following_keys))
-    f_in = max(dataset.profile.fan_num, len(follower_keys))
+    f_out = max(dataset.profile.follow_num, len(following_entities))
+    f_in = max(dataset.profile.fan_num, len(follower_entities))
     ff_ratio = f_in / f_out if f_out > 0 else 0.0
-    reciprocity = mutual_cnt / len(following_sets) if following_sets else 0.0
+    reciprocity = mutual_cnt / len(following_entities) if following_entities else 0.0
 
     return UserAnalyticsReport(
         profile=dataset.profile,

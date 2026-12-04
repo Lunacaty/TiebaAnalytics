@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from jinja2 import Environment
@@ -262,10 +263,20 @@ def _normalize_user_ai(ai: Any) -> dict[str, Any] | None:
     return d
 
 
+def _md_code(value: Any) -> str:
+    """CommonMark-safe inline code span (longer fence than any embedded run)."""
+    text = _as_text(value).replace("\r", " ").replace("\n", " ").strip()
+    fence_len = max((len(run) for run in re.findall(r"`+", text)), default=0) + 1
+    fence = "`" * fence_len
+    return f"{fence} {text} {fence}" if text.startswith("`") or text.endswith("`") else f"{fence}{text}{fence}"
+
+
 def _md_cell(value: Any) -> str:
     text = _as_text(value)
     text = text.replace("\\", "\\\\").replace("`", "\\`")
     text = text.replace("<", "&lt;").replace(">", "&gt;")
+    for marker in ("[", "]", "(", ")"):
+        text = text.replace(marker, "\\" + marker)
     return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
@@ -326,7 +337,7 @@ def generate_forum_markdown_report(
         lines += [
             "## AI 社区生态综述",
             "",
-            ai_analysis.get("executive_summary", ""),
+            _md_cell(ai_analysis.get("executive_summary", "")),
             "",
         ]
     lines += [
@@ -356,7 +367,7 @@ def generate_user_markdown_report(
     lines = [
         f"# {_md_cell(report.profile.display_name)} — 用户行为与画像分析报告",
         "",
-        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP `{_md_cell(report.profile.ip_location or '未知')}`",
+        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP {_md_code(report.profile.ip_location or '未知')}",
         f"- 关注结构: 关注 `{report.followed_forum_count}` 个吧（兴趣熵 `{report.forum_interest_entropy:.3f} bits`，经验 Gini `{report.forum_exp_gini:.3f}`）",
         f"- 时间动力学: 主题帖 `{report.total_collected_threads}` · 回复 `{report.total_collected_posts}` · 峰值 `{peak_txt}` · 熬夜率 `{report.nocturnal_ratio:.1%}` · Burstiness `{report.burstiness:.3f}`",
         f"- 社交资本: 粉丝 `{report.follower_count}` / 关注 `{report.following_count}`（粉关比 `{report.follower_following_ratio:.2f}`，互关率 `{report.reciprocity_rate:.1%}`）",

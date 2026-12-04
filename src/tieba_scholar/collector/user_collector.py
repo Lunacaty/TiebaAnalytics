@@ -114,6 +114,7 @@ class UserCollector:
         records: dict[str, FollowForumRecord] = {}
         privacy_hidden = False
         network_error: Exception | None = None
+        pc_completed = False
 
         for pn in range(1, max_pages + 1):
             try:
@@ -145,11 +146,11 @@ class UserCollector:
                     break
             except Exception as exc:  # noqa: BLE001
                 # A transient network/timeout error must NOT be recorded as privacy-hidden.
-                logger.debug("get_follow_forums failed for %s pn=%d: %s", id_arg, pn, exc)
+                logger.warning("get_follow_forums failed for %s pn=%d: %s", id_arg, pn, exc)
                 network_error = exc
                 break
 
-        # Fallback to PC endpoint if app endpoint returned empty/hidden
+        # Fallback to PC endpoint only when the app endpoint produced nothing.
         if not records and hasattr(client, "get_follow_forums_pc"):
             try:
                 for pn in range(1, min(max_pages, 5) + 1):
@@ -158,6 +159,7 @@ class UserCollector:
                         break
                     objs = (res_pc.objs if hasattr(res_pc, "objs") else list(res_pc))
                     if not objs:
+                        pc_completed = True
                         break
                     privacy_hidden = False
                     for ff in objs:
@@ -173,12 +175,16 @@ class UserCollector:
                             source="follow_forums_pc",
                         )
                     if not getattr(res_pc, "has_more", False):
+                        pc_completed = True
                         break
             except Exception as exc:  # noqa: BLE001
-                logger.debug("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
+                logger.warning("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
                 network_error = network_error or exc
 
-        if not records and network_error is not None:
+        # Any transient failure on a later page must abort: a partial follow list
+        # would be cached as complete. Only a fully successful PC fallback may
+        # rescue the request.
+        if network_error is not None and not pc_completed:
             raise RuntimeError(f"关注吧抓取失败（瞬态网络错误）: {id_arg}") from network_error
         return list(records.values()), (privacy_hidden and len(records) == 0)
 
@@ -274,6 +280,14 @@ class UserCollector:
                         elif not fname and fid in fid_name_cache:
                             fname = fid_name_cache[fid]
 
+                        inner_thread = getattr(p, "thread", None)
+                        post_title = str(
+                            getattr(inner_thread, "title", "")
+                            or getattr(p, "title", "")
+                            or thread_title
+                            or ""
+                        )
+
                         contents = getattr(p, "contents", None)
                         raw_ctype = getattr(p, "content_type", "")
                         ctype = (getattr(raw_ctype, "name", "") or str(raw_ctype or "")).lower()
@@ -283,7 +297,7 @@ class UserCollector:
                             tid=tid,
                             fid=fid,
                             fname=fname,
-                            thread_title=thread_title,
+                            thread_title=post_title,
                             text=str(getattr(p, "text", "") or ""),
                             is_comment=(
                                 "comment" in ctype

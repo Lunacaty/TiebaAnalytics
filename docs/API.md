@@ -103,7 +103,7 @@ Authorization: Bearer <token>
 }
 ```
 
-`identifier` 可为 `user_id`、`portrait` 或用户名。纯数字且超过 64 位会返回 400，用户不存在返回 404，抓取失败返回 502。
+`identifier` 可为 `user_id`、`portrait` 或用户名。纯数字按 `1..2^63-1` 校验（越界返回 400），用户不存在返回 404，抓取失败返回 502。
 
 ### POST /api/v1/collect/family
 
@@ -135,6 +135,7 @@ Authorization: Bearer <token>
 - `weight`：`tfidf` | `count` | `binary`
 - `embedding_method`：`ca`（对应分析）| `mds`
 - `axes`：**任意多个**坐标轴；`dims=0` 时维度数自动取 `2 × 吧数`
+- `forums` 最多 30 个、`discover` 最多 30；成员吧并发采集上限 4
 - 少于 2 个可用吧返回 400；成员吧全部失败返回 502
 
 ### POST /api/v1/collect/history/member-order
@@ -183,7 +184,7 @@ Authorization: Bearer <token>
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/v1/snapshots?limit&offset` | 快照列表 |
-| GET | `/api/v1/snapshots/{snapshot_id}` | 重新分析已有快照 |
+| GET | `/api/v1/snapshots/{snapshot_id}` | 重新分析已有快照；`?with_ai=true` 一并返回已保存的 AI 分析 |
 | GET | `/api/v1/snapshots/{snapshot_id}/ai` | 读取已保存的 AI 分析 |
 | POST | `/api/v1/snapshots/{snapshot_id}/drilldown` | 按关联吧交叉下钻（`save=false` 只算不存） |
 | GET | `/api/v1/snapshots/{a}/compare/{b}` | 两快照成分差异（卡方 / Fisher + BH-FDR） |
@@ -218,7 +219,7 @@ Authorization: Bearer <token>
 | DELETE | `/api/v1/maintenance/cache` | 清空（可带 `kind`） |
 | DELETE | `/api/v1/maintenance/cache/{cache_key}` | 删除单条 |
 | POST | `/api/v1/maintenance/fts/rebuild` | 重建全文索引（不支持 FTS5 时 409） |
-| POST | `/api/v1/maintenance/sql` | 只读 SQL（`SELECT`/`WITH`/`PRAGMA`，上限 10000 行、5 秒超时） |
+| POST | `/api/v1/maintenance/sql` | 只读 SQL（`SELECT`/`WITH`/`PRAGMA`，上限 10000 行、5 秒超时；BLOB 以 hex 返回，NaN/Inf 归一为 null） |
 | DELETE | `/api/v1/maintenance/users/{user_key}` | 删除用户档案 |
 | DELETE | `/api/v1/maintenance/forums/{forum_name}` | 删除贴吧归档 |
 | POST | `/api/v1/maintenance/vacuum` | 压缩数据库 |

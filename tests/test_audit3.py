@@ -178,7 +178,7 @@ class TestConfigFixes(unittest.TestCase):
         self.assertTrue(LLMConfig(provider="openai_compatible", base_url="http://[::1]:8000/v1").is_configured)
 
     def test_env_example_base_url_blank(self) -> None:
-        text = Path(".env.example").read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
         self.assertIn("LLM_BASE_URL=\n", text)
 
 

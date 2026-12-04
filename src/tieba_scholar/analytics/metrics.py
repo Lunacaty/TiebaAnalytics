@@ -31,16 +31,28 @@ def shannon_entropy(counts: Sequence[float], base: float = 2.0) -> float:
     """Compute Shannon entropy H = -sum(p_i * log_base(p_i))."""
     if base <= 1.0:
         raise ValueError("entropy base 必须 > 1")
-    arr = np.asarray([c for c in counts if math.isfinite(float(c)) and c > 0], dtype=float)
+    arr = np.asarray([c for c in _finite(counts) if c > 0], dtype=float)
     if arr.size == 0:
         return 0.0
     probs = arr / arr.sum()
     return float(max(0.0, float(-np.sum(probs * (np.log(probs) / math.log(base))))))
 
 
+def _finite(values: Sequence[float]) -> list[float]:
+    out: list[float] = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            out.append(number)
+    return out
+
+
 def pielou_evenness(counts: Sequence[float]) -> float:
     """Normalized Shannon diversity J = H / log2(S) in [0, 1]."""
-    nonzero = [c for c in counts if c > 0]
+    nonzero = [c for c in _finite(counts) if c > 0]
     if len(nonzero) <= 1:
         return 0.0
     h = shannon_entropy(nonzero, base=2.0)
@@ -49,7 +61,7 @@ def pielou_evenness(counts: Sequence[float]) -> float:
 
 def herfindahl_index(counts: Sequence[float]) -> float:
     """Herfindahl-Hirschman Index (HHI = sum(s_i^2)) in (0, 1]. Higher = more concentrated."""
-    arr = np.asarray([c for c in counts if c > 0], dtype=float)
+    arr = np.asarray([c for c in _finite(counts) if c > 0], dtype=float)
     if arr.size == 0:
         return 0.0
     shares = arr / arr.sum()
@@ -58,7 +70,7 @@ def herfindahl_index(counts: Sequence[float]) -> float:
 
 def gini_coefficient(values: Sequence[float]) -> float:
     """Compute Gini coefficient in [0, 1] for non-negative numeric arrays."""
-    arr = np.asarray([v for v in values if v >= 0], dtype=float)
+    arr = np.asarray([v for v in _finite(values) if v >= 0], dtype=float)
     if arr.size == 0 or np.all(arr == 0):
         return 0.0
     arr.sort()
@@ -73,12 +85,12 @@ def burstiness_index(timestamps: Sequence[int | float]) -> float:
 
     B -> -1: periodic/regular; B ~ 0: Poisson/random; B -> +1: highly bursty activity.
     """
-    ts = sorted(float(t) for t in timestamps if t and t > 0)
+    ts = sorted(t for t in _finite(timestamps) if t > 0)
     if len(ts) < 3:
         return 0.0
     iet = np.diff(ts)
     mu = float(np.mean(iet))
-    sigma = float(np.std(iet, ddof=1))
+    sigma = float(np.std(iet, ddof=1)) if len(iet) > 1 else 0.0
     denom = sigma + mu
     if denom <= 0:
         return 0.0
@@ -87,7 +99,7 @@ def burstiness_index(timestamps: Sequence[int | float]) -> float:
 
 def descriptive_stats(values: Sequence[float]) -> dict[str, float]:
     """Return a descriptive summary (mean, std, median, IQR, min, max, p90)."""
-    arr = np.asarray(values, dtype=float)
+    arr = np.asarray(_finite(values), dtype=float)
     if arr.size == 0:
         return {
             "count": 0,

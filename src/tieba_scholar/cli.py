@@ -104,8 +104,8 @@ def main(ctx: click.Context, db: str | None) -> None:
 @main.command()
 @click.argument("forum_name")
 @click.option("--strategy", type=click.Choice(["member_list", "rank_list", "active_threads"]), default="member_list")
-@click.option("--pages", default=10, show_default=True, help="采集页数")
-@click.option("--max-members", default=7000, show_default=True, help="最多分析成员数（超出均匀抽样；0=不限，受 12000 硬上限）")
+@click.option("--pages", default=10, type=click.IntRange(1, 500), show_default=True, help="采集页数")
+@click.option("--max-members", default=7000, type=click.IntRange(0, 12000), show_default=True, help="最多分析成员数（超出均匀抽样；0=不限，受 12000 硬上限）")
 @click.option("--level-out", default=4, show_default=True, help="目标吧准出等级")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
@@ -207,9 +207,14 @@ def user(
     out_dir: str | None,
 ) -> None:
     """采集指定用户的历史主题帖、评论回复、关注信息并生成 AI 画像。"""
-    ident: str | int = (
-        int(identifier) if identifier.isascii() and identifier.isdigit() else identifier
-    )
+    ident: str | int = identifier
+    if identifier.isascii() and identifier.isdigit():
+        if len(identifier) > 19:
+            raise click.BadParameter("user_id 超出 64 位整数范围")
+        number = int(identifier)
+        if not (1 <= number <= (1 << 63) - 1):
+            raise click.BadParameter("user_id 必须为 1..2^63-1 的正整数")
+        ident = number
 
     async def _run() -> None:
         db = ScholarDatabase(cfg.db_path)
@@ -308,8 +313,8 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--forums", default="", help="逗号分隔的其他吧名")
 @click.option("--discover", "discover_n", default=0, type=click.IntRange(min=0), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
 @click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
-@click.option("--pages", default=3, show_default=True, help="每个吧采集的成员列表页数")
-@click.option("--sample", "sample_per_forum", default=7000, show_default=True, help="每个吧最多分析的成员数（超出均匀抽样）")
+@click.option("--pages", default=3, type=click.IntRange(1, 500), show_default=True, help="每个吧采集的成员列表页数")
+@click.option("--sample", "sample_per_forum", default=7000, type=click.IntRange(1, 12000), show_default=True, help="每个吧最多分析的成员数（超出均匀抽样）")
 @click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
 @click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
@@ -468,7 +473,7 @@ def family(
         dist_table = Table(title=f"成分距离矩阵（{report.distance_metric}）")
         dist_table.add_column("吧")
         for f in report.forums:
-            dist_table.add_column(f, justify="right")
+            dist_table.add_column(escape(str(f)), justify="right")
         matrix = report.distances.get(report.distance_metric) or report.distances.get("hellinger") or []
         for i, f in enumerate(report.forums):
             row = matrix[i] if i < len(matrix) else []
@@ -501,8 +506,8 @@ def family(
 @main.command()
 @click.argument("forum_name")
 @click.option("--cohorts", default=8, show_default=True, help="按成员加入顺序划分的批次数量")
-@click.option("--sample", "sample_per_cohort", default=0, show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
-@click.option("--max-pages", default=500, show_default=True, help="成员列表最多抓取页数（上限 500）")
+@click.option("--sample", "sample_per_cohort", default=0, type=click.IntRange(min=0), show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
+@click.option("--max-pages", default=500, type=click.IntRange(1, 500), show_default=True, help="成员列表最多抓取页数（上限 500）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -570,7 +575,7 @@ def history(
             rg.add_column("最新", justify="right")
             rg.add_column("Δ", justify="right")
             for item in report.rising[:10]:
-                rg.add_row(item["forum"], f"{item['first_coverage'] * 100:.1f}%", f"{item['last_coverage'] * 100:.1f}%", f"{item['delta'] * 100:+.1f}pp")
+                rg.add_row(escape(str(item["forum"])), f"{item['first_coverage'] * 100:.1f}%", f"{item['last_coverage'] * 100:.1f}%", f"{item['delta'] * 100:+.1f}pp")
             console.print(rg)
 
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
@@ -587,12 +592,12 @@ def history(
 @click.option("--start", required=True, help="开始日期 YYYY-MM-DD")
 @click.option("--end", required=True, help="结束日期 YYYY-MM-DD")
 @click.option("--segments", default=4, show_default=True, help="把时间区间等分为几段（分代数量）")
-@click.option("--max-pages", default=200, show_default=True, help="最多扫描线程页数")
+@click.option("--max-pages", default=200, type=click.IntRange(1, 500), show_default=True, help="最多扫描线程页数")
 @click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
 @click.option("--comment-limit", default=10, show_default=True, help="每层最多抓取楼中楼条数")
 @click.option("--activity-window-hours", default=8.0, show_default=True, help="同人多条发言的对数加权时间窗（小时）")
-@click.option("--sample", "max_users_per_period", default=7000, show_default=True, help="每段最多分析的用户数（超出均匀抽样）")
+@click.option("--sample", "max_users_per_period", default=7000, type=click.IntRange(min=0), show_default=True, help="每段最多分析的用户数（0=不限；超出上限均匀抽样）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -679,7 +684,7 @@ def activity(
             rg.add_column("Δ", justify="right")
             for item in report.rising[:10]:
                 rg.add_row(
-                    item["forum"],
+                    escape(str(item["forum"])),
                     f"{item['first_coverage'] * 100:.1f}%",
                     f"{item['last_coverage'] * 100:.1f}%",
                     f"{item['delta'] * 100:+.1f}pp",
@@ -887,6 +892,10 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
         end_ts = _ts(end, True)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    if start_ts and end_ts and end_ts < start_ts:
+        raise click.BadParameter("--end 不能早于 --start")
+    if max(start_ts, end_ts) > (1 << 63) - 1:
+        raise click.BadParameter("时间戳超出 64 位整数范围")
 
     db = ScholarDatabase(cfg.db_path)
     total = db.count_activity_events(forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts)
@@ -976,10 +985,11 @@ def db_sql(cfg: AppConfig, sql: str, limit: int) -> None:
 def db_delete_user(cfg: AppConfig, user_key: str, yes: bool) -> None:
     """删除一个用户档案（连同其发帖/关注/活动事件）。"""
     if not yes:
-        console.print(f"[yellow]将删除用户 {user_key}；加 --yes 确认。[/yellow]")
-        return
+        raise click.ClickException(f"未确认删除用户 {user_key}；请加 --yes")
     ok = ScholarDatabase(cfg.db_path).delete_user(user_key)
-    console.print(f"[green]已删除[/green] {user_key}" if ok else f"[yellow]未找到[/yellow] {user_key}")
+    if not ok:
+        raise click.ClickException(f"未找到用户档案: {user_key}")
+    console.print(f"[green]已删除[/green] {escape(str(user_key))}")
 
 
 @db_group.command("delete-forum")
@@ -989,10 +999,11 @@ def db_delete_user(cfg: AppConfig, user_key: str, yes: bool) -> None:
 def db_delete_forum(cfg: AppConfig, forum_name: str, yes: bool) -> None:
     """删除一个吧的归档（快照/活动事件/覆盖/缓存）。"""
     if not yes:
-        console.print(f"[yellow]将删除贴吧 {forum_name} 的归档；加 --yes 确认。[/yellow]")
-        return
+        raise click.ClickException(f"未确认删除贴吧 {forum_name}；请加 --yes")
     counts = ScholarDatabase(cfg.db_path).delete_forum(forum_name)
-    console.print(f"[green]已删除[/green] {forum_name}：{counts}")
+    if counts.get("snapshots", 0) == 0 and counts.get("activity_events", 0) == 0:
+        raise click.ClickException(f"未找到贴吧归档: {forum_name}")
+    console.print(f"[green]已删除[/green] {escape(str(forum_name))}：{counts}")
 
 
 @db_group.command("vacuum")

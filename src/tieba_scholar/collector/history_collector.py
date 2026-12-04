@@ -265,8 +265,9 @@ class ForumHistoryCollector:
                     max_pages=follow_forum_pages,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("history follow fetch failed for %s: %s", ident, exc)
-                follows, hidden = [], False  # network failure != privacy hidden
+                # A transient failure must not be stored as a public empty follow list.
+                logger.warning("history follow fetch failed for %s: %s", ident, exc)
+                return None
             profile.follow_forums_hidden = hidden
 
             done += 1
@@ -286,7 +287,23 @@ class ForumHistoryCollector:
             if k < resume_from:
                 continue
             chunk = ordered[start:min(end, len(ordered))]
+            label = f"第{k + 1}批"
+            if k == 0:
+                label += "(最早)"
+            elif k == n_cohorts - 1:
+                label += "(最新)"
             if not chunk:
+                # Member list shrank between runs: keep the frozen cohort frame
+                # rather than silently dropping the tail, and flag truncation.
+                dataset.truncated = True
+                dataset.note += f" 第{k + 1}批成员已不足（关注数缩水），该批为空。"
+                cohort = CohortData(
+                    label=label, member_count=end - start, samples=[],
+                    start_rank=start, end_rank=end, sampled=0,
+                )
+                dataset.cohorts.append(cohort)
+                if on_cohort is not None:
+                    on_cohort(cohort)
                 continue
             take = min(per_cohort, len(chunk))
             rng = random.Random(f"{forum_name}:{k}")
@@ -295,11 +312,9 @@ class ForumHistoryCollector:
                 [(k, member) for member in chosen], _build, limit=self._concurrency()
             )
             samples = [item[1] for item in built if item is not None]
-            label = f"第{k + 1}批"
-            if k == 0:
-                label += "(最早)"
-            elif k == n_cohorts - 1:
-                label += "(最新)"
+            if len(samples) < len(chosen):
+                dataset.truncated = True
+                dataset.note += f" 第{k + 1}批有 {len(chosen) - len(samples)} 名成员资料抓取失败。"
             cohort = CohortData(
                 label=label,
                 member_count=end - start,

@@ -46,19 +46,46 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
+def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
+    """Canonical single-flight key: positional/default/control-arg agnostic.
+
+    The first positional argument identifies the resource (forum / identifier);
+    ``refresh``/``restart``/``max_age_seconds`` are control switches that must
+    NOT create a second lock for the same underlying run_key.
+    """
+    first = args[0] if args else kwargs.get("forum_name") or kwargs.get("identifier")
+    parts = [method.__name__, repr(first)]
+    for name, value in sorted(kwargs.items()):
+        if name in ("refresh", "restart", "max_age_seconds"):
+            continue
+        parts.append(f"{name}={value!r}")
+    if len(args) > 1:
+        parts.append(f"args={args[1:]!r}")
+    return "|".join(parts)
+
+
 def _serialized(method):
     """Serialize concurrent identical collection calls (single-flight per key)."""
 
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
         loop_key = id(asyncio.get_running_loop())
-        key = (loop_key, method.__name__, repr(args), repr(sorted(kwargs.items())))
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[key] = lock
-        async with lock:
-            return await method(self, *args, **kwargs)
+        key = (loop_key, _lock_key(method, args, kwargs))
+        entry = self._locks.get(key)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._locks[key] = entry
+        lock, waiters = entry
+        entry[1] = waiters + 1
+        try:
+            async with lock:
+                return await method(self, *args, **kwargs)
+        finally:
+            # Reclaim the lock once nobody is waiting, so long-running services
+            # do not accumulate one lock per distinct request.
+            entry[1] -= 1
+            if entry[1] <= 0:
+                self._locks.pop(key, None)
 
     return wrapper
 
@@ -67,7 +94,7 @@ class CollectionService:
     def __init__(self, db: ScholarDatabase, gateway: TiebaGateway) -> None:
         self.db = db
         self.gateway = gateway
-        self._locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+        self._locks: dict[tuple[Any, ...], list[Any]] = {}
 
     def _mark_interrupted(self, run_key: str, exc: BaseException) -> None:
         if isinstance(exc, (ValueError, TypeError)):
@@ -213,8 +240,8 @@ class CollectionService:
                     base_dataset = self.db.load_user_dataset(user_key)
                 except KeyError:
                     base_dataset = None
-                if base_dataset is None:
-                    completed = []  # never skip resources without their data
+            if base_dataset is None:
+                completed = []  # never skip resources without their saved data
         self.db.start_run(run_key, "user_dataset", {
             "identifier": identifier, "thread_pages": thread_pages,
             "post_pages": post_pages, "follow_forum_pages": follow_forum_pages,
@@ -441,27 +468,31 @@ class CollectionService:
                 entry["user_key"]: self.db.load_profile_and_follows(entry["user_key"]) for entry in entries
             }
             archived = [e for e in entries if loaded_map[e["user_key"]] is not None]
-            pool = archived or entries  # prefer users whose profiles were archived
-            if len(pool) > max_users_per_period:
-                rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
-                pool = rng.sample(pool, max_users_per_period)
+            if not archived:
+                # No archived profile at all: a placeholder-only cohort would be
+                # all-hidden and must not satisfy the cache reuse check.
+                cohorts.append(
+                    CohortData(
+                        label=period.label,
+                        member_count=len(stores[i]),
+                        samples=[],
+                        sampled=0,
+                    )
+                )
+                missing += len(entries)
+                continue
+            pool = archived
+            cap = int(max_users_per_period)
+            if cap > 0 and len(pool) > cap:
+                rng = random.Random(f"{forum_name}:{period.label}:{cap}")
+                pool = rng.sample(pool, cap)
             samples: list[ForumMemberSample] = []
             for entry in pool:
                 key = entry["user_key"]
                 if not key:
                     continue
-                loaded = loaded_map.get(key)
-                if loaded is not None:
-                    profile, follows = loaded
-                    hidden = profile.follow_forums_hidden
-                else:
-                    missing += 1
-                    profile = UserProfile(
-                        portrait=entry["portrait"], user_id=entry["user_id"],
-                        user_name=entry["user_name"], nick_name=entry["user_name"],
-                    )
-                    follows = []
-                    hidden = True  # unknown profile must not pollute the valid denominator
+                profile, follows = loaded_map[key]
+                hidden = profile.follow_forums_hidden
                 samples.append(
                     ForumMemberSample(
                         profile=profile, target_forum_level=0,
@@ -543,9 +574,12 @@ class CollectionService:
             end = int(row["end_ts"])
             if end >= effective_end:
                 return True
-            # A "current" request can reuse slightly older coverage within TTL,
-            # instead of missing forever because effective_end increases each second.
-            return end_ts >= now - 3600 and end >= now - max_age_seconds
+            # A "current" request may reuse slightly older coverage, but only if it
+            # still reaches the last requested segment; otherwise the newest
+            # segment would come back empty from cache.
+            if end_ts < now - 3600:
+                return False
+            return end >= max(now - max_age_seconds, int(periods[-1].start_ts))
 
         def _fresh(row: dict[str, Any]) -> bool:
             if int(row["end_ts"]) >= now - 3600:
@@ -569,7 +603,10 @@ class CollectionService:
                 with_comments=with_comments,
             )
             target_met = all(
-                cohort.sampled >= min(cohort.member_count, max_users_per_period)
+                cohort.sampled >= (
+                    min(cohort.member_count, max_users_per_period)
+                    if max_users_per_period > 0 else cohort.member_count
+                )
                 for cohort in cached.cohorts
             )
             if target_met:
@@ -587,6 +624,10 @@ class CollectionService:
             except ValueError:
                 cursor = {}
             prior_events = self.db.get_activity_events(forum_name, start_ts, end_ts)
+            if not with_comments:
+                prior_events = [
+                    ev for ev in prior_events if str(ev.get("kind") or "") != "comment"
+                ]
             existing_by_period = [
                 self.db.load_partial_samples(run_key, i) for i in range(len(periods))
             ]

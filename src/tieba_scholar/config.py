@@ -111,6 +111,20 @@ class LLMConfig:
 
     def __post_init__(self) -> None:
         self.provider = (self.provider or "").strip().lower()
+        base = (self.base_url or "").strip()
+        if self.provider == "ollama":
+            if not base or "api.openai.com" in base:
+                base = "http://localhost:11434/v1"
+            if self.model == "gpt-4o-mini":
+                self.model = "llama3.1"
+        elif self.provider == "gemini":
+            if not base or "api.openai.com" in base:
+                base = "https://generativelanguage.googleapis.com/v1beta"
+            if self.model == "gpt-4o-mini":
+                self.model = "gemini-2.5-flash"
+        elif not base:
+            base = "https://api.openai.com/v1"
+        self.base_url = base.rstrip("/")
 
     @property
     def is_configured(self) -> bool:

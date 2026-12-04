@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
+import os
 
 import matplotlib
 matplotlib.use("Agg")
@@ -15,11 +17,15 @@ import numpy as np
 from ..analytics.forum_stats import ForumAnalyticsReport
 from ..analytics.user_stats import UserAnalyticsReport
 
+logger = logging.getLogger(__name__)
+
 
 def _pick_cjk_font() -> str:
-    available = {f.name for f in font_manager.fontManager.ttflist}
-    # Exact names first, then substring prefixes (e.g. TTC families registered as
-    # "Noto Sans CJK JP" / "Source Han Sans SC").
+    override = (os.getenv("TIEBA_CHART_FONT") or "").strip()
+    if override:
+        return override
+    # Sorted for determinism across PYTHONHASHSEED values.
+    available = sorted({f.name for f in font_manager.fontManager.ttflist})
     for name in (
         "Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC",
         "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei",
@@ -27,16 +33,24 @@ def _pick_cjk_font() -> str:
     ):
         if name in available:
             return name
-    for prefix in ("Noto Sans CJK", "Source Han Sans", "Noto Sans SC", "Noto Serif CJK", "WenQuanYi"):
+    # Prefer simplified-Chinese variants before generic CJK families.
+    for prefix in (
+        "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
+        "Source Han Sans CN", "Noto Serif CJK SC", "Noto Sans CJK",
+        "Source Han Sans", "Noto Serif CJK", "WenQuanYi",
+    ):
         for name in available:
             if prefix in name:
                 return name
+    logger.warning("No CJK font found; charts will use DejaVu Sans (Chinese may show as boxes). Set TIEBA_CHART_FONT to a font name.")
     return "DejaVu Sans"
 
 
 _CJK_FONT = _pick_cjk_font()
 matplotlib.rcParams["font.sans-serif"] = [_CJK_FONT, "DejaVu Sans"]
 matplotlib.rcParams["axes.unicode_minus"] = False
+# Forum/user names are external text; a pair of "$" must never be parsed as TeX.
+matplotlib.rcParams["text.parse_math"] = False
 
 
 def _fig_to_b64(fig: Figure) -> str:
@@ -101,10 +115,12 @@ def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
 def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
     """7x24 temporal activity heatmap (CST)."""
     mat = np.asarray(report.heatmap_7x24, dtype=float)
-    if mat.shape != (7, 24) or float(np.nansum(mat)) == 0.0:
+    if mat.shape != (7, 24):
         return ""
     if not np.isfinite(mat).all():
         mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+    if float(mat.sum()) == 0.0:
+        return ""
     fig = Figure(figsize=(9.2, 3.2))
     ax = fig.subplots()
     im = ax.imshow(mat, aspect="auto", cmap="YlGnBu")

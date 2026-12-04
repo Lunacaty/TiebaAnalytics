@@ -215,6 +215,7 @@ class ForumCollector:
         # aborts the whole collection.
         batch_size = max(1, int(getattr(self.gateway.config, "max_concurrency", 8)) * 4)
         samples: list[ForumMemberSample] = []
+        failures = 0
         for start in range(0, total, batch_size):
             batch = qualified[start : start + batch_size]
             results = await run_bounded(
@@ -223,10 +224,19 @@ class ForumCollector:
                 limit=batch_size,
             )
             new_samples = [s for s in results if s is not None]
+            failures += len(batch) - len(new_samples)
             if on_sample is not None:
                 for sample in new_samples:
                     on_sample(sample)
             samples.extend(new_samples)
+            if progress_cb is not None:
+                progress_cb(min(total, start + len(batch)), total)
+        # A wave of failures must not be cached as a legitimate (near-)empty
+        # snapshot; raise so the checkpoint survives and the next run resumes.
+        if total > 0 and (len(samples) == 0 or failures / total > 0.5):
+            raise RuntimeError(
+                f"成员资料抓取失败过多（{failures}/{total}），已中止并保留断点"
+            )
         all_samples_map: dict[str, ForumMemberSample] = {}
         for sample in existing + samples:
             all_samples_map.setdefault(sample.profile.canonical_key, sample)

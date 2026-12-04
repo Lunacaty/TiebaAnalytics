@@ -230,12 +230,25 @@ class ForumActivityHistoryCollector:
         keys = self._identity_keys(entry)
         if not keys:
             return
-        # Prefer portrait as canonical; union every observed alias so the same
-        # person is never split into uid:/portrait/un: rows.
+        # Prefer portrait as canonical; otherwise reuse any alias already mapped
+        # so the same person is never split into uid:/portrait/un: rows.
         portrait = entry["portrait"]
-        canonical = portrait or self._identity.get(keys[0], keys[0])
+        known = next((self._identity[k] for k in keys if k in self._identity), None)
+        canonical = portrait or known or keys[0]
         for alias in keys:
             self._identity[alias] = canonical
+        # A previously-seen alias may point at another bucket: fold it in.
+        for alias in keys:
+            if alias == canonical or alias not in store:
+                continue
+            stale = store.pop(alias)
+            merged = store.get(canonical)
+            if merged is None:
+                store[canonical] = stale
+            else:
+                for field in ("portrait", "user_id", "user_name"):
+                    if stale.get(field):
+                        merged[field] = stale[field]
         existing = store.get(canonical)
         if existing is None:
             store[canonical] = {"user_key": canonical, **entry}
@@ -370,6 +383,7 @@ class ForumActivityHistoryCollector:
         pn = start_page
         scanned = 0
         truncated = False
+        exhausted = False  # a normal termination path was reached
         while pn <= total_page and scanned < max_reply_pages:
             res = await self.gateway.call(
                 client.get_posts,
@@ -382,6 +396,7 @@ class ForumActivityHistoryCollector:
             )
             posts = list(getattr(res, "objs", []) or [])
             if not posts:
+                exhausted = True
                 break
             scanned += 1
             stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
@@ -391,6 +406,7 @@ class ForumActivityHistoryCollector:
                 # Descending order: rest are older. When comments are enabled and
                 # the thread was active recently, keep a few more pages because an
                 # old floor may still carry an in-window 楼中楼.
+                exhausted = True
                 break
             for post in posts:
                 counted += 1
@@ -404,10 +420,12 @@ class ForumActivityHistoryCollector:
                     if cidx is not None:
                         self._record(stores[cidx], events, getattr(comment, "user", None), ct, "comment")
             if not getattr(res, "has_more", False):
+                exhausted = True
                 break
             pn += 1
-        if pn <= total_page and scanned >= max_reply_pages:
-            truncated = True  # budget exhausted while older floors may remain
+        # Only a budget cut-off (not a natural end) counts as truncation.
+        if not exhausted and pn <= total_page and scanned >= max_reply_pages:
+            truncated = True
         return counted, truncated
 
     async def collect_forum_activity_history(
@@ -489,7 +507,8 @@ class ForumActivityHistoryCollector:
             keys = self._identity_keys(event)
             if not keys:
                 continue
-            canonical = str(event.get("portrait") or "") or self._identity.get(keys[0], keys[0])
+            known = next((self._identity[k] for k in keys if k in self._identity), None)
+            canonical = str(event.get("portrait") or "") or known or keys[0]
             for alias in keys:
                 self._identity[alias] = canonical
             event["user_key"] = canonical
@@ -505,6 +524,7 @@ class ForumActivityHistoryCollector:
         truncated = False
         stopped_by_time = False
         reply_failures = 0
+        sample_failures = 0
         reply_truncated_any = False
         last_page = min(total_page, max_pages)
         cursor = resume_cursor or {}
@@ -581,7 +601,7 @@ class ForumActivityHistoryCollector:
         dataset.events = events
         if truncated:
             dataset.note += f" 已达线程/页预算（线程 {max_threads}，页 {max_pages}），采样可能不完整。"
-        elif last_page < total_page:
+        elif not stopped_by_time and last_page < total_page:
             dataset.note += f" 已到页预算 {max_pages}（全吧共 {total_page} 页）。"
         if reply_failures:
             dataset.note += f" 有 {reply_failures} 个帖子的回复抓取失败，已跳过。"
@@ -592,7 +612,7 @@ class ForumActivityHistoryCollector:
         remap: dict[str, UserProfile] = {}
 
         async def _build(entry: dict[str, Any], weight: float) -> ForumMemberSample | None:
-            nonlocal built
+            nonlocal built, sample_failures
             ident: str | int = entry["portrait"] or entry["user_id"] or entry["user_name"]
             profile = UserProfile(
                 portrait=entry["portrait"],
@@ -619,8 +639,11 @@ class ForumActivityHistoryCollector:
                     max_pages=follow_forum_pages,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("activity history follow fetch failed for %s: %s", ident, exc)
-                follows, hidden = [], False  # network failure != privacy hidden
+                # A transient failure must not be stored as "public, follows 0".
+                logger.warning("activity history follow fetch failed for %s: %s", ident, exc)
+                sample_failures += 1
+                built += 1
+                return None
             profile.follow_forums_hidden = hidden
             built += 1
             return ForumMemberSample(
@@ -647,21 +670,34 @@ class ForumActivityHistoryCollector:
             )
             existing_keys: set[str] = set()
             for s in existing_samples:
-                existing_keys.update(self._identity_keys({
+                aliases = self._identity_keys({
                     "portrait": s.profile.portrait,
                     "user_id": s.profile.user_id,
                     "user_name": s.profile.user_name,
-                }))
-                existing_keys.add(s.profile.canonical_key)
+                })
+                existing_keys.update(aliases)
+                canonical = s.profile.canonical_key
+                existing_keys.add(canonical)
+                # Feed the resumed sample's identity back into the alias table so
+                # weights computed from still-uid-keyed events resolve to it.
+                for alias in aliases:
+                    self._identity.setdefault(alias, canonical)
+                    if alias != canonical:
+                        remap.setdefault(alias, s.profile)
+                self._identity.setdefault(canonical, canonical)
             entries = sorted(
                 (e for e in stores[i].values() if e["user_key"] not in existing_keys),
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
             )
-            remaining = max(0, max_users_per_period - len(existing_samples))
+            cap = int(max_users_per_period)
+            if cap > 0:
+                remaining = max(0, cap - len(existing_samples))
+            else:
+                remaining = len(entries)  # 0/negative = unlimited
             if remaining == 0:
                 entries = []
             elif len(entries) > remaining:
-                rng = random.Random(f"{forum_name}:{period.label}:{max_users_per_period}")
+                rng = random.Random(f"{forum_name}:{period.label}:{cap}")
                 entries = rng.sample(entries, remaining)
             samples = await run_bounded(
                 entries,
@@ -731,6 +767,9 @@ class ForumActivityHistoryCollector:
                     unified_ts[i].get(key, []) if i < len(unified_ts) else [],
                     activity_window_hours,
                 )
+        if sample_failures:
+            dataset.truncated = True
+            dataset.note += f" 有 {sample_failures} 名用户的关注吧抓取失败，样本不完整。"
         if progress_cb is not None:
             progress_cb(1, 1)  # signal completion (thread-phase progress is monotonic)
         return dataset

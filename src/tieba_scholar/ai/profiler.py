@@ -102,6 +102,15 @@ class AIProfiler:
                 return res
             except Exception as exc:  # noqa: BLE001
                 logger.warning("LLM user profiling failed (%s); falling back to statistical baseline.", exc)
+                fallback = self._baseline_user_portrait(dataset, report)
+                fallback["_meta"] = {
+                    "mode": "llm_fallback",
+                    "provider": self.llm_config.provider,
+                    "model": self.llm_config.model,
+                    "fallback_from": "llm",
+                    "fallback_reason": type(exc).__name__,
+                }
+                return fallback
 
         return self._baseline_user_portrait(dataset, report)
 
@@ -128,6 +137,15 @@ class AIProfiler:
                 return res
             except Exception as exc:  # noqa: BLE001
                 logger.warning("LLM forum analysis failed (%s); falling back to statistical baseline.", exc)
+                fallback = self._baseline_forum_ecology(report)
+                fallback["_meta"] = {
+                    "mode": "llm_fallback",
+                    "provider": self.llm_config.provider,
+                    "model": self.llm_config.model,
+                    "fallback_from": "llm",
+                    "fallback_reason": type(exc).__name__,
+                }
+                return fallback
 
         return self._baseline_forum_ecology(report)
 
@@ -135,6 +153,7 @@ class AIProfiler:
     def _build_user_prompt_payload(
         dataset: UserDataset, report: UserAnalyticsReport, *, max_sample_texts: int
     ) -> dict[str, Any]:
+        max_sample_texts = max(0, int(max_sample_texts))
         sample_threads = [
             {
                 "fname": t.fname,

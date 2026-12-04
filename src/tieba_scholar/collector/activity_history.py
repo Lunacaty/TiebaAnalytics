@@ -259,6 +259,53 @@ class ForumActivityHistoryCollector:
             else:
                 self._alias_upgrades[alias] = final
 
+    @staticmethod
+    def _key_rank(key: str) -> tuple[int, str]:
+        """Order identity keys by strength: portrait > uid: > un:, then lexicographically."""
+        if key.startswith("uid:"):
+            return (1, key)
+        if key.startswith("un:"):
+            return (2, key)
+        return (0, key)
+
+    def _merge_identity(self, entry: dict[str, Any]) -> tuple[str, set[str]]:
+        """Deterministically merge one identity entry into the alias table.
+
+        Returns ``(canonical_key, old_roots)``. The root used to be picked with
+        ``next(iter(set))``, whose order follows the hash seed: on roughly half of
+        the runs an already-known portrait was downgraded to ``un:``, which broke
+        the link to the ``users`` row and dropped the profile on cache replay.
+        Selection here is total and stable: portrait first, then ``uid:``, then
+        ``un:``, ties broken lexicographically.
+        """
+        keys = self._identity_keys(entry)
+        if not keys:
+            return "", set()
+        portrait = str(entry.get("portrait") or "")
+        old_roots = {self._resolve_identity(k) for k in keys if k in self._identity}
+        candidates = old_roots | set(keys)
+        primary = portrait or min(candidates, key=self._key_rank)
+        canonical = self._resolve_identity(primary)
+        # Path-compress every alias pointing at a folded root, checking the
+        # *resolved* target so multi-hop nodes are compressed too, and overwrite
+        # the upgrade record (a second upgrade must move the alias onward).
+        # Collect first, then rewrite: mutating the table while resolving would
+        # change the result of the next lookup.
+        stale_aliases = [
+            alias
+            for alias, target in self._identity.items()
+            if alias != canonical and self._resolve_identity(target) in old_roots
+        ]
+        for alias in stale_aliases:
+            self._identity[alias] = canonical
+            self._alias_upgrades[alias] = canonical
+        for root in old_roots:
+            if root != canonical:
+                self._alias_upgrades[root] = canonical
+        for alias in keys:
+            self._identity[alias] = canonical
+        return canonical, old_roots
+
     def _record(
         self,
         store: dict[str, dict[str, Any]],
@@ -274,29 +321,10 @@ class ForumActivityHistoryCollector:
             "user_id": int(getattr(user, "user_id", 0) or 0),
             "user_name": str(getattr(user, "user_name", "") or ""),
         }
-        keys = self._identity_keys(entry)
-        if not keys:
+        canonical, old_roots = self._merge_identity(entry)
+        if not canonical:
             return
-        # Prefer portrait as canonical; otherwise reuse any alias already mapped
-        # so the same person is never split into uid:/portrait/un: rows.
-        portrait = entry["portrait"]
-        old_roots = {self._resolve_identity(k) for k in keys if k in self._identity}
-        canonical = self._resolve_identity(portrait or (next(iter(old_roots)) if old_roots else keys[0]))
-        if old_roots:
-            # Path compression across every alias pointing at any prior root,
-            # and an unconditional upgrade record: a user first seen as uid:100
-            # in an earlier period must still remap to the portrait later.
-            for alias, target in list(self._identity.items()):
-                if target in old_roots and alias != canonical:
-                    self._identity[alias] = canonical
-                    # Overwrite, never setdefault: a second upgrade must move this
-                    # alias to the newest canonical key, not keep the stale root.
-                    self._alias_upgrades[alias] = canonical
-        for root in old_roots:
-            if root != canonical:
-                self._alias_upgrades[root] = canonical
-        for alias in keys:
-            self._identity[alias] = canonical
+        keys = self._identity_keys(entry)
         # Fold every bucket keyed by a previous root (or by another alias of
         # this entry) into the canonical bucket, so a multi-hop upgrade
         # (un:alice -> uid:100 -> tb.1.aaa) never leaves a second entity.
@@ -469,7 +497,9 @@ class ForumActivityHistoryCollector:
         if not tid or int(getattr(thread, "reply_num", 0) or 0) <= 0:
             return 0, False
         min_start = periods[0].start_ts
-        end_ts = periods[-1].end_ts
+        # periods are sorted by start, so the last one is not the latest end:
+        # a nested interval ([100,500] then [200,300]) would truncate the window.
+        end_ts = max(p.end_ts for p in periods)
         thread_last = int(getattr(thread, "last_time", 0) or 0)
         first = await self.gateway.call(
             client.get_posts,
@@ -572,7 +602,7 @@ class ForumActivityHistoryCollector:
         self._alias_upgrades = {}
         periods = sorted(periods, key=lambda p: p.start_ts)
         min_start = periods[0].start_ts
-        max_end = periods[-1].end_ts
+        max_end = max(p.end_ts for p in periods)
 
         # Respect aiotieba's value ranges to avoid raising inside get_posts.
         rn = max(2, min(30, int(rn)))
@@ -625,13 +655,18 @@ class ForumActivityHistoryCollector:
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
         events: list[dict[str, Any]] = list(prior_events or [])
         for event in events:
-            keys = self._identity_keys(event)
-            if not keys:
+            # Same deterministic merge as the live scan: restoring row by row
+            # without folding prior roots split one user into un:/uid:/portrait
+            # entities and re-fetched the same profile several times.
+            canonical, _ = self._merge_identity(
+                {
+                    "portrait": str(event.get("portrait") or ""),
+                    "user_id": int(event.get("user_id", 0) or 0),
+                    "user_name": str(event.get("user_name") or ""),
+                }
+            )
+            if not canonical:
                 continue
-            known = next((self._identity[k] for k in keys if k in self._identity), None)
-            canonical = self._resolve_identity(str(event.get("portrait") or "") or known or keys[0])
-            for alias in keys:
-                self._identity[alias] = canonical
             # Registering the keys above may itself be an alias upgrade for an
             # event restored earlier, so every event is resolved a second time.
             event["user_key"] = self._resolve_identity(canonical)
@@ -649,12 +684,18 @@ class ForumActivityHistoryCollector:
         for event in events:
             idx = self._period_index(periods, int(event["ts"]))
             if idx is not None:
-                stores[idx].setdefault(event["user_key"], {
-                    "user_key": event["user_key"],
-                    "user_id": int(event.get("user_id", 0) or 0),
-                    "portrait": event.get("portrait", ""),
-                    "user_name": event.get("user_name", ""),
-                })
+                entry = stores[idx].setdefault(
+                    event["user_key"],
+                    {"user_key": event["user_key"], "user_id": 0, "portrait": "", "user_name": ""},
+                )
+                # Merge rather than keep the first row: an early event may carry
+                # only a user_name while a later one has the portrait, and the
+                # entry feeds profile resolution — losing the portrait there
+                # resolved the user back down to un: and rewrote the good key.
+                for name in ("portrait", "user_id", "user_name"):
+                    value = event.get(name)
+                    if value:
+                        entry[name] = value
         truncated = False
         stopped_by_time = False
         cursor = resume_cursor or {}
@@ -782,10 +823,23 @@ class ForumActivityHistoryCollector:
                 logger.debug("activity history profile resolve failed for %s: %s", ident, exc)
             # Keep archived event keys aligned with the profile's canonical key
             # (portrait may have been filled in during resolve).
-            entry_key = self._entry_key(entry)
             canonical = profile.canonical_key
-            if entry_key and canonical and entry_key != canonical:
-                remap[entry_key] = profile
+            # Remap every key this entry could have been persisted under, not just
+            # the derived one: a user first seen as user_name="alice" stored rows
+            # under "un:alice", while _entry_key() now derives "uid:100" once the
+            # same entry learned a user_id. Missing "un:alice" left both rows in
+            # SQLite, inflating member_count and missing the cache forever.
+            persisted_keys = {str(entry.get("user_key") or ""), self._entry_key(entry)}
+            persisted_keys.update(self._identity_keys(entry))
+            for stale in persisted_keys:
+                if not stale or not canonical or stale == canonical:
+                    continue
+                if self._key_rank(stale) < self._key_rank(canonical):
+                    # Resolution produced a weaker identity (portrait -> un:),
+                    # e.g. because the profile call failed. Never downgrade.
+                    continue
+                remap.setdefault(stale, profile)
+                self._alias_upgrades[stale] = canonical
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(
                     profile.canonical_key,
@@ -904,6 +958,18 @@ class ForumActivityHistoryCollector:
                 }
                 for old, profile in remap.items()
             }
+        # Absorb profile-resolution remaps *before* the upgrades are normalized:
+        # otherwise a scan-time upgrade (un:alice -> uid:100) is normalized while
+        # uid:100 still has no target, and SQLite later moves un:alice into the
+        # just-emptied uid:100 bucket instead of onto the final portrait.
+        for old, profile in remap.items():
+            self._identity[old] = profile.canonical_key
+            for alias in self._identity_keys({
+                "portrait": profile.portrait,
+                "user_id": profile.user_id,
+                "user_name": profile.user_name,
+            }):
+                self._identity[alias] = profile.canonical_key
         # Folded aliases (uid: -> portrait) must be written back even when the
         # profile happened to resolve without an extra remap entry. Targets are
         # normalized to the *final* canonical key and profile-backed entries are
@@ -932,16 +998,6 @@ class ForumActivityHistoryCollector:
                     "portrait": final if final.startswith("tb.") else "",
                     "user_name": "",
                 }
-        # Normalize once more (profile resolution may have upgraded uid: to a
-        # portrait), then recompute weights/member_count on the unified keys.
-        for old, profile in remap.items():
-            self._identity[old] = profile.canonical_key
-            for alias in self._identity_keys({
-                "portrait": profile.portrait,
-                "user_id": profile.user_id,
-                "user_name": profile.user_name,
-            }):
-                self._identity[alias] = profile.canonical_key
         for event in events:
             event["user_key"] = self._resolve_identity(event["user_key"])
         # Final pass: key unification above may collapse two formerly distinct

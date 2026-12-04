@@ -144,6 +144,16 @@ class CollectionService:
         self.gateway = gateway
         self._locks: dict[tuple[Any, ...], list[Any]] = {}
 
+    @staticmethod
+    async def _off_loop(fn, *args, **kwargs):
+        """Run a blocking SQLite call on a worker thread.
+
+        Every ScholarDatabase method opens its own connection, so moving the
+        multi-second snapshot/profile writes off the event loop is safe and keeps
+        concurrent aiotieba requests (and cancellation) responsive.
+        """
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
     def _mark_interrupted(self, run_key: str, exc: BaseException) -> None:
         if isinstance(exc, (ValueError, TypeError)):
             self.db.update_run(run_key, stage="failed", status="failed")
@@ -208,13 +218,13 @@ class CollectionService:
             entry = self.db.get_cache(key)
             if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
                 try:
-                    return self.db.load_forum_snapshot(entry["ref_id"])
+                    return await self._off_loop(self.db.load_forum_snapshot, entry["ref_id"])
                 except KeyError:
                     pass
 
         existing: list[ForumMemberSample] = []
         if run is not None and run.get("status") == "running" and not restart:
-            existing = self.db.load_partial_samples(run_key)
+            existing = await self._off_loop(self.db.load_partial_samples, run_key)
         self.db.start_run(run_key, "forum_composition", {
             "forum": forum_name, "strategy": strategy, "pages": pages,
             "level_to_out": level_to_out, "level_to_valid": level_to_valid, "max_members": max_members,
@@ -232,12 +242,18 @@ class CollectionService:
                 on_sample=buffer.add,
             )
         except BaseException as exc:
-            buffer.flush()  # keep every sample already fetched for the resume
+            # flush() can itself fail on a locked database; letting it escape would
+            # skip the interrupted marker and lose the original traceback.
+            try:
+                buffer.flush()  # keep every sample already fetched for the resume
+            except Exception as flush_exc:  # noqa: BLE001
+                logger.warning("flush while interrupting failed: %s", flush_exc, exc_info=True)
             self._mark_interrupted(run_key, exc)
             raise
         buffer.flush()
-        self.db.save_forum_snapshot(meta, samples)
-        self.db.put_cache(
+        await self._off_loop(self.db.save_forum_snapshot, meta, samples)
+        await self._off_loop(
+            self.db.put_cache,
             key,
             "forum",
             {"forum": forum_name, "strategy": strategy, "pages": pages,
@@ -288,7 +304,10 @@ class CollectionService:
                 # Valid JSON that is not an object ("null"/"[]") must not crash
                 # the resume path; treat it as no checkpoint at all.
                 cursor = {}
-            completed = list(cursor.get("completed", []))
+            raw_completed = cursor.get("completed", [])
+            # A corrupted checkpoint may hold null or a number here; iterating it
+            # used to raise TypeError and abort the resume instead of restarting it.
+            completed = list(raw_completed) if isinstance(raw_completed, list) else []
             user_key = cursor.get("user_key")
             if user_key:
                 try:
@@ -326,7 +345,8 @@ class CollectionService:
             self._mark_interrupted(run_key, exc)
             raise
         self.db.save_user_dataset(dataset)
-        self.db.put_cache(
+        await self._off_loop(
+            self.db.put_cache,
             key,
             "user",
             {"identifier": identifier, "thread_pages": thread_pages,
@@ -462,12 +482,13 @@ class CollectionService:
         except BaseException as exc:
             self._mark_interrupted(run_key, exc)
             raise
-        self.db.save_profiles_and_follows_batch(
+        await self._off_loop(
+            self.db.save_profiles_and_follows_batch,
             [
                 (sample.profile, sample.followed_forums)
                 for cohort in dataset.cohorts
                 for sample in cohort.samples
-            ]
+            ],
         )
         # Note the two distinct semantics restored here: ``truncated`` means
         # *incomplete* (failures / shrunken member list) and alone forbids
@@ -477,7 +498,8 @@ class CollectionService:
         incomplete = bool(dataset.truncated or initial_truncated or partial_truncated)
         dataset.truncated = incomplete
         if not incomplete:
-            self.db.put_cache(
+            await self._off_loop(
+                self.db.put_cache,
                 key,
                 "member_history",
                 {"forum": forum_name, "cohorts": cohorts, "sample": sample_per_cohort,
@@ -485,10 +507,13 @@ class CollectionService:
                 payload=dataset.to_payload(),
                 coverage_end_ts=int(time.time()),
             )
-        self.db.finish_run(run_key)
-        self.db.delete_cache_entry(partial_key)
-        if incomplete:
-            dataset.note += " 结果不完整（历史批次失败或成员列表缩水），未写入长期缓存（下次将重新采集）。"
+            self.db.finish_run(run_key)
+            self.db.delete_cache_entry(partial_key)
+        else:
+            # Destroying the checkpoint of an incomplete run threw away every
+            # finished cohort, so the next attempt had to re-crawl from scratch.
+            self.db.update_run(run_key, stage="interrupted", status="running")
+            dataset.note += " 结果不完整（历史批次失败或成员列表缩水），未写入长期缓存（断点已保留，可续采）。"
         return dataset
 
     # ------------------------------------------------------------------ #
@@ -510,7 +535,9 @@ class CollectionService:
         activity_window_hours: float = 8.0,
         with_comments: bool = True,
     ) -> ActivityHistoryDataset:
-        events = self.db.get_activity_events(forum_name, periods[0].start_ts, periods[-1].end_ts)
+        events = self.db.get_activity_events(
+            forum_name, periods[0].start_ts, max(p.end_ts for p in periods)
+        )
         if not with_comments:
             events = [ev for ev in events if str(ev.get("kind") or "") != "comment"]
         period_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
@@ -616,12 +643,19 @@ class CollectionService:
             raise ValueError("至少需要一个时间段")
         periods = sorted(periods, key=lambda p: p.start_ts)
         start_ts = periods[0].start_ts
-        end_ts = periods[-1].end_ts
+        end_ts = max(p.end_ts for p in periods)
         now = int(time.time())
         effective_end = min(end_ts, now)
-        contiguous = all(
-            periods[i].start_ts <= periods[i - 1].end_ts + 1 for i in range(1, len(periods))
-        )
+        # Compare against the running maximum end, not just the previous period:
+        # with a nested interval the window [previous.end, max_end] is still
+        # covered and a pairwise check would wrongly mark the run discontinuous.
+        contiguous = True
+        running_end = periods[0].end_ts
+        for period in periods[1:]:
+            if period.start_ts > running_end + 1:
+                contiguous = False
+                break
+            running_end = max(running_end, period.end_ts)
         period_sig = "|".join(f"{p.label}:{p.start_ts}-{p.end_ts}" for p in periods)
         run_key = (
             f"run:activity:{forum_name}|{sort}|{period_sig}|m{max_pages}|t{max_threads}"
@@ -746,19 +780,24 @@ class CollectionService:
                 on_sample_period=_on_sample_period,
             )
         except BaseException as exc:
-            buffer.flush()  # keep already-collected per-period samples
+            try:
+                buffer.flush()  # keep already-collected per-period samples
+            except Exception as flush_exc:  # noqa: BLE001
+                logger.warning("flush while interrupting failed: %s", flush_exc, exc_info=True)
             self._mark_interrupted(run_key, exc)
             raise
         buffer.flush()
-        self.db.add_activity_events(forum_name, dataset.events)
+        await self._off_loop(self.db.add_activity_events, forum_name, dataset.events)
         if dataset.event_remap:
-            self.db.remap_activity_user_keys(forum_name, dataset.event_remap)
+            await self._off_loop(
+                self.db.remap_activity_user_keys, forum_name, dataset.event_remap
+            )
         items = [
             (sample.profile, sample.followed_forums)
             for cohort in dataset.cohorts
             for sample in cohort.samples
         ]
-        self.db.save_profiles_and_follows_batch(items)
+        await self._off_loop(self.db.save_profiles_and_follows_batch, items)
         if not dataset.truncated and contiguous and effective_end >= start_ts:
             self.db.set_activity_coverage(
                 forum_name,

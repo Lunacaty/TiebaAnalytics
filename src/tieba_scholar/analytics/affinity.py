@@ -393,6 +393,8 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     axis explains. Distance between two forums in this space equals their
     chi-square distance.
     """
+    # Negative dims slipped through and produced u[:, :-1] slices.
+    dims = max(0, int(dims))
     n = table.counts
     total = float(n.sum())
     if total <= 0 or len(table.forums) < 2:
@@ -451,7 +453,11 @@ def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2)
     k = min(dims, n)
     positive = np.clip(eigvals[:k], 0.0, None)
     coords = eigvecs[:, :k] * np.sqrt(positive)
-    total = float(np.clip(eigvals, 0.0, None).sum()) or 1.0
+    total = float(np.clip(eigvals, 0.0, None).sum())
+    if total <= _ZERO_INERTIA_TOL:
+        # Identical compositions leave only IEEE-754 noise (~1e-17 positive
+        # eigenvalues); dividing it by itself reported a bogus 100% explained.
+        return Embedding({label: [0.0] * dims for label in labels}, [0.0] * dims)
     explained = (positive / total).tolist() + [0.0] * (dims - k)
     coordinates = {
         label: [round(v, 5) for v in coords[i].tolist() + [0.0] * (dims - k)]

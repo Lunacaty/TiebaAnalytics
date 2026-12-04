@@ -45,11 +45,38 @@ def _require_text(obj: dict[str, Any], key: str) -> None:
         raise ValueError(f"LLM 输出缺少文本字段 {key}")
 
 
-def _require_string_list(obj: dict[str, Any], key: str) -> None:
-    if key in obj:
-        value = obj.get(key)
-        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            raise ValueError(f"{key} 必须是字符串列表")
+def _require_string_list(obj: dict[str, Any], key: str, *, required: bool = False) -> None:
+    """Validate a string-list field.
+
+    ``required`` closes a validation hole: a missing key used to pass silently,
+    so a response without methodological_limitations was accepted as valid and
+    never fell back to the offline portrait.
+    """
+    if key not in obj:
+        if required:
+            raise ValueError(f"LLM 输出缺少列表字段 {key}")
+        return
+    value = obj.get(key)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{key} 必须是字符串列表")
+
+
+def _require_clusters(obj: dict[str, Any], key: str, fields: tuple[str, ...]) -> None:
+    """Validate that each cluster object carries its required fields with the right types."""
+    clusters = obj.get(key)
+    if not isinstance(clusters, list) or not all(isinstance(item, dict) for item in clusters):
+        raise ValueError(f"{key} 必须是对象列表")
+    for item in clusters:
+        for name in fields:
+            if name not in item:
+                raise ValueError(f"{key} 的元素缺少字段 {name}")
+        for name in fields:
+            value = item[name]
+            if isinstance(value, list):
+                if not all(isinstance(entry, str) for entry in value):
+                    raise ValueError(f"{key}.{name} 必须是字符串列表")
+            elif not isinstance(value, str):
+                raise ValueError(f"{key}.{name} 必须是字符串")
 
 
 def _validate_user_result(result: dict[str, Any]) -> None:
@@ -64,18 +91,20 @@ def _validate_user_result(result: dict[str, Any]) -> None:
         raise ValueError("discourse_and_style 必须是对象")
     _require_text(discourse, "tone_profile")
     _require_text(discourse, "interaction_pattern")
-    clusters = result.get("interest_clusters")
-    if not isinstance(clusters, list) or not all(isinstance(item, dict) for item in clusters):
-        raise ValueError("interest_clusters 必须是对象列表")
-    _require_string_list(result, "research_hypotheses")
-    _require_string_list(result, "methodological_limitations")
+    _require_clusters(
+        result, "interest_clusters", ("cluster", "evidence_forums", "intensity", "interpretation")
+    )
+    _require_string_list(result, "methodological_limitations", required=True)
     _require_string_list(discourse, "evidence_quotes")
-    if "confidence_score" in result and result["confidence_score"] is not None:
-        score = result["confidence_score"]
-        if isinstance(score, bool) or not isinstance(score, (int, float)):
-            raise ValueError("confidence_score 必须是 0..1 的数值")
-        if not 0.0 <= float(score) <= 1.0:
-            raise ValueError("confidence_score 必须在 [0, 1]")
+    # The user-profile schema has no research_hypotheses field; requiring it here
+    # rejected perfectly valid responses.
+    score = result.get("confidence_score")
+    if score is None:
+        raise ValueError("LLM 输出缺少 confidence_score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ValueError("confidence_score 必须是 0..1 的数值")
+    if not 0.0 <= float(score) <= 1.0:
+        raise ValueError("confidence_score 必须在 [0, 1]")
 
 
 def _validate_forum_result(result: dict[str, Any]) -> None:
@@ -84,10 +113,10 @@ def _validate_forum_result(result: dict[str, Any]) -> None:
     _require_text(result, "executive_summary")
     _require_text(result, "structural_diversity_assessment")
     _require_text(result, "stratification_and_geography")
-    clusters = result.get("subculture_clusters")
-    if not isinstance(clusters, list) or not all(isinstance(item, dict) for item in clusters):
-        raise ValueError("subculture_clusters 必须是对象列表")
-    _require_string_list(result, "methodological_caveats")
+    _require_clusters(
+        result, "subculture_clusters", ("cluster_name", "representative_forums", "statistical_basis")
+    )
+    _require_string_list(result, "methodological_caveats", required=True)
     _require_string_list(result, "research_hypotheses")
 
 
@@ -177,6 +206,13 @@ class AIProfiler:
         dataset: UserDataset, report: UserAnalyticsReport, *, max_sample_texts: int
     ) -> dict[str, Any]:
         max_sample_texts = max(0, int(max_sample_texts))
+        # Reserve a floor for each side: filling the quota with threads first left
+        # an active poster's replies (the main signal for interaction style) with
+        # zero samples whenever the thread count reached the cap.
+        floor = max_sample_texts // 2
+        post_quota = min(len(dataset.posts), floor)
+        thread_quota = min(len(dataset.threads), max_sample_texts - post_quota)
+        post_quota = min(len(dataset.posts), max_sample_texts - thread_quota)
         sample_threads = [
             {
                 "fname": t.fname,
@@ -185,9 +221,9 @@ class AIProfiler:
                 "reply_num": t.reply_num,
                 "agree": t.agree,
             }
-            for t in dataset.threads[:max_sample_texts]
+            for t in dataset.threads[:thread_quota]
         ]
-        remaining_quota = max(0, max_sample_texts - len(sample_threads))
+        remaining_quota = post_quota
         sample_posts = [
             {
                 "fname": p.fname,
@@ -313,7 +349,11 @@ class AIProfiler:
         return {
             "executive_summary": (
                 f"「{report.meta.forum_name}吧」本次通过 {report.meta.sampling_strategy} 采集 "
-                f"{report.meta.total_sampled_users} 名达标成员（有效公开样本 {report.valid_user_count}，"
+                # The report's own user tiers are what the analysis actually saw;
+                # meta.total_sampled_users is a caller-supplied value that is often
+                # left at 0, which produced "采集 0 名达标成员（有效公开样本 2）".
+                f"{sum(report.user_tiers.values()) or report.meta.total_sampled_users} 名达标成员"
+                f"（有效公开样本 {report.valid_user_count}，"
                 f"隐私隐藏率 {report.privacy_hidden_rate:.1%}），整体表现为{openness}（Shannon H={report.shannon_entropy_bits:.2f} bits）。"
             ),
             "subculture_clusters": [

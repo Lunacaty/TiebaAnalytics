@@ -21,6 +21,10 @@ from ..config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_PAGES, MAX_MEMBER_SAMPLES
 
 logger = logging.getLogger(__name__)
 
+#: Above this share of failed member fetches the snapshot is refused rather
+#: than cached as complete; below it the loss is recorded in the metadata.
+FAILURE_ABORT_RATIO = 0.05
+
 
 def _level_of(obj: Any, default: int = 0) -> int:
     """Read .level without turning a legitimate 0 into something else.
@@ -211,6 +215,12 @@ class ForumCollector:
                 try:
                     enriched = await self.user_collector.resolve_profile(id_arg)
                     if enriched.portrait or enriched.user_id:
+                        # A partial enrichment may come back without a portrait;
+                        # replacing the profile wholesale then downgraded the
+                        # canonical key and detached the sample from its user row.
+                        for name in ("portrait", "user_id", "user_name", "nick_name"):
+                            if not getattr(enriched, name) and getattr(prof, name):
+                                setattr(enriched, name, getattr(prof, name))
                         prof = enriched
                         id_arg = prof.user_id or prof.portrait or id_arg
                 except Exception as exc:  # noqa: BLE001
@@ -249,9 +259,11 @@ class ForumCollector:
             samples.extend(new_samples)
             if progress_cb is not None:
                 progress_cb(min(total, start + len(batch)), total)
-        # A wave of failures must not be cached as a legitimate (near-)empty
-        # snapshot; raise so the checkpoint survives and the next run resumes.
-        if total > 0 and (len(samples) == 0 or failures / total > 0.5):
+        # A wave of failures must not be cached as a legitimate snapshot. The old
+        # ceiling allowed up to 50% of members to vanish silently and then cached
+        # the result for days with no trace; anything above 5% aborts so the
+        # checkpoint survives, and a smaller loss is recorded on the snapshot.
+        if total > 0 and (len(samples) == 0 or failures / total > FAILURE_ABORT_RATIO):
             raise RuntimeError(
                 f"成员资料抓取失败过多（{failures}/{total}），已中止并保留断点"
             )
@@ -280,6 +292,7 @@ class ForumCollector:
             valid_users=valid_users,
             hidden_users=hidden_users,
             filtered_low_level_users=filtered_low,
+            failed_users=failures,
         )
         return meta, all_samples
 

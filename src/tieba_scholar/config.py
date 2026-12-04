@@ -129,6 +129,11 @@ class TiebaConfig:
     proxy: str | None = None
 
     def __post_init__(self) -> None:
+        # Credentials read from .env routinely carry a trailing newline; an
+        # unstripped token fails authentication with a confusing upstream error.
+        self.bduss = str(self.bduss or "").strip()
+        self.stoken = str(self.stoken or "").strip()
+        self.proxy = str(self.proxy).strip() if self.proxy else None
         # NaN/inf would hang the rate limiter or the retry backoff, so every
         # numeric field is coerced to a finite value and falls back to default.
         self.max_concurrency = _finite_int(self.max_concurrency, 12, minimum=1)
@@ -147,6 +152,9 @@ def _is_openai_default(url: str) -> bool:
     return host == "api.openai.com"
 
 
+_SUPPORTED_PROVIDERS = frozenset({"openai_compatible", "gemini", "ollama", "offline"})
+
+
 @dataclass(slots=True)
 class LLMConfig:
     provider: str = "openai_compatible"  # "openai_compatible" | "gemini" | "ollama" | "offline"
@@ -158,6 +166,12 @@ class LLMConfig:
 
     def __post_init__(self) -> None:
         self.provider = (self.provider or "").strip().lower()
+        # An unknown provider used to fall through to the OpenAI branch yet still
+        # report is_configured=True, so a typo in .env quietly called the wrong API.
+        if self.provider not in _SUPPORTED_PROVIDERS:
+            raise ValueError(
+                f"未知的 LLM_PROVIDER: {self.provider!r}（可选: {sorted(_SUPPORTED_PROVIDERS)}）"
+            )
         self.api_key = (self.api_key or "").strip()
         self.model = (self.model or "").strip() or "gpt-4o-mini"
         base = (self.base_url or "").strip()
@@ -212,6 +226,13 @@ class AppConfig:
     db_path: Path = Path("data/tieba_scholar.db")
     output_dir: Path = Path("outputs")
     api_token: str = ""
+
+    def __post_init__(self) -> None:
+        # Callers (and tests) construct AppConfig directly with str paths; without
+        # this every db_path operation raised on a plain string.
+        self.db_path = Path(self.db_path)
+        self.output_dir = Path(self.output_dir)
+        self.api_token = str(self.api_token or "").strip()
 
     @classmethod
     def from_env(cls, dotenv_path: str | Path = ".env") -> "AppConfig":

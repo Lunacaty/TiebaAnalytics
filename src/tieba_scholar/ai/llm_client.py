@@ -16,6 +16,22 @@ from ..config import LLMConfig
 _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
+#: A response that starts inside a reasoning block (truncated by max_tokens).
+_THINK_OPEN = re.compile(r"^<think\b", re.IGNORECASE)
+
+
+def _strip_outer_fence(text: str) -> str:
+    """Remove one enclosing ``` / ```json fence, keeping the body intact."""
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return text
+    if not lines[0].strip().lower().startswith("```"):
+        return text
+    if lines[-1].strip() != "```":
+        return text
+    return "\n".join(lines[1:-1]).strip()
+
+
 def _extract_json_block(text: str) -> dict[str, Any]:
     """Extract the intended JSON object from an LLM response.
 
@@ -38,6 +54,12 @@ def _extract_json_block(text: str) -> dict[str, Any]:
         whole = None
     if isinstance(whole, dict):
         return whole
+
+    if _THINK_OPEN.match(text.strip()) and "</think" not in text.lower():
+        # A reasoning model truncated by max_tokens answers with only the opening
+        # tag; scanning that text would return the schema example from inside the
+        # chain of thought as if it were the final answer.
+        raise ValueError("LLM 推理块未闭合（可能被 max_tokens 截断）")
 
     cleaned, explicit = re.subn(
         r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.DOTALL | re.IGNORECASE
@@ -71,8 +93,23 @@ def _parse_json_candidate(chunk: str) -> dict[str, Any] | None:
         if isinstance(obj, dict):
             return obj
 
-    # 2) Last valid fenced block wins (models put the final answer at the end).
-    blocks = re.findall(r"```(?:json)?\s*(.*?)```", chunk, flags=re.DOTALL)
+    # 2) Whole payload wrapped in one fence: strip it before scanning blocks.
+    #    The block regex is not aware of JSON string context, so a field quoting
+    #    a ``` snippet would otherwise truncate the real object and let a later
+    #    example win.
+    unfenced = _strip_outer_fence(stripped)
+    if unfenced != stripped:
+        try:
+            obj = json.loads(unfenced)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict):
+            return obj
+
+    # 3) Last valid fenced block wins (models put the final answer at the end).
+    # re.IGNORECASE: models emit ```JSON too, and a missed fence falls through to
+    # the raw scan below, which prefers a trailing {...} over the real answer.
+    blocks = re.findall(r"```(?:json)?\s*(.*?)```", chunk, flags=re.DOTALL | re.IGNORECASE)
     for block in reversed(blocks):
         try:
             obj = json.loads(block.strip())
@@ -81,7 +118,7 @@ def _parse_json_candidate(chunk: str) -> dict[str, Any] | None:
         if isinstance(obj, dict):
             return obj
 
-    # 3) Linear scan over raw text; return the last complete object.
+    # 4) Linear scan over raw text; return the last complete object.
     decoder = json.JSONDecoder()
     index = chunk.find("{")
     last: dict[str, Any] | None = None
@@ -188,10 +225,16 @@ class AsyncLLMClient:
         content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, list):
             # OpenRouter/LiteLLM style: [{"type": "text", "text": "..."}]
+            # Skip reasoning segments: gateways such as OpenRouter/LiteLLM return
+            # an untagged thinking part next to the answer, and concatenating it
+            # prepends chain-of-thought to the JSON payload.
             content = "".join(
                 str(part.get("text", ""))
                 for part in content
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
+                if isinstance(part, dict)
+                and isinstance(part.get("text"), str)
+                and part.get("type") in (None, "text", "output_text")
+                and not part.get("thought")
             )
         if not isinstance(content, str) or not content.strip():
             raise ValueError("LLM 响应 content 为空")

@@ -5,12 +5,14 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -56,13 +58,10 @@ _AUTHORIZER_ALLOWED_ACTIONS = frozenset(
     if hasattr(sqlite3, name)
 )
 
-# 连接自身的只读开关：编译期会被反复查询，放行。
-_AUTHORIZER_SAFE_PRAGMAS = frozenset({"query_only"})
-
-
-def _mentions_pragma_table_function(lowered: str) -> bool:
-    """True when the statement text references a pragma_* table-valued function."""
-    return re.search(r"\bpragma_[a-z0-9_]+", lowered) is not None
+# 只读查询会被 SQLite 自身反复查询、且不泄露任何信息的 PRAGMA：
+# - query_only：连接自身的只读开关；
+# - data_version：FTS5 MATCH 编译期会读它，拦下会让所有 FTS5 虚表查询失败。
+_AUTHORIZER_SAFE_PRAGMAS = frozenset({"query_only", "data_version"})
 
 
 def _readonly_authorizer(
@@ -124,6 +123,7 @@ CREATE TABLE IF NOT EXISTS forum_snapshots (
     valid_users INTEGER DEFAULT 0,
     hidden_users INTEGER DEFAULT 0,
     filtered_low_level_users INTEGER DEFAULT 0,
+    failed_users INTEGER DEFAULT 0,
     parent_snapshot_id TEXT,
     scoped_follows INTEGER DEFAULT 0,
     created_at TEXT NOT NULL
@@ -225,6 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_follow_forums_fname ON user_follow_forums(fname);
 CREATE INDEX IF NOT EXISTS idx_user_posts_time ON user_posts(user_key, create_time);
 CREATE INDEX IF NOT EXISTS idx_user_threads_time ON user_threads(user_key, create_time);
 CREATE INDEX IF NOT EXISTS idx_users_name ON users(user_name);
+CREATE INDEX IF NOT EXISTS idx_users_user_id ON users(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_nick ON users(nick_name);
 CREATE INDEX IF NOT EXISTS idx_users_ip ON users(ip_location);
 CREATE INDEX IF NOT EXISTS idx_users_gender ON users(gender);
@@ -257,6 +258,8 @@ CREATE TABLE IF NOT EXISTS activity_events (
 );
 CREATE INDEX IF NOT EXISTS idx_activity_events_ts ON activity_events(forum_name, ts);
 CREATE INDEX IF NOT EXISTS idx_activity_events_user ON activity_events(user_key);
+CREATE INDEX IF NOT EXISTS idx_snapshot_follows_user ON snapshot_member_follows(user_key);
+CREATE INDEX IF NOT EXISTS idx_ai_analyses_target ON ai_analyses(target_type, target_key, analysis_id DESC);
 
 -- Covered calendar window per forum for activity-mode archives
 CREATE TABLE IF NOT EXISTS activity_coverage (
@@ -312,23 +315,32 @@ CREATE TABLE IF NOT EXISTS collection_partial_samples (
     follows_json TEXT NOT NULL,
     PRIMARY KEY (run_key, period_index, user_key)
 );
+CREATE INDEX IF NOT EXISTS idx_partial_samples_user ON collection_partial_samples(user_key);
 """
 
 
 # FTS5 full-text indexes (kept separate so the core schema still works on
 # SQLite builds without FTS5). Trigram tokenizer gives CJK-friendly substring
 # matching (queries of >= 3 characters).
-FTS_SCHEMA_SQL = """
-CREATE VIRTUAL TABLE IF NOT EXISTS users_fts USING fts5(
-    user_key UNINDEXED, nick_name, user_name, sign, tokenize='trigram'
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS user_threads_fts USING fts5(
-    user_key UNINDEXED, tid UNINDEXED, fname UNINDEXED, title, text, tokenize='trigram'
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS user_posts_fts USING fts5(
-    user_key UNINDEXED, pid UNINDEXED, fname UNINDEXED, thread_title, text, tokenize='trigram'
-);
-"""
+#: Column list appended after rowid when re-inserting a refreshed FTS row.
+_FTS_COLUMNS = {
+    "users_fts": ", user_key, nick_name, user_name, sign",
+    "user_threads_fts": ", user_key, tid, fname, title, text",
+    "user_posts_fts": ", user_key, pid, fname, thread_title, text",
+}
+
+#: SQLite integers are signed 64-bit; anything outside raises OverflowError.
+MAX_SQLITE_INT = (1 << 63) - 1
+MIN_SQLITE_INT = -(1 << 63)
+
+FTS_SCHEMA_STATEMENTS = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS users_fts USING fts5("
+    "user_key UNINDEXED, nick_name, user_name, sign, tokenize='trigram')",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS user_threads_fts USING fts5("
+    "user_key UNINDEXED, tid UNINDEXED, fname UNINDEXED, title, text, tokenize='trigram')",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS user_posts_fts USING fts5("
+    "user_key UNINDEXED, pid UNINDEXED, fname UNINDEXED, thread_title, text, tokenize='trigram')",
+)
 
 # Avoid re-scanning all FTS tables on every ScholarDatabase() within a process.
 _FTS_CHECKED: set[tuple[str, int, int]] = set()
@@ -341,9 +353,26 @@ class ScholarDatabase:
 
     @staticmethod
     def _like(keyword: str) -> str:
-        """Build a LIKE pattern with escaped wildcards (use with ESCAPE '!')."""
-        escaped = str(keyword).replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        """Build a LIKE pattern with escaped wildcards (use with ESCAPE '!').
+
+        ``str(keyword)`` turned a ``None`` filter into the literal pattern
+        ``"%None%"``, which matched rows containing the text "None".
+        """
+        escaped = str(keyword or "").replace("!", "!!").replace("%", "!%").replace("_", "!_")
         return f"%{escaped}%"
+
+    @staticmethod
+    def _int64(value: Any, default: int = 0) -> int:
+        """Clamp an integer query parameter to SQLite's signed 64-bit range.
+
+        Values beyond it raise OverflowError inside sqlite3 instead of being
+        rejected at the boundary.
+        """
+        try:
+            out = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return max(MIN_SQLITE_INT, min(out, MAX_SQLITE_INT))
 
     @staticmethod
     def _page(limit: int, offset: int) -> tuple[int, int]:
@@ -424,6 +453,12 @@ class ScholarDatabase:
                 except sqlite3.OperationalError as exc:
                     if "duplicate column" not in str(exc).lower():
                         raise
+            if "failed_users" not in snap_cols:
+                try:
+                    conn.execute("ALTER TABLE forum_snapshots ADD COLUMN failed_users INTEGER DEFAULT 0")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
             sm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(snapshot_members)").fetchall()}
             if "weight" not in sm_cols:
                 try:
@@ -432,7 +467,12 @@ class ScholarDatabase:
                     if "duplicate column" not in str(exc).lower():
                         raise
             try:
-                conn.executescript(FTS_SCHEMA_SQL)
+                # executescript() implicitly commits the pending transaction, so
+                # running it here would end the BEGIN IMMEDIATE above and leave
+                # FTS5 creation outside the write lock. One execute() per
+                # statement keeps everything in the same transaction.
+                for statement in FTS_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
                 self._fts_enabled = True
             except sqlite3.OperationalError as exc:
                 message = str(exc).lower()
@@ -562,34 +602,133 @@ class ScholarDatabase:
             )
 
     def _fts_refresh_contents(self, conn: sqlite3.Connection, user_key: str) -> None:
+        """Re-index one user's threads and posts.
+
+        Rowids come from the indexed base tables and drive a rowid-keyed delete:
+        filtering the FTS tables by ``user_key`` (an UNINDEXED column) forced a
+        full virtual-table scan on every write.
+        """
         if not self._fts_enabled:
             return
-        conn.execute("DELETE FROM user_threads_fts WHERE user_key = ?", (user_key,))
-        for r in conn.execute(
+        threads = conn.execute(
             "SELECT rowid, tid, fname, title, text FROM user_threads WHERE user_key = ?", (user_key,)
-        ).fetchall():
-            conn.execute("DELETE FROM user_threads_fts WHERE rowid = ?", (r["rowid"],))
-            conn.execute(
-                "INSERT INTO user_threads_fts(rowid, user_key, tid, fname, title, text) VALUES (?, ?, ?, ?, ?, ?)",
-                (r["rowid"], user_key, r["tid"], r["fname"], r["title"], r["text"]),
-            )
-        conn.execute("DELETE FROM user_posts_fts WHERE user_key = ?", (user_key,))
-        for r in conn.execute(
+        ).fetchall()
+        self._fts_replace(conn, "user_threads_fts", [
+            (r["rowid"], user_key, r["tid"], r["fname"], r["title"], r["text"]) for r in threads
+        ])
+        posts = conn.execute(
             "SELECT rowid, pid, fname, thread_title, text FROM user_posts WHERE user_key = ?", (user_key,)
-        ).fetchall():
-            conn.execute("DELETE FROM user_posts_fts WHERE rowid = ?", (r["rowid"],))
-            conn.execute(
-                "INSERT INTO user_posts_fts(rowid, user_key, pid, fname, thread_title, text) VALUES (?, ?, ?, ?, ?, ?)",
-                (r["rowid"], user_key, r["pid"], r["fname"], r["thread_title"], r["text"]),
-            )
+        ).fetchall()
+        self._fts_replace(conn, "user_posts_fts", [
+            (r["rowid"], user_key, r["pid"], r["fname"], r["thread_title"], r["text"]) for r in posts
+        ])
+
+    @staticmethod
+    def _fts_replace(conn: sqlite3.Connection, table: str, rows: list[tuple[Any, ...]]) -> None:
+        """Batch-replace FTS rows keyed by rowid: one executemany each way."""
+        if not rows:
+            return
+        conn.executemany(f"DELETE FROM {table} WHERE rowid = ?", [(r[0],) for r in rows])
+        placeholders = ",".join("?" * len(rows[0]))
+        # FTS5 maps positional VALUES to its declared columns, so the rowid column
+        # has to be named explicitly.
+        conn.executemany(
+            f"INSERT INTO {table}(rowid{_FTS_COLUMNS[table]}) VALUES ({placeholders})",
+            [tuple(r) for r in rows],
+        )
 
     def upsert_user(self, profile: UserProfile) -> None:
         with self._connect() as conn:
             self._upsert_user_cur(conn, profile)
             self._fts_refresh_user(conn, profile.canonical_key)
 
+    #: Every table keyed by ``user_key`` that must follow a key upgrade.
+    _USER_KEY_TABLES = (
+        "user_follow_forums",
+        "user_threads",
+        "user_posts",
+        "user_relations",
+        "snapshot_members",
+        "snapshot_member_follows",
+        "activity_events",
+        "collection_partial_samples",
+    )
+
     @staticmethod
-    def _upsert_user_cur(conn: sqlite3.Connection, p: UserProfile) -> None:
+    def _legacy_user_keys(conn: sqlite3.Connection, p: UserProfile) -> list[str]:
+        """Rows keyed by a weaker identity (uid:<id> / un:<name>) for this user."""
+        try:
+            key = p.canonical_key
+        except ValueError:
+            return []
+        candidates: list[str] = []
+        if p.user_id:
+            candidates.append(f"uid:{p.user_id}")
+        if p.user_name:
+            candidates.append(f"un:{p.user_name}")
+        candidates = [c for c in dict.fromkeys(candidates) if c != key]
+        if not candidates:
+            return []
+        placeholders = ",".join("?" * len(candidates))
+        rows = conn.execute(
+            f"SELECT user_key FROM users WHERE user_key IN ({placeholders})", candidates
+        ).fetchall()
+        return [r["user_key"] for r in rows]
+
+    @staticmethod
+    def _merge_user_fields(p: UserProfile, row: sqlite3.Row) -> UserProfile:
+        """Fill a profile from a legacy row without ever weakening a known field."""
+        overrides: dict[str, Any] = {}
+        for name in ("portrait", "user_name", "nick_name", "ip_location", "sign"):
+            if not getattr(p, name) and row[name]:
+                overrides[name] = row[name]
+        if not p.user_id and row["user_id"]:
+            overrides["user_id"] = int(row["user_id"])
+        if not p.tieba_uid and row["tieba_uid"]:
+            overrides["tieba_uid"] = int(row["tieba_uid"])
+        if p.gender in ("", "unknown") and row["gender"] not in ("", "unknown", None):
+            overrides["gender"] = row["gender"]
+        if not p.age and row["age"]:
+            overrides["age"] = float(row["age"])
+        for name in ("post_num", "thread_num", "fan_num", "follow_num", "forum_num"):
+            if int(row[name] or 0) > int(getattr(p, name) or 0):
+                overrides[name] = int(row[name])
+        if row["is_vip"] and not p.is_vip:
+            overrides["is_vip"] = True
+        if row["follow_forums_hidden"] and not p.follow_forums_hidden:
+            overrides["follow_forums_hidden"] = True
+        if row["fetched_at"] and row["fetched_at"] > (p.fetched_at or ""):
+            overrides["fetched_at"] = row["fetched_at"]
+        return replace(p, **overrides) if overrides else p
+
+    def _absorb_legacy_users(
+        self, conn: sqlite3.Connection, key: str, legacy_keys: list[str]
+    ) -> None:
+        """Move every child row of a legacy key onto ``key``, then drop the old row.
+
+        ``UPDATE OR IGNORE`` keeps a row that already exists under the target key
+        (a duplicate); the follow-up DELETE clears exactly those stragglers before
+        the parent row is removed, so the CASCADE never orphans anything.
+        """
+        for old in legacy_keys:
+            for table in self._USER_KEY_TABLES:
+                conn.execute(
+                    f"UPDATE OR IGNORE {table} SET user_key = ? WHERE user_key = ?", (key, old)
+                )
+            for table in self._USER_KEY_TABLES:
+                conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (old,))
+            conn.execute("DELETE FROM users WHERE user_key = ?", (old,))
+
+    def _upsert_user_cur(self, conn: sqlite3.Connection, p: UserProfile) -> None:
+        # A user first stored without a portrait lands under "uid:<id>"; once the
+        # portrait is known the canonical key changes and ON CONFLICT(user_key)
+        # no longer matches, leaving a second row for the same person. Fold the
+        # legacy rows in first so one user is always one row.
+        legacy_keys = self._legacy_user_keys(conn, p)
+        for old in legacy_keys:
+            row = conn.execute("SELECT * FROM users WHERE user_key = ?", (old,)).fetchone()
+            if row is not None:
+                p = self._merge_user_fields(p, row)
         conn.execute(
             """
             INSERT INTO users (
@@ -638,6 +777,11 @@ class ScholarDatabase:
                 int(getattr(p, "follow_forums_fetched", False)),
             ),
         )
+        if legacy_keys:
+            self._absorb_legacy_users(conn, p.canonical_key, legacy_keys)
+            # The moved thread/post rows still carry the old key in the UNINDEXED
+            # FTS column, which is what `db search` reports back.
+            self._fts_refresh_contents(conn, p.canonical_key)
 
     def save_forum_snapshot(
         self,
@@ -651,8 +795,9 @@ class ScholarDatabase:
                 INSERT OR REPLACE INTO forum_snapshots (
                     snapshot_id, forum_name, fid, sampling_strategy, pages_requested,
                     level_to_out, level_to_valid, total_sampled_users, valid_users,
-                    hidden_users, filtered_low_level_users, parent_snapshot_id, scoped_follows, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    hidden_users, filtered_low_level_users, failed_users,
+                    parent_snapshot_id, scoped_follows, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     meta.snapshot_id,
@@ -666,6 +811,7 @@ class ScholarDatabase:
                     meta.valid_users,
                     meta.hidden_users,
                     meta.filtered_low_level_users,
+                    meta.failed_users,
                     meta.parent_snapshot_id,
                     1,
                     meta.created_at,
@@ -733,6 +879,7 @@ class ScholarDatabase:
                 valid_users=row["valid_users"],
                 hidden_users=row["hidden_users"],
                 filtered_low_level_users=row["filtered_low_level_users"],
+                failed_users=row["failed_users"],
                 parent_snapshot_id=row["parent_snapshot_id"],
                 created_at=row["created_at"],
             )
@@ -814,6 +961,7 @@ class ScholarDatabase:
                     valid_users=r["valid_users"],
                     hidden_users=r["hidden_users"],
                     filtered_low_level_users=r["filtered_low_level_users"],
+                    failed_users=r["failed_users"],
                     parent_snapshot_id=r["parent_snapshot_id"],
                     created_at=r["created_at"],
                 )
@@ -1398,6 +1546,12 @@ class ScholarDatabase:
         end_ts = int(end_ts)
         if start_ts > end_ts:
             raise ValueError("start_ts 必须 <= end_ts")
+        # NaN survives `weight_window or 0` (nan is truthy) and then never compares
+        # equal to itself, so the coverage row silently stopped matching its group.
+        weight_window = float(weight_window or 0.0)
+        if not math.isfinite(weight_window):
+            logger.warning("weight_window 非有限值（%r），按 0.0 记录覆盖区间", weight_window)
+            weight_window = 0.0
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             values = (
@@ -1574,7 +1728,7 @@ class ScholarDatabase:
                 ORDER BY (COALESCE(snap.snapshots, 0) * 10 + COALESCE(follow.followed_by, 0)) DESC, n.name
                 LIMIT :limit OFFSET :offset
                 """,
-                {"kw": keyword, "like": like, "limit": int(limit), "offset": int(offset)},
+                {"kw": str(keyword or ""), "like": like, "limit": int(limit), "offset": int(offset)},
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1589,7 +1743,7 @@ class ScholarDatabase:
                 )
                 SELECT COUNT(*) FROM names n WHERE (:kw = '' OR n.name LIKE :like ESCAPE '!')
                 """,
-                {"kw": keyword, "like": self._like(keyword)},
+                {"kw": str(keyword or ""), "like": self._like(keyword)},
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
@@ -1602,12 +1756,12 @@ class ScholarDatabase:
             "AND (:ip = '' OR u.ip_location LIKE :iplike ESCAPE '!') "
             "AND u.post_num >= :min_post",
             {
-                "kw": keyword,
+                "kw": str(keyword or ""),
                 "like": self._like(keyword),
                 "gender": gender,
-                "ip": ip,
+                "ip": str(ip or ""),
                 "iplike": self._like(ip),
-                "min_post": int(min_post),
+                "min_post": self._int64(min_post),
             },
         )
 
@@ -1923,10 +2077,10 @@ class ScholarDatabase:
             params["user_key"] = user_key
         if start_ts:
             clauses.append("ts >= :start_ts")
-            params["start_ts"] = int(start_ts)
+            params["start_ts"] = self._int64(start_ts)
         if end_ts:
             clauses.append("ts <= :end_ts")
-            params["end_ts"] = int(end_ts)
+            params["end_ts"] = self._int64(end_ts)
         with self._connect() as conn:
             row = conn.execute(
                 f"SELECT COUNT(*) FROM activity_events WHERE {' AND '.join(clauses)}", params
@@ -1954,10 +2108,10 @@ class ScholarDatabase:
             params["user_key"] = user_key
         if start_ts:
             clauses.append("ts >= :start_ts")
-            params["start_ts"] = int(start_ts)
+            params["start_ts"] = self._int64(start_ts)
         if end_ts:
             clauses.append("ts <= :end_ts")
-            params["end_ts"] = int(end_ts)
+            params["end_ts"] = self._int64(end_ts)
         where = " AND ".join(clauses)
         with self._connect() as conn:
             rows = conn.execute(
@@ -2088,13 +2242,23 @@ class ScholarDatabase:
                 "DELETE FROM collection_cache WHERE cache_key = ?", (f"partial:{run_key}",)
             )
 
-    def list_runs(self, kind: str = "", limit: int = 100) -> list[dict[str, Any]]:
+    def list_runs(
+        self, kind: str = "", limit: int = 100, *, include_done: bool = False
+    ) -> list[dict[str, Any]]:
+        """List collection runs; finished ones are hidden unless asked for.
+
+        This view exists to find *unfinished* checkpoints. Without the filter a
+        long-lived install fills the default 100 rows with done runs and the
+        actual interrupted tasks become unreachable.
+        """
         limit, _ = self._page(limit, 0)
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT run_key, kind, stage, status, created_at, updated_at FROM collection_runs "
-                "WHERE (:kind = '' OR kind = :kind) ORDER BY updated_at DESC, run_key ASC LIMIT :limit",
-                {"kind": kind, "limit": int(limit)},
+                "WHERE (:kind = '' OR kind = :kind) "
+                "AND (:include_done = 1 OR status != 'done') "
+                "ORDER BY updated_at DESC, run_key ASC LIMIT :limit",
+                {"kind": str(kind or ""), "limit": int(limit), "include_done": int(bool(include_done))},
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -2124,6 +2288,10 @@ class ScholarDatabase:
         return len(rows)
 
     def load_partial_samples(self, run_key: str, period_index: int | None = None) -> list[ForumMemberSample]:
+        # Deferred import: collector.cache imports this module, so a module-level
+        # import here would close the cycle.
+        from ..collector.serialization import _require_dict, follow_from_dict, profile_from_dict
+
         with self._connect() as conn:
             if period_index is None:
                 rows = conn.execute(
@@ -2138,9 +2306,16 @@ class ScholarDatabase:
         result: list[ForumMemberSample] = []
         for r in rows:
             try:
-                profile = UserProfile(**json.loads(r["profile_json"]))
-                follows = [FollowForumRecord(**d) for d in json.loads(r["follows_json"])]
-            except (TypeError, ValueError, KeyError):
+                # Filter unknown keys instead of unpacking blindly: a field added
+                # to UserProfile used to make every stored sample un-restorable,
+                # silently discarding the whole checkpoint after an upgrade.
+                profile = profile_from_dict(_require_dict(json.loads(r["profile_json"]), "profile"))
+                raw_follows = json.loads(r["follows_json"])
+                if not isinstance(raw_follows, list):
+                    raise TypeError("follows_json 必须是数组")
+                follows = [follow_from_dict(_require_dict(d, "follow")) for d in raw_follows]
+            except (TypeError, ValueError, KeyError, AttributeError) as exc:
+                logger.warning("跳过损坏的断点样本 (run=%s): %s", run_key, exc)
                 continue
             result.append(
                 ForumMemberSample(
@@ -2290,10 +2465,6 @@ class ScholarDatabase:
             if not re.match(pattern, lowered):
                 # database_list is excluded on purpose: it leaks the host path of the file.
                 raise ValueError("仅允许只读 PRAGMA（table_info / index_list / page_count 等）")
-        elif _mentions_pragma_table_function(lowered):
-            # 表值函数（pragma_database_list / pragma_compile_options …）在
-            # SELECT / WITH 下等价于对应的 PRAGMA，却绕过了上面的白名单。
-            raise ValueError("不允许通过 pragma_* 表值函数读取 PRAGMA 信息")
 
         # A真正只读的连接：URI mode=ro + query_only，配合 fetchmany 限制行数，
         # 避免括号式 PRAGMA 写入、外层 LIMIT 注释逃逸等问题。

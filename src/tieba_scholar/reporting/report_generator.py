@@ -337,6 +337,9 @@ def _md_block(value: Any) -> str:
         # 渲染时依旧会成为缩进代码块并吞掉后续内容。
         line = raw.lstrip(" \t")
         line = line.replace("<", "&lt;").replace(">", "&gt;")
+        # Backslash first: without it "\\[x\\](url)" rendered back to a live link
+        # (and "!\\[x\\]" to a remote tracking image) in CommonMark/GFM.
+        line = line.replace("\\", "\\\\")
         for marker in ("[", "]"):
             line = line.replace(marker, "\\" + marker)
         stripped = line.lstrip()

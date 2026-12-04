@@ -172,10 +172,23 @@ class UserCollector:
                         client.get_follow_forums_pc, id_arg, pn=pn, allow_soft_errors=True
                     )
                     if getattr(res_pc, "err", None) is not None:
+                        if records:
+                            # Page 2+ soft error: returning what we have would cache a
+                            # silently truncated follow list as complete.
+                            raise RuntimeError(
+                                f"关注吧抓取失败（PC 回退第 {pn} 页软错误）: {id_arg}"
+                            )
+                        # Page 1 with no rows yet: the same privacy semantics as the
+                        # app endpoint, instead of claiming "public, 0 follows".
+                        privacy_hidden = True
                         break
                     objs = (res_pc.objs if hasattr(res_pc, "objs") else list(res_pc))
                     if not objs:
                         pc_completed = True
+                        if pn == 1 and network_error is not None:
+                            # The app side errored and the fallback came back empty:
+                            # a hidden list, not a user who follows nothing.
+                            privacy_hidden = True
                         break
                     privacy_hidden = False
                     for ff in objs:
@@ -292,6 +305,10 @@ class UserCollector:
                         if not pid:
                             continue
                         fname = str(getattr(p, "fname", "") or "")
+                        if not fname:
+                            # The group row usually carries the forum name; reading it
+                            # avoids a get_fname request per post.
+                            fname = str(getattr(group, "fname", "") or "")
                         if not fname and fid and fid not in fid_name_cache and hasattr(client, "get_fname"):
                             try:
                                 resolved = str(await self.gateway.call(client.get_fname, fid) or "")

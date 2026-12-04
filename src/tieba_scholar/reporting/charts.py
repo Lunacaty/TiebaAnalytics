@@ -52,7 +52,9 @@ def _pick_cjk_font() -> str:
 _FONT_CACHE: dict[str, str] = {}
 
 
-_PLOT_LOCK = threading.Lock()
+# Reentrant: _fig_to_b64 holds the lock across savefig() and calls _ensure_font(),
+# which must be able to take the same lock.
+_PLOT_LOCK = threading.RLock()
 
 
 def _ensure_font() -> str:
@@ -75,10 +77,13 @@ matplotlib.rcParams["text.parse_math"] = False
 
 
 def _fig_to_b64(fig: Figure) -> str:
-    _ensure_font()
     buf = io.BytesIO()
     try:
         with _PLOT_LOCK:
+            # rcParams are process-global: resolving the font outside this lock
+            # left a window where another thread could overwrite font.sans-serif
+            # between the assignment and savefig().
+            _ensure_font()
             FigureCanvasAgg(fig)
             fig.savefig(buf, format="png", bbox_inches="tight")
         return base64.b64encode(buf.getvalue()).decode("ascii")

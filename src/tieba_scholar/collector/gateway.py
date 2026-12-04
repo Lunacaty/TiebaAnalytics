@@ -11,11 +11,20 @@ from typing import Any, Callable, Coroutine, TypeVar
 from ..config import TiebaConfig
 
 logger = logging.getLogger(__name__)
-T = TypeVar("T")
+
+#: Answers that will not change on retry (missing forum/user, no permission).
+_PERMANENT_ERROR_HINTS = ("不存在", "已被封", "无权", "not exist", "banned")
 
 
 class UpstreamCollectionError(RuntimeError):
     """Upstream (aiotieba/aiohttp/HTTP) failure surfaced to API/CLI as a 502."""
+
+
+class _PermanentUpstreamError(UpstreamCollectionError):
+    """Upstream answered with a terminal business error; retrying is pointless."""
+
+
+T = TypeVar("T")
 
 
 class AsyncRateLimiter:
@@ -128,11 +137,21 @@ class TiebaGateway:
                             k in err_text for k in ("privacy", "hidden", "隐藏", "不存在", "权限")
                         ):
                             return res
+                        if any(k in err_text for k in _PERMANENT_ERROR_HINTS):
+                            # Retrying a "forum does not exist" style answer only
+                            # burns the retry budget and delays the real failure.
+                            raise _PermanentUpstreamError(
+                                f"上游接口返回永久错误: {err}"
+                            )
                         if isinstance(err, BaseException):
                             raise UpstreamCollectionError(f"上游接口返回错误: {err}") from err
                         raise UpstreamCollectionError(f"上游接口返回错误对象: {err!r}")
                     return res
-                except asyncio.CancelledError:
+                except (_PermanentUpstreamError, asyncio.CancelledError):
+                    raise
+                except (TypeError, AttributeError, KeyError, ValueError):
+                    # Local programming errors: a retry cannot fix them and would
+                    # only hide the traceback behind a wrapped 502.
                     raise
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc

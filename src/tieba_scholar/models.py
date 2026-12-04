@@ -167,6 +167,9 @@ class ForumSnapshotMeta:
     valid_users: int = 0
     hidden_users: int = 0
     filtered_low_level_users: int = 0
+    # Members whose profile could not be fetched; a non-zero value means the
+    # snapshot is partial and must not be presented as a complete census.
+    failed_users: int = 0
     parent_snapshot_id: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
 

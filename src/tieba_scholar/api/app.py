@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..ai.profiler import AIProfiler
 from ..analytics.affinity import analyze_affinity
@@ -102,6 +102,13 @@ class FamilyAnalyzeRequest(BaseModel):
     cluster_threshold: float = Field(0.25, ge=0.0, le=1.0)
     manual_center: str = Field("", description="手动指定中心吧（留空=几何重心）")
     axes: list[str] = Field(default_factory=list, description="降维坐标轴，可任意多个")
+
+    @field_validator("axes")
+    @classmethod
+    def _drop_blank_axes(cls, value: list[str]) -> list[str]:
+        # A whitespace-only entry became a real axis name and produced an empty
+        # dimension in the report.
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
     dims: int = Field(0, ge=0, description="非降维维度数，0=自动 2×吧数")
     min_share: float = Field(0.02, ge=0.0, le=1.0, description="稀有成分剔除阈值")
     min_count: int = Field(0, ge=0)
@@ -311,11 +318,6 @@ def create_app(
             application.state.service = None
             await runtime.aclose()
 
-    async def _close_idle_runtime() -> None:
-        runtime = lazy["runtime"]
-        lazy["runtime"] = None
-        if runtime is not None:
-            await runtime.aclose()
 
     @asynccontextmanager
     async def _shared_service():
@@ -331,23 +333,34 @@ def create_app(
         # concurrency cap still apply, and close it as soon as the last one ends —
         # that is what keeps an unmanaged gateway from leaking.
         loop = asyncio.get_running_loop()
+        stale: _CollectionRuntime | None = None
         async with lazy_lock:
             if lazy["runtime"] is None or lazy["loop"] is not loop:
-                await _close_idle_runtime()
+                # Detach under the lock; close after releasing it. Closing inside
+                # the lock would await a thread join while holding it, but closing
+                # outside without detaching let a concurrent request reuse the
+                # runtime that was already being torn down.
+                stale, lazy["runtime"] = lazy["runtime"], None
                 lazy["runtime"] = await _open_runtime()
                 lazy["loop"] = loop
             lazy["users"] += 1
             runtime = lazy["runtime"]
+        if stale is not None:
+            await stale.aclose()
         try:
             yield runtime
         finally:
+            to_close: _CollectionRuntime | None = None
             async with lazy_lock:
                 lazy["users"] -= 1
-                idle = lazy["users"] <= 0
-                if idle:
+                if lazy["users"] <= 0:
                     lazy["users"] = 0
-            if idle:
-                await _close_idle_runtime()
+                    # Take the runtime out of the shared slot while the lock is
+                    # still held: a request that starts right after this point
+                    # opens a fresh runtime instead of reusing this one.
+                    to_close, lazy["runtime"] = lazy["runtime"], None
+            if to_close is not None:
+                await to_close.aclose()
 
     app = FastAPI(
         title="TiebaScholar Analytics API",
@@ -375,8 +388,11 @@ def create_app(
             header = request.headers.get("authorization", "")
             scheme, _, credential = header.partition(" ")
             # RFC 7235: the auth scheme name is case-insensitive.
+            # compare_digest(str, str) only accepts ASCII: a header carrying
+            # 0x80-0xFF bytes (or a non-ASCII configured token) raised TypeError
+            # and turned every such request into an unhandled 500.
             if scheme.lower() != "bearer" or not secrets.compare_digest(
-                credential.strip(), cfg.api_token
+                credential.strip().encode("utf-8"), cfg.api_token.encode("utf-8")
             ):
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return await call_next(request)
@@ -396,6 +412,9 @@ def create_app(
                 {
                     f"{method} {route.path}"
                     for route in app.routes
+                    # Deprecated aliases carry include_in_schema=False; listing them
+                    # advertised endpoints that are intentionally hidden.
+                    if getattr(route, "include_in_schema", True)
                     for method in getattr(route, "methods", set())
                     if method not in {"HEAD", "OPTIONS"}
                 }
@@ -906,9 +925,11 @@ def create_app(
     # ------------------------------------------------------------------ #
     @app.get("/api/v1/maintenance/runs", tags=["maintenance"], summary="未完成采集断点")
     def list_runs(
-        kind: str = "", limit: int = Query(100, ge=1, le=500)
+        kind: str = "",
+        limit: int = Query(100, ge=1, le=500),
+        include_done: bool = Query(False, description="包含已完成记录（默认只看未完成断点）"),
     ) -> dict[str, Any]:
-        return {"items": db.list_runs(kind, limit=limit)}
+        return {"items": db.list_runs(kind, limit=limit, include_done=include_done)}
 
     @app.get("/api/v1/maintenance/runs/{run_key:path}", tags=["maintenance"], summary="单个断点详情")
     def get_run(run_key: str) -> dict[str, Any]:

@@ -55,7 +55,9 @@ def _tokenize(texts: list[str]) -> list[str]:
         for seg in word_re.findall(text):
             low = seg.lower()
             if re.fullmatch(r"[a-z0-9_]+", low):
-                if low not in STOPWORDS and not low.isdigit():
+                # Require a real letter: "_" and "123" pass the fullmatch above
+                # and polluted the keyword list when jieba was unavailable.
+                if low not in STOPWORDS and not low.isdigit() and re.search(r"[a-z]", low):
                     tokens.append(low)
             else:
                 if len(low) <= 4:

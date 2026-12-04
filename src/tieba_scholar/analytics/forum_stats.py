@@ -377,10 +377,10 @@ def compare_forum_snapshots(
     cos_sim = float(np.dot(vec_a, vec_b) / (norm_a * norm_b)) if norm_a > 0 and norm_b > 0 else 0.0
 
     p_sum, q_sum = float(vec_a.sum()), float(vec_b.sum())
-    if p_sum <= 0 and q_sum <= 0:
-        jsd = 0.0
-    elif p_sum <= 0 or q_sum <= 0:
-        jsd = 1.0  # one side empty -> maximal divergence (consistent with _jsd)
+    if p_sum <= 0 or q_sum <= 0:
+        # Two empty distributions carry no evidence of similarity either; report
+        # maximal divergence exactly like affinity._jsd and history_stats do.
+        jsd = 1.0
     else:
         p_dist = vec_a / p_sum
         q_dist = vec_b / q_sum

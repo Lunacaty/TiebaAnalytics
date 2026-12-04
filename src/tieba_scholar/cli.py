@@ -357,7 +357,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @main.command()
 @click.argument("center_forum")
 @click.option("--forums", default="", help="逗号分隔的其他吧名")
-@click.option("--discover", "discover_n", default=0, type=click.IntRange(min=0), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
+@click.option("--discover", "discover_n", default=0, type=click.IntRange(0, 30), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族（上限 30，与 REST API 一致）")
 @click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
 @click.option("--pages", default=3, type=click.IntRange(1, 500), show_default=True, help="每个吧采集的成员列表页数")
 @click.option("--sample", "sample_per_forum", default=7000, type=click.IntRange(0, 12000), show_default=True, help="每个吧最多分析的成员数（0=不限；超出均匀抽样）")
@@ -456,8 +456,16 @@ def family(
 
             others = names[1:]
             if len(others) > 0:
+                # Unbounded gather held one in-memory buffer per forum and had them
+                # all fight over the SQLite write lock; the REST API caps this at 4.
+                gate = asyncio.Semaphore(4)
+
+                async def _collect_limited(name: str):
+                    async with gate:
+                        return await _collect(name)
+
                 collected = await asyncio.gather(
-                    *(_collect(n) for n in others), return_exceptions=True
+                    *(_collect_limited(n) for n in others), return_exceptions=True
                 )
                 for name, samples in zip(others, collected):
                     if isinstance(samples, asyncio.CancelledError):
@@ -988,10 +996,11 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
 
 @db_group.command("runs")
 @click.option("--kind", "-k", default="", help="forum_composition / user_dataset / activity_history / member_history")
+@click.option("--all", "include_done", is_flag=True, help="同时显示已完成的历史记录")
 @click.pass_obj
-def db_runs(cfg: AppConfig, kind: str) -> None:
+def db_runs(cfg: AppConfig, kind: str, include_done: bool) -> None:
     """查看未完成的采集断点（可续采）。"""
-    rows = ScholarDatabase(cfg.db_path).list_runs(kind)
+    rows = ScholarDatabase(cfg.db_path).list_runs(kind, include_done=include_done)
     _print_rows(
         rows,
         [("run_key", "run_key"), ("kind", "类型"), ("stage", "阶段"),
@@ -1109,8 +1118,10 @@ def serve(cfg: AppConfig, host: str, port: int) -> None:
             "所有接口（含 /api/v1/maintenance/* 的删除与只读 SQL）将对网络内任何客户端开放。"
             "请设置 TIEBA_SCHOLAR_API_TOKEN 启用 Bearer 鉴权，或改回 --host 127.0.0.1。"
         )
-    console.print(f"[green]API 文档:[/green] http://{host}:{port}/docs")
-    console.print(f"[green]OpenAPI :[/green] http://{host}:{port}/openapi.json")
+    # An IPv6 literal must be bracketed in a URL: http://::1:8000 is unparseable.
+    shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    console.print(f"[green]API 文档:[/green] http://{shown}:{port}/docs")
+    console.print(f"[green]OpenAPI :[/green] http://{shown}:{port}/openapi.json")
     uvicorn.run(create_app(cfg), host=host, port=port)
 
 

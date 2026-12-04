@@ -16,7 +16,11 @@ def wilson_ci(successes: int, total: int, confidence: float = 0.95) -> tuple[flo
     """
     if total <= 0:
         return (0.0, 0.0, 0.0)
-    confidence = min(0.999999, max(0.000001, float(confidence)))
+    # min/max propagate NaN, which collapsed the interval to a point.
+    confidence = float(confidence)
+    if not math.isfinite(confidence):
+        confidence = 0.95
+    confidence = min(0.999999, max(0.000001, confidence))
     k = max(0, min(int(successes), int(total)))
     p = k / total
     z = float(stats.norm.ppf(1.0 - (1.0 - confidence) / 2.0))
@@ -56,7 +60,8 @@ def pielou_evenness(counts: Sequence[float]) -> float:
     if len(nonzero) <= 1:
         return 0.0
     h = shannon_entropy(nonzero, base=2.0)
-    return float(h / math.log2(len(nonzero)))
+    # Float error can push an all-equal distribution to 1.0000000000000002.
+    return float(min(1.0, max(0.0, h / math.log2(len(nonzero)))))
 
 
 def herfindahl_index(counts: Sequence[float]) -> float:

@@ -6,6 +6,11 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from tieba_scholar.ai.profiler import AIProfiler
 from tieba_scholar.analytics.forum_stats import (

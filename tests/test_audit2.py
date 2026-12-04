@@ -5,6 +5,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from tieba_scholar.ai.llm_client import _extract_json_block
 from tieba_scholar.analytics.history_stats import CohortData, analyze_history

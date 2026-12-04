@@ -333,11 +333,21 @@ def _aitchison(p: np.ndarray, q: np.ndarray, delta: float = 1e-5) -> float:
     return float(np.linalg.norm(cp - cq))
 
 
+# 总惯量低于该阈值时视为数值零（SVD 舍入噪声在 1e-32 量级）。
+_ZERO_INERTIA_TOL = 1e-12
+
+
 def _aitchison_ceiling(dim: int, delta: float = 1e-5) -> float:
-    """乘性替换下 Aitchison 距离的解析上界（两个成分完全不重叠时取到）。"""
-    if dim <= 1:
-        return 0.0
-    return math.sqrt(2.0) * math.log((1.0 - (dim - 1) * delta) / delta)
+    """加性替换下 Aitchison 距离的解析上界（两个成分完全不重叠时取到）。
+
+    ``_clr_rows`` 先做加性替换再归一化，两个不重叠的 one-hot 向量的真实距离
+    恒为 ``sqrt(2) * ln(1/delta)``，与维度无关：原先按乘性替换写的
+    ``1 - (dim-1) * delta`` 在高维系统性低估，且 ``dim >= 100001`` 时对数参数
+    非正、直接抛 math domain error。上界必须为正——返回 0.0 会把空贴吧折叠到
+    成分重心上（语义上等于"成分完全相同"）。
+    """
+    del dim  # 保留入参以兼容调用方：上界与维度无关
+    return math.sqrt(2.0) * math.log(1.0 / delta)
 
 
 def _fill_empty_aitchison(dist: np.ndarray, empty: np.ndarray, dim: int) -> np.ndarray:
@@ -405,8 +415,12 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     u, s, _ = np.linalg.svd(standardized, full_matrices=False)
 
     inertia = s**2
-    total_inertia = float(inertia.sum()) or 1.0
+    total_inertia = float(inertia.sum())
     k = min(dims, len(s))
+    if total_inertia <= _ZERO_INERTIA_TOL:
+        # 全零残差矩阵时 SVD 仍会吐出 1e-16 级噪声，自除之后会宣称第一主轴
+        # 解释了 100% 惯量；惯量实质为零时应直接返回零坐标与零解释度。
+        return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)
     coords = (u[:, :k] * s[:k]) / np.sqrt(r_active)[:, None]
     explained = (inertia[:k] / total_inertia).tolist() + [0.0] * (dims - k)
 

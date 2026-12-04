@@ -98,17 +98,31 @@ class ForumHistoryDataset:
 
     @classmethod
     def from_payload(cls, data: dict[str, Any]) -> "ForumHistoryDataset":
-        cohorts = [
-            CohortData(
-                label=c["label"],
-                member_count=int(c.get("member_count", 0) or 0),
-                samples=[sample_from_dict(s) for s in c.get("samples", [])],
-                start_rank=int(c.get("start_rank", 0) or 0),
-                end_rank=int(c.get("end_rank", 0) or 0),
-                sampled=int(c.get("sampled", 0) or 0),
+        # A corrupted cache row may hold valid JSON that is not an object, or
+        # an object whose cohorts contain null: both must fail as TypeError so
+        # the cache layer falls back to re-collection instead of crashing.
+        if not isinstance(data, dict):
+            raise TypeError(f"历史数据集必须是 JSON 对象，实际为 {type(data).__name__}")
+        raw_cohorts = data.get("cohorts", [])
+        if not isinstance(raw_cohorts, list):
+            raise TypeError("cohorts 必须是数组")
+        cohorts = []
+        for c in raw_cohorts:
+            if not isinstance(c, dict):
+                raise TypeError("cohorts 的每个元素必须是 JSON 对象")
+            raw_samples = c.get("samples", [])
+            if not isinstance(raw_samples, list):
+                raise TypeError("samples 必须是数组")
+            cohorts.append(
+                CohortData(
+                    label=c.get("label", ""),
+                    member_count=int(c.get("member_count", 0) or 0),
+                    samples=[sample_from_dict(s) for s in raw_samples],
+                    start_rank=int(c.get("start_rank", 0) or 0),
+                    end_rank=int(c.get("end_rank", 0) or 0),
+                    sampled=int(c.get("sampled", 0) or 0),
+                )
             )
-            for c in data.get("cohorts", [])
-        ]
         return cls(
             forum_name=data.get("forum_name", ""),
             total_pages=int(data.get("total_pages", 0) or 0),
@@ -189,7 +203,7 @@ class ForumHistoryCollector:
         existing_cohorts: list[CohortData] | None = None,
         bounds: list[tuple[int, int]] | None = None,
         on_bounds: Callable[[list[tuple[int, int]], int, int], None] | None = None,
-        on_cohort: Callable[[CohortData], None] | None = None,
+        on_cohort: Callable[[CohortData, int], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ForumHistoryDataset:
         # Baidu redirects member pages beyond 500 back to page 1, so hard-cap.

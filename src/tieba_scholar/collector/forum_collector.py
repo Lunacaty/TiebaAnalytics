@@ -22,6 +22,22 @@ from ..config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_PAGES, MAX_MEMBER_SAMPLES
 logger = logging.getLogger(__name__)
 
 
+def _level_of(obj: Any, default: int = 0) -> int:
+    """Read .level without turning a legitimate 0 into something else.
+
+    ``getattr(obj, "level", 1) or 1`` treated every falsy value as "missing",
+    so a user at Lv.0 (posts in the forum without following it) was recorded as
+    Lv.1 and slipped past ``level_to_out=1``.
+    """
+    raw = getattr(obj, "level", None)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 class ForumCollector:
     """Collects members of a Tieba forum and their cross-forum composition.
 
@@ -77,7 +93,7 @@ class ForumCollector:
                 raise RuntimeError(f"成员列表有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
             for res in page_results:
                 for m in getattr(res, "objs", []) or []:
-                    lvl = int(getattr(m, "level", 1) or 1)
+                    lvl = _level_of(m)
                     prof = UserProfile(
                         portrait=str(getattr(m, "portrait", "") or ""),
                         user_name=str(getattr(m, "user_name", "") or ""),
@@ -95,7 +111,7 @@ class ForumCollector:
                 raise RuntimeError(f"等级排行有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
             for res in page_results:
                 for m in getattr(res, "objs", []) or []:
-                    lvl = int(getattr(m, "level", 1) or 1)
+                    lvl = _level_of(m)
                     prof = UserProfile(
                         user_id=int(getattr(m, "user_id", 0) or 0),
                         portrait=str(getattr(m, "portrait", "") or ""),
@@ -117,7 +133,7 @@ class ForumCollector:
                     author = getattr(th, "user", None)
                     if author is None:
                         continue
-                    lvl = int(getattr(author, "level", 1) or 1)
+                    lvl = _level_of(author)
                     prof = _extract_profile(author)
                     _add(prof, lvl)
 

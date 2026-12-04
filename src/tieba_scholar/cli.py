@@ -37,6 +37,10 @@ from .storage.database import ScholarDatabase
 
 console = Console()
 
+# SQLite 的整数是 64 位有符号；任何落库的整数参数都必须守住这个上界，
+# 否则 sqlite3 会抛 OverflowError（API 返回 500、CLI 打印原始 traceback）。
+MAX_SQLITE_INT = (1 << 63) - 1
+
 
 def _run_async(fn) -> None:
     try:
@@ -62,11 +66,17 @@ def _required_name(value: str, name: str) -> str:
 
 
 def _is_loopback(host: str) -> bool:
-    """True when binding ``host`` cannot expose the service beyond this machine."""
+    """True when binding ``host`` cannot expose the service beyond this machine.
+
+    An empty host is NOT loopback: ``sock.bind(("", port))`` binds INADDR_ANY
+    (every interface), so treating it as local silently disabled the token
+    warning for a fully exposed service. Only literal IPs are accepted: a
+    hostname such as ``127.0.0.1.nip.io`` is not a loopback address.
+    """
     text = (host or "").strip().strip("[]").lower()
-    if text in {"", "localhost", "::1", "0:0:0:0:0:0:0:1"}:
-        return True
-    if text.startswith("127."):
+    if not text:
+        return False
+    if text == "localhost":
         return True
     import ipaddress
 
@@ -657,7 +667,7 @@ def history(
 @click.option("--reply-pages", "max_reply_pages", default=3, type=click.IntRange(1, 20), show_default=True, help="每帖最多扫描回复页数")
 @click.option("--follow-forum-pages", default=5, type=click.IntRange(1, 20), show_default=True, help="用户关注吧最多抓取页数")
 @click.option("--activity-window-hours", default=8.0, type=click.FloatRange(min=1.0), show_default=True, help="同人多条发言的对数加权时间窗（小时，>=1）")
-@click.option("--sample", "max_users_per_period", default=7000, type=click.IntRange(min=0), show_default=True, help="每段最多分析的用户数（0=不限；超出上限均匀抽样）")
+@click.option("--sample", "max_users_per_period", default=7000, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True, help="每段最多分析的用户数（0=不限；超出上限均匀抽样）")
 @click.option("--level-valid", default=1, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -787,7 +797,7 @@ def db_stats(cfg: AppConfig) -> None:
 @db_group.command("forums")
 @click.option("--keyword", "-k", default="", help="按吧名模糊搜索")
 @click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
-@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True)
 @click.option("--json", "as_json", is_flag=True, help="输出 JSON")
 @click.pass_obj
 def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bool) -> None:
@@ -811,10 +821,10 @@ def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bo
 @click.option("--keyword", "-k", default="", help="按 user_key/用户名/昵称/签名模糊搜索")
 @click.option("--gender", default="", help="male / female / unknown")
 @click.option("--ip", default="", help="IP 属地模糊匹配")
-@click.option("--min-post", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True, help="最低发帖数")
+@click.option("--min-post", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True, help="最低发帖数")
 @click.option("--order", type=click.Choice(["fetched_at", "post_num", "fan_num", "age", "name"]), default="fetched_at", show_default=True)
 @click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
-@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True)
 @click.option("--json", "as_json", is_flag=True, help="输出 JSON")
 @click.pass_obj
 def db_users(cfg: AppConfig, keyword: str, gender: str, ip: str, min_post: int, order: str, limit: int, offset: int, as_json: bool) -> None:
@@ -860,7 +870,7 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
 @click.option("--kind", type=click.Choice(["users", "threads", "posts"]), default="posts", show_default=True)
 @click.option("--keyword", "-k", required=True, help="全文关键词（>=3 字走 FTS5，否则 LIKE）")
 @click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
-@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def db_search(cfg: AppConfig, kind: str, keyword: str, limit: int, offset: int, as_json: bool) -> None:
@@ -896,7 +906,7 @@ def db_rebuild_fts(cfg: AppConfig) -> None:
 @click.option("--forum", default="", help="按吧名过滤")
 @click.option("--strategy", default="", help="采样策略")
 @click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
-@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def db_snapshots(cfg: AppConfig, forum: str, strategy: str, limit: int, offset: int, as_json: bool) -> None:
@@ -940,7 +950,7 @@ def db_snapshot(cfg: AppConfig, snapshot_id: str, as_json: bool) -> None:
 @click.option("--start", default="", help="起始日期 YYYY-MM-DD 或 Unix 秒")
 @click.option("--end", default="", help="结束日期 YYYY-MM-DD 或 Unix 秒")
 @click.option("--limit", default=200, type=click.IntRange(1, 2000), show_default=True)
-@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, limit: int, offset: int, as_json: bool) -> None:

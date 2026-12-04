@@ -284,6 +284,10 @@ class CollectionService:
                 cursor = json.loads(run.get("cursor_json") or "{}")
             except ValueError:
                 cursor = {}
+            if not isinstance(cursor, dict):
+                # Valid JSON that is not an object ("null"/"[]") must not crash
+                # the resume path; treat it as no checkpoint at all.
+                cursor = {}
             completed = list(cursor.get("completed", []))
             user_key = cursor.get("user_key")
             if user_key:
@@ -361,7 +365,7 @@ class CollectionService:
             if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("payload_json"):
                 try:
                     return ForumHistoryDataset.from_payload(json.loads(entry["payload_json"]))
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, AttributeError):
                     pass
 
         existing_cohorts: list[CohortData] = []
@@ -372,11 +376,13 @@ class CollectionService:
                 saved_cursor = json.loads(run.get("cursor_json") or "{}")
             except ValueError:
                 saved_cursor = {}
+            if not isinstance(saved_cursor, dict):
+                saved_cursor = {}
             partial = self.db.get_cache(partial_key)
             if partial and partial.get("payload_json"):
                 try:
                     existing_cohorts = ForumHistoryDataset.from_payload(json.loads(partial["payload_json"])).cohorts
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, AttributeError):
                     existing_cohorts = []
             raw_bounds = saved_cursor.get("bounds")
             if isinstance(raw_bounds, list) and raw_bounds:
@@ -693,6 +699,8 @@ class CollectionService:
             try:
                 cursor = json.loads(run.get("cursor_json") or "{}")
             except ValueError:
+                cursor = {}
+            if not isinstance(cursor, dict):
                 cursor = {}
             prior_events = self.db.get_activity_events(forum_name, start_ts, end_ts)
             if not with_comments:

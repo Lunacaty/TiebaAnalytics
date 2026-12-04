@@ -19,22 +19,51 @@ _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 def _extract_json_block(text: str) -> dict[str, Any]:
     """Extract the intended JSON object from an LLM response.
 
-    Reasoning models may echo large input JSON inside  thinking blocks. We strip
-    thinking (including the implicit form where only the closing tag is
-    present), try the whole payload first, then the last valid fenced block
-    (models put the final answer at the end), and finally a linear raw_decode
-    scan that advances past each decoded object (avoiding O(N^2) rescanning).
+    Order matters: the raw payload is parsed first (a legal response that merely
+    *mentions* a closing thinking tag must survive), then thinking blocks are
+    removed, and each candidate is parsed via the whole payload, the last valid
+    fenced block (models put the final answer at the end) and a linear
+    raw_decode scan that advances past each decoded object.
     """
     if not isinstance(text, str):
         raise ValueError("LLM 返回内容不是文本")
-    cleaned = re.sub(r"<think\b[^>]*>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    # 隐式推理前缀：部分推理模型由服务端预填开标签，返回里只剩闭合标签，
-    # 标签之前的整段思考（常含 ```json 示例）必须整体丢弃。
-    cleaned = re.sub(r"^.*?</think\s*>", "", cleaned, count=1, flags=re.DOTALL | re.IGNORECASE)
 
+    # 0) 整体即合法 JSON 时直接返回：JSON Mode 下这是常态，且贴吧正文里出现
+    #    "</think>" 字样（讨论推理模型）并不会破坏它；若先做思考块清洗，从
+    #    行首到该标签的合法 JSON 前半段会被整体截断。这里只做严格整段解析，
+    #    不能用围栏/扫描回退，否则思考块里的示例 JSON 会被误当成答案。
+    try:
+        whole = json.loads(text.strip())
+    except json.JSONDecodeError:
+        whole = None
+    if isinstance(whole, dict):
+        return whole
+
+    cleaned, explicit = re.subn(
+        r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.DOTALL | re.IGNORECASE
+    )
+    if explicit:
+        # 显式思考块已整体移除；正文里残留的 "</think>" 属于内容，不能再截断。
+        candidates = [cleaned]
+    else:
+        # 隐式推理前缀：部分推理模型由服务端预填开标签、返回里只剩闭合标签，
+        # 闭合标签之前的整段思考（常含 ```json 示例）需要丢弃；但保留未截断
+        # 文本作为回退候选，以免误伤正文里仅被"引用"的该标签。
+        implicit = re.sub(r"^.*?</think\s*>", "", text, count=1, flags=re.DOTALL | re.IGNORECASE)
+        candidates = [implicit, text] if implicit != text else [text]
+    for candidate in candidates:
+        obj = _parse_json_candidate(candidate)
+        if obj is not None:
+            return obj
+    raise ValueError("LLM 未返回合法 JSON 对象")
+
+
+def _parse_json_candidate(chunk: str) -> dict[str, Any] | None:
+    """Parse one candidate chunk; return the intended object or None."""
+    stripped = chunk.strip()
     # 1) 整体即合法 JSON（JSON Mode 下常态）：先于围栏解析，
     #    否则字符串字段里回显的 ```json 片段会劫持外层对象。
-    for candidate in (cleaned.strip(), cleaned.strip().strip("`").strip()):
+    for candidate in (stripped, stripped.strip("`").strip()):
         try:
             obj = json.loads(candidate)
         except json.JSONDecodeError:
@@ -43,7 +72,7 @@ def _extract_json_block(text: str) -> dict[str, Any]:
             return obj
 
     # 2) Last valid fenced block wins (models put the final answer at the end).
-    blocks = re.findall(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
+    blocks = re.findall(r"```(?:json)?\s*(.*?)```", chunk, flags=re.DOTALL)
     for block in reversed(blocks):
         try:
             obj = json.loads(block.strip())
@@ -54,20 +83,18 @@ def _extract_json_block(text: str) -> dict[str, Any]:
 
     # 3) Linear scan over raw text; return the last complete object.
     decoder = json.JSONDecoder()
-    index = cleaned.find("{")
+    index = chunk.find("{")
     last: dict[str, Any] | None = None
     while index != -1:
         try:
-            obj, end = decoder.raw_decode(cleaned, index)
+            obj, end = decoder.raw_decode(chunk, index)
         except json.JSONDecodeError:
-            index = cleaned.find("{", index + 1)
+            index = chunk.find("{", index + 1)
             continue
         if isinstance(obj, dict):
             last = obj
-        index = cleaned.find("{", end)
-    if last is not None:
-        return last
-    raise ValueError("LLM 未返回合法 JSON 对象")
+        index = chunk.find("{", end)
+    return last
 
 
 class AsyncLLMClient:

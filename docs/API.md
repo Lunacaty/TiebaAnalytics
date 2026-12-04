@@ -222,11 +222,13 @@ Authorization: Bearer <token>
 | DELETE | `/api/v1/maintenance/cache/{cache_key}` | 删除单条 |
 | POST | `/api/v1/maintenance/fts/rebuild` | 重建全文索引（不支持 FTS5 时 409） |
 | POST | `/api/v1/maintenance/sql` | 只读 SQL（`SELECT`/`WITH`/`PRAGMA`，上限 10000 行、5 秒超时；BLOB 以 hex 返回，NaN/Inf 归一为 null） |
-
-`PRAGMA` 仅限白名单：`table_info` / `table_xinfo` / `index_info` / `index_list` / `page_count` / `page_size` / `user_version` / `schema_version`。`database_list` 已移除，避免泄露服务端 SQLite 文件的宿主机路径；其余 PRAGMA 返回 400。
 | DELETE | `/api/v1/maintenance/users/{user_key}` | 删除用户档案 |
 | DELETE | `/api/v1/maintenance/forums/{forum_name}` | 删除贴吧归档 |
 | POST | `/api/v1/maintenance/vacuum` | 压缩数据库 |
+
+`PRAGMA` 仅限白名单：`table_info` / `table_xinfo` / `index_info` / `index_list` / `page_count` / `page_size` / `user_version` / `schema_version`。
+`database_list` 已移除，避免泄露服务端 SQLite 文件的宿主机路径；其余 PRAGMA 返回 400。
+白名单同样在只读连接的 sqlite3 authorizer 里强制执行，因此 `pragma_*` 表值函数（如 `SELECT * FROM pragma_database_list`）同样被拒绝。
 
 ## 断点续采与刷新
 

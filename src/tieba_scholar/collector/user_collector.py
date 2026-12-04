@@ -68,7 +68,9 @@ class UserCollector:
 
         # Try homepage first because it returns rich stats (age, ip, post_num, fan_num, follow_num)
         try:
-            homepage = await self.gateway.call(client.get_homepage, identifier, pn=1)
+            homepage = await self.gateway.call(
+                client.get_homepage, identifier, pn=1, allow_soft_errors=True
+            )
             user_obj = getattr(homepage, "user", None)
             if user_obj is not None:
                 profile = _extract_profile(user_obj, identifier)
@@ -79,7 +81,9 @@ class UserCollector:
         # Fallback / enrich via get_user_info (may return an empty profile with a soft error).
         if not profile.portrait and not profile.user_id:
             try:
-                uinfo = await self.gateway.call(client.get_user_info, identifier)
+                uinfo = await self.gateway.call(
+                    client.get_user_info, identifier, allow_soft_errors=True
+                )
                 candidate = _extract_profile(uinfo, identifier)
                 if candidate.portrait or candidate.user_id:
                     profile = candidate
@@ -94,7 +98,9 @@ class UserCollector:
         is_numeric = isinstance(identifier, int) or (ident_text.isascii() and ident_text.isdigit())
         if not profile.portrait and not profile.user_id and is_numeric:
             try:
-                uinfo = await self.gateway.call(client.tieba_uid2user_info, int(identifier))
+                uinfo = await self.gateway.call(
+                    client.tieba_uid2user_info, int(identifier), allow_soft_errors=True
+                )
                 candidate = _extract_profile(uinfo, identifier)
                 if candidate.portrait or candidate.user_id:
                     profile = candidate
@@ -213,7 +219,9 @@ class UserCollector:
         threads: dict[int, UserThreadRecord] = {}
         for pn in range(1, max_pages + 1):
             try:
-                res = await self.gateway.call(client.get_user_threads, id_arg, pn=pn)
+                res = await self.gateway.call(
+                    client.get_user_threads, id_arg, pn=pn, allow_soft_errors=True
+                )
                 if getattr(res, "err", None) is not None:
                     break
                 objs = (res.objs if hasattr(res, "objs") else list(res))
@@ -264,7 +272,9 @@ class UserCollector:
 
         for pn in range(1, max_pages + 1):
             try:
-                res = await self.gateway.call(client.get_user_posts, id_arg, pn=pn, rn=rn)
+                res = await self.gateway.call(
+                    client.get_user_posts, id_arg, pn=pn, rn=rn, allow_soft_errors=True
+                )
                 if getattr(res, "err", None) is not None:
                     break
                 groups = (res.objs if hasattr(res, "objs") else list(res))
@@ -350,7 +360,9 @@ class UserCollector:
             seen: set[str] = set()
             for pn in range(1, max_pages + 1):
                 try:
-                    res = await self.gateway.call(method, id_arg, pn=pn)
+                    res = await self.gateway.call(
+                        method, id_arg, pn=pn, allow_soft_errors=True
+                    )
                     if getattr(res, "err", None) is not None:
                         break
                     objs = (res.objs if hasattr(res, "objs") else list(res))

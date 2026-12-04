@@ -241,6 +241,24 @@ class ForumActivityHistoryCollector:
             key = self._identity[key]
         return key
 
+    def _normalize_alias_upgrades(self) -> None:
+        """Collapse every recorded upgrade onto its final target.
+
+        A user can be upgraded twice (un:alice -> uid:100 -> tb.1.aaa). The
+        per-step records would then ask the database to first move uid:100 and
+        afterwards move un:alice *into* the now-empty uid:100, stranding those
+        events on an intermediate key. Resolving each target here keeps the
+        mapping order-independent.
+        """
+        for alias, target in list(self._alias_upgrades.items()):
+            final = self._resolve_identity(target)
+            if final != alias and self._identity.get(alias) != final:
+                self._identity[alias] = final
+            if final == alias:
+                self._alias_upgrades.pop(alias, None)
+            else:
+                self._alias_upgrades[alias] = final
+
     def _record(
         self,
         store: dict[str, dict[str, Any]],
@@ -271,7 +289,9 @@ class ForumActivityHistoryCollector:
             for alias, target in list(self._identity.items()):
                 if target in old_roots and alias != canonical:
                     self._identity[alias] = canonical
-                    self._alias_upgrades.setdefault(alias, canonical)
+                    # Overwrite, never setdefault: a second upgrade must move this
+                    # alias to the newest canonical key, not keep the stale root.
+                    self._alias_upgrades[alias] = canonical
         for root in old_roots:
             if root != canonical:
                 self._alias_upgrades[root] = canonical
@@ -311,6 +331,27 @@ class ForumActivityHistoryCollector:
                     "kind": kind,
                 }
             )
+
+    def _fold_store(self, store: dict[str, dict[str, Any]]) -> None:
+        """Re-key one period store so every alias points at its final canonical key."""
+        if not store:
+            return
+        folded: dict[str, dict[str, Any]] = {}
+        for key in sorted(store):
+            entry = dict(store[key])
+            canonical = self._resolve_identity(key) or key
+            if canonical != key:
+                self._alias_upgrades[key] = canonical
+            entry["user_key"] = canonical
+            merged = folded.get(canonical)
+            if merged is None:
+                folded[canonical] = entry
+                continue
+            for name in ("portrait", "user_id", "user_name"):
+                if entry.get(name):
+                    merged[name] = entry[name]
+        store.clear()
+        store.update(folded)
 
     async def _locate_start_page(
         self, forum_name: str, end_ts: int, total_page: int, max_pages: int, rn: int
@@ -595,7 +636,15 @@ class ForumActivityHistoryCollector:
             # event restored earlier, so every event is resolved a second time.
             event["user_key"] = self._resolve_identity(canonical)
         for event in events:
-            event["user_key"] = self._resolve_identity(str(event.get("user_key") or ""))
+            raw_key = str(event.get("user_key") or "")
+            resolved = self._resolve_identity(raw_key)
+            # Restored events are rewritten in memory, but the rows already in
+            # SQLite still carry the stale key: without this record the merge
+            # below emits no remap and the old key survives forever, which later
+            # reads as a user with no profile (permanent cache miss).
+            if raw_key and resolved != raw_key:
+                self._alias_upgrades[raw_key] = resolved
+            event["user_key"] = resolved
         events = _dedupe_events(events, self._resolve_identity)
         for event in events:
             idx = self._period_index(periods, int(event["ts"]))
@@ -760,6 +809,14 @@ class ForumActivityHistoryCollector:
                 weight=weight,
             )
 
+        # The alias table is final at this point (scanning and the resumed-sample
+        # feedback are both done). Folding every period store now prevents one
+        # user from holding two candidate slots in the same period: two entries
+        # would be sampled independently, pushing sampled above member_count and
+        # duplicating the user in the cohort at full weight.
+        for store in stores:
+            self._fold_store(store)
+
         period_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
         for event in events:
             idx = self._period_index(periods, int(event["ts"]))
@@ -848,17 +905,33 @@ class ForumActivityHistoryCollector:
                 for old, profile in remap.items()
             }
         # Folded aliases (uid: -> portrait) must be written back even when the
-        # profile happened to resolve without an extra remap entry.
+        # profile happened to resolve without an extra remap entry. Targets are
+        # normalized to the *final* canonical key and profile-backed entries are
+        # seeded first, so a multi-hop alias (un:alice -> uid:100 -> tb.1.aaa)
+        # lands on tb.1.aaa instead of being stranded on uid:100.
+        self._normalize_alias_upgrades()
         for old, canonical in self._alias_upgrades.items():
-            dataset.event_remap.setdefault(
-                old,
-                {
-                    "user_key": canonical,
+            final = self._resolve_identity(canonical)
+            if not final or final == old:
+                continue
+            profile = remap.get(canonical) or remap.get(old)
+            entry = dataset.event_remap.get(old)
+            if entry is not None and entry.get("user_key") == final:
+                continue
+            if profile is not None:
+                dataset.event_remap[old] = {
+                    "user_key": final,
+                    "user_id": profile.user_id,
+                    "portrait": profile.portrait or (final if final.startswith("tb.") else ""),
+                    "user_name": profile.user_name,
+                }
+            else:
+                dataset.event_remap[old] = {
+                    "user_key": final,
                     "user_id": 0,
-                    "portrait": canonical if canonical.startswith("tb.") else "",
+                    "portrait": final if final.startswith("tb.") else "",
                     "user_name": "",
-                },
-            )
+                }
         # Normalize once more (profile resolution may have upgraded uid: to a
         # portrait), then recompute weights/member_count on the unified keys.
         for old, profile in remap.items():

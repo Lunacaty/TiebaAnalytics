@@ -26,6 +26,68 @@ from ..models import (
     utc_now_iso,
 )
 
+# PRAGMA 白名单：既用于语句级正则校验，也用于只读连接的 sqlite3 authorizer。
+# database_list 等会泄露宿主机文件路径的 PRAGMA 一律不在名单内。
+ALLOWED_READONLY_PRAGMAS = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "index_info",
+        "index_list",
+        "page_count",
+        "page_size",
+        "user_version",
+        "schema_version",
+    }
+)
+
+# authorizer 放行的动作：只读查询本身，以及 SQLite 在执行 SELECT/WITH 时
+# 隐式发出的这些记账动作。除此之外一律 SQLITE_DENY（默认拒绝）。
+_AUTHORIZER_ALLOWED_ACTIONS = frozenset(
+    getattr(sqlite3, name)
+    for name in (
+        "SQLITE_SELECT",
+        "SQLITE_READ",
+        "SQLITE_FUNCTION",
+        "SQLITE_TRANSACTION",
+        "SQLITE_SAVEPOINT",
+        "SQLITE_RECURSIVE",
+    )
+    if hasattr(sqlite3, name)
+)
+
+# 连接自身的只读开关：编译期会被反复查询，放行。
+_AUTHORIZER_SAFE_PRAGMAS = frozenset({"query_only"})
+
+
+def _mentions_pragma_table_function(lowered: str) -> bool:
+    """True when the statement text references a pragma_* table-valued function."""
+    return re.search(r"\bpragma_[a-z0-9_]+", lowered) is not None
+
+
+def _readonly_authorizer(
+    action: int, arg1: str | None, arg2: str | None, dbname: str | None, source: str | None
+) -> int:
+    """Compile-time gate for the read-only connection.
+
+    The statement-text regex only inspects the leading keyword, so a SELECT
+    over pragma_database_list would slip through it. SQLite 3.16+ exposes
+    every side-effect-free PRAGMA as a table-valued function, so the
+    authorizer is the only place that can decide by what a statement does.
+    """
+    if action == getattr(sqlite3, "SQLITE_PRAGMA", -1):
+        name = (arg1 or "").lower()
+        if name in ALLOWED_READONLY_PRAGMAS or name in _AUTHORIZER_SAFE_PRAGMAS:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    if action == getattr(sqlite3, "SQLITE_READ", -1):
+        # pragma_xxx table-valued functions surface as a read of that table.
+        if (arg1 or "").lower().startswith("pragma_"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_OK if action in _AUTHORIZER_ALLOWED_ACTIONS else sqlite3.SQLITE_DENY
+
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys=ON;
 
@@ -2228,6 +2290,10 @@ class ScholarDatabase:
             if not re.match(pattern, lowered):
                 # database_list is excluded on purpose: it leaks the host path of the file.
                 raise ValueError("仅允许只读 PRAGMA（table_info / index_list / page_count 等）")
+        elif _mentions_pragma_table_function(lowered):
+            # 表值函数（pragma_database_list / pragma_compile_options …）在
+            # SELECT / WITH 下等价于对应的 PRAGMA，却绕过了上面的白名单。
+            raise ValueError("不允许通过 pragma_* 表值函数读取 PRAGMA 信息")
 
         # A真正只读的连接：URI mode=ro + query_only，配合 fetchmany 限制行数，
         # 避免括号式 PRAGMA 写入、外层 LIMIT 注释逃逸等问题。
@@ -2238,6 +2304,9 @@ class ScholarDatabase:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA query_only = ON")
+            # 语句级正则只是第一道闸；authorizer 在编译期逐条裁决，任何
+            # 非白名单 PRAGMA / pragma_ 表值函数都会被拒（SQLITE_DENY）。
+            conn.set_authorizer(_readonly_authorizer)
             deadline = time.monotonic() + 5.0
 
             def _timeout() -> int:

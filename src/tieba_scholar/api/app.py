@@ -138,7 +138,9 @@ class ActivityHistoryRequest(BaseModel):
     comment_limit: int = Field(10, ge=1, le=50)
     max_reply_pages: int = Field(3, ge=1, le=20)
     activity_window_hours: float = Field(8.0, ge=1.0, description="同人多条发言的对数加权时间窗")
-    sample_per_period: int = Field(7000, ge=0, description="每段最多分析的用户数，0=不限")
+    sample_per_period: int = Field(
+        7000, ge=0, le=MAX_SQLITE_INT, description="每段最多分析的用户数，0=不限"
+    )
     follow_forum_pages: int = Field(5, ge=1, le=20)
     level_valid: int = Field(1, ge=1, le=18)
     refresh: bool = False
@@ -212,7 +214,14 @@ class _CollectionRuntime:
             target=loop.run_forever, name="tieba-collection", daemon=True
         )
         self._thread.start()
-        await self._await_future(asyncio.run_coroutine_threadsafe(self._astart(), loop))
+        try:
+            await self._await_future(asyncio.run_coroutine_threadsafe(self._astart(), loop))
+        except BaseException:
+            # 初始化失败时 lifespan 还没把 runtime 交给 state，aclose() 永远
+            # 不会被调用：先自己收尾，否则每次失败都永久泄漏一条线程和一个
+            # 运行中的事件循环。
+            await self.aclose()
+            raise
 
     async def _await_future(self, future: Any) -> Any:
         current = asyncio.get_running_loop()

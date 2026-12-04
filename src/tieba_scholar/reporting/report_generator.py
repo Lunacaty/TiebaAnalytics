@@ -333,8 +333,9 @@ def _md_block(value: Any) -> str:
     """Escape line-start block markers so external text cannot create blocks."""
     lines = []
     for raw in _as_text(value).splitlines() or [""]:
-        # 去掉前导 4 空格缩进：否则会形成缩进代码块并吞掉后续内容。
-        line = raw[4:] if raw.startswith("    ") else raw
+        # 去掉全部前导空白：单次剥离 4 空格仍放过 \t 与 8 空格以上的行，
+        # 渲染时依旧会成为缩进代码块并吞掉后续内容。
+        line = raw.lstrip(" \t")
         line = line.replace("<", "&lt;").replace(">", "&gt;")
         for marker in ("[", "]"):
             line = line.replace(marker, "\\" + marker)

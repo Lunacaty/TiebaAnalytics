@@ -316,7 +316,9 @@ class TestActivitySampleCap(unittest.TestCase):
     def test_schema_has_no_12000_ceiling(self) -> None:
         schema = app_module.ActivityHistoryRequest.model_json_schema()
         sample = schema["properties"]["sample_per_period"]
-        self.assertNotIn("maximum", sample)
+        # No product cap (the old 12000 was removed on purpose) — only the
+        # SQLite int64 bound, which every other persisted integer field uses.
+        self.assertEqual(sample["maximum"], app_module.MAX_SQLITE_INT)
         self.assertEqual(sample["minimum"], 0)
 
 

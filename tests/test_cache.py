@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -143,6 +144,94 @@ class TestCollectionCache(unittest.TestCase):
             # Disjoint windows must NOT be recorded as one continuous coverage.
             self.assertIsNone(db.get_activity_coverage("断续吧"))
 
+
+class FailingFollowClient(FakePagedClient):
+    """Fails follow-lookups for chosen uids, then aborts mid-run on demand."""
+
+    def __init__(self, total_pages: int = 3, per_page: int = 5) -> None:
+        super().__init__(total_pages=total_pages, per_page=per_page)
+        self.fail_ids: set[int] = set()
+        self.abort_on: int | None = None
+
+    async def get_follow_forums(self, id_, pn=1, rn=50):
+        if self.abort_on is not None and str(id_) == str(self.abort_on):
+            raise asyncio.CancelledError()
+        if int(id_) in self.fail_ids:
+            raise RuntimeError("boom")
+        return await super().get_follow_forums(id_, pn=pn, rn=rn)
+
+
+class TestMemberHistoryResume(unittest.TestCase):
+    """BUG-02: a partial failure in an early batch must survive the resume."""
+
+    def test_resume_keeps_truncated_and_skips_cache(self) -> None:
+        cfg = TiebaConfig(max_concurrency=4, rate_limit_per_sec=500.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "cache.db")
+            client = FailingFollowClient()
+
+            # Cohort 1 = oldest five = hist010..hist014 (uids 70010..70014).
+            # BUG-02 trigger: it loses 3 of 5 members (sampled=2 > 0), so the old
+            # `sampled == 0` heuristic alone would not have flagged it.
+            client.fail_ids = {70012, 70013, 70014}
+            client.abort_on = 70007  # then the run dies inside cohort 2
+
+            async def _first():
+                async with TiebaGateway(cfg, client_factory=lambda: client) as gw:
+                    service = CollectionService(db, gw)
+                    with self.assertRaises(asyncio.CancelledError):
+                        await service.member_history(
+                            "断层吧", cohorts=3, sample_per_cohort=5, max_pages=500,
+                        )
+                    # Batch 1 finished with 5/5 failures; the run is still resumable.
+                    return service
+
+            service = asyncio.run(_first())
+            key = "member_history:断层吧|c3|s5|p500|f5"
+            run = db.get_run(f"run:{key}")
+            self.assertIsNotNone(run)
+            self.assertEqual(run["status"], "running")
+            cursor = json.loads(run["cursor_json"])
+            self.assertTrue(cursor["truncated"])  # BUG-02: failure is persisted
+
+            client.fail_ids = set()
+            client.abort_on = None
+
+            async def _resume():
+                async with TiebaGateway(cfg, client_factory=lambda: client) as gw:
+                    return await CollectionService(db, gw).member_history(
+                        "断层吧", cohorts=3, sample_per_cohort=5, max_pages=500,
+                    )
+
+            ds = asyncio.run(_resume())
+            # The remaining batches all succeeded, but the first one did not:
+            # the result stays incomplete and must not reach the long-term cache.
+            self.assertTrue(ds.truncated)
+            self.assertIsNone(db.get_cache(key))
+            self.assertIn("未写入长期缓存", ds.note)
+
+    def test_page_capped_run_is_cached(self) -> None:
+        """BUG-10: a max_pages cut-off is normal coverage, so caching is allowed."""
+        cfg = TiebaConfig(max_concurrency=4, rate_limit_per_sec=500.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "cache.db")
+
+            async def _run():
+                client = FakePagedClient(total_pages=600, per_page=5)
+                async with TiebaGateway(cfg, client_factory=lambda: client) as gw:
+                    return await CollectionService(db, gw).member_history(
+                        "大吧", cohorts=2, sample_per_cohort=3, max_pages=2,
+                    )
+
+            ds = asyncio.run(_run())
+            self.assertTrue(ds.page_capped)
+            self.assertFalse(ds.truncated)
+            key = "member_history:大吧|c2|s3|p2|f5"
+            entry = db.get_cache(key)
+            self.assertIsNotNone(entry)
+            payload = json.loads(entry["payload_json"])
+            self.assertTrue(payload["page_capped"])
+            self.assertFalse(payload["truncated"])
 
 class TestGeometricCenter(unittest.TestCase):
     def test_center_is_nearest_to_centroid(self) -> None:

@@ -40,7 +40,7 @@ aiotieba.Client ──采集──> 领域模型 ──入库──> SQLite (WAL
 
 > **成员接口限制**：贴吧没有「按指定时间查询成员」的接口。成员列表（`/bawu2/platform/listMemberInfo`）按关注先后返回（新成员在前、老成员在后），且最多 500 页（约 1.2 万成员，超出会跳回第一页）。因此 `history` 模式是按加入顺序的**序数分代近似**，并存在「已取关成员缺失」的幸存者偏差，需要 STOKEN。若要**精确时间**，用 `activity` 模式——它不依赖成员列表，而是按帖子/回复的真实 `create_time` 划分时间段（线程默认按「**发布时间**」倒序扫描，二分定位起始页，读到早于区间即停），代价是只覆盖活跃发帖用户。
 >
-> **样本上限**：`forum` / `family` / `activity` 的 `--sample`/`--max-members` 默认 **7000**，`0=不限`；`history --sample 0` 表示**自动**（总上限 7000 按批均分），不是不限。成员列表另有 **约 12000（500 页）硬上限**。**超出上限一律均匀随机抽样，不截断尾部**。帖子/回复的翻页抓取仍受页数预算（`--pages` / `--thread-pages` / `--max-pages`）限制，超出部分无法翻到。
+> **样本上限**：`forum` / `family` / `activity` 的 `--sample`/`--max-members` 默认 **7000**，`0=不限`；`history --sample 0` 表示**自动**（总上限 7000 按批均分），不是不限。成员列表另有 **约 12000（500 页）硬上限**——该上限只约束走成员列表的 `forum` / `family` / `history`，`activity` 按发帖时间采样、**不受 12000 限制**（CLI 与 REST API 行为一致）。**超出上限一律均匀随机抽样，不截断尾部**。帖子/回复的翻页抓取仍受页数预算（`--pages` / `--thread-pages` / `--max-pages`）限制，超出部分无法翻到。
 >
 > **权重口径**：单吧成分分析（`forum`/快照报告）按等权（一人一票）统计；时间窗口对数权重仅用于跨吧亲和度、坐标轴/离心度与两种成分历史。
 
@@ -101,10 +101,11 @@ tieba-scholar family bangdream --forums "mygo,丰川祥子,千早爱音" --cente
 tieba-scholar activity bangdream --start 2023-01-01 --end 2024-06-30 --segments 6 --activity-window-hours 8
 
 # 7b. 成分发展历史 · history 模式（按成员加入顺序的序数近似，覆盖更全，需 STOKEN）
-tieba-scholar history bangdream --cohorts 8 --sample 60
+tieba-scholar history bangdream --cohorts 8 --sample 60 --follow-forum-pages 5
 
 # 8. 启动 FastAPI 服务（JSON API；交互文档 http://127.0.0.1:8000/docs）
 tieba-scholar serve --port 8000
+tieba-scholar serve --host 0.0.0.0 --port 8000   # 非回环且无 TIEBA_SCHOLAR_API_TOKEN 时会打印安全警告
 ```
 
 ### 归档检索与管理（类数据库）

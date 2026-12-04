@@ -149,6 +149,13 @@ class ForumComparisonReport:
         }
 
 
+def _expand_target_forums(forum_name: str) -> set[str]:
+    targets = {forum_name}
+    if " ∩ " in forum_name:
+        targets.update(part.strip() for part in forum_name.split(" ∩ ") if part.strip())
+    return targets
+
+
 def analyze_forum_snapshot(
     meta: ForumSnapshotMeta,
     samples: list[ForumMemberSample],
@@ -203,9 +210,7 @@ would make coverage numerators and the valid-member denominator disagree.
     followed_counts: list[int] = []
     valid_user_count = 0
 
-    target_forums = {meta.forum_name}
-    if " ∩ " in meta.forum_name:
-        target_forums.update(part.strip() for part in meta.forum_name.split(" ∩ ") if part.strip())
+    target_forums = _expand_target_forums(meta.forum_name)
 
     for s in samples:
         if s.privacy_hidden:
@@ -359,7 +364,7 @@ def compare_forum_snapshots(
     # top-50 are not silently treated as zero.
     map_a = dict(report_a.all_forum_counts) or {r.fname: r.user_count for r in report_a.related_forums}
     map_b = dict(report_b.all_forum_counts) or {r.fname: r.user_count for r in report_b.related_forums}
-    targets = {report_a.meta.forum_name, report_b.meta.forum_name}
+    targets = _expand_target_forums(report_a.meta.forum_name) | _expand_target_forums(report_b.meta.forum_name)
     vocab = sorted((set(map_a) | set(map_b)) - targets)
 
     n_a = report_a.valid_user_count

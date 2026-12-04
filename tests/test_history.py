@@ -74,6 +74,10 @@ class FakeFollowForums:
     err: Exception | None = None
 
 
+class _SoftErr(Exception):
+    """Stands in for an aiotieba soft error object (e.g. "权限不足")."""
+
+
 class FakePagedClient:
     """15 members across 3 pages; composition drifts from X (old) to Y (new)."""
 
@@ -205,9 +209,72 @@ class TestHistoryCollector(unittest.TestCase):
                 )
 
         ds = asyncio.run(_run())
-        self.assertTrue(ds.truncated)
+        # BUG-10: hitting max_pages is a normal coverage cap, NOT a failure.
+        self.assertTrue(ds.page_capped)
+        self.assertFalse(ds.truncated)
         self.assertEqual(ds.max_pages, 2)
-        self.assertIn("500", ds.note) if "500" in ds.note else None
+        self.assertEqual(ds.total_pages, 600)
+        self.assertIn("超过 2 页上限", ds.note)
+        self.assertNotIn("页成员抓取失败", ds.note)
+
+    def test_page_failure_sets_truncated_but_not_page_capped(self) -> None:
+        """BUG-10/BUG-01: a failed member page is incomplete, not merely capped."""
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+
+        class _FlakyClient(FakePagedClient):
+            def __init__(self) -> None:
+                super().__init__(total_pages=3, per_page=5)
+
+            async def get_member_users(self, fname: str, pn: int = 1):
+                if pn == 2:
+                    raise RuntimeError("boom")
+                return await super().get_member_users(fname, pn=pn)
+
+        async def _run():
+            async with TiebaGateway(cfg, client_factory=_FlakyClient) as gw:
+                return await ForumHistoryCollector(gw).collect_forum_history(
+                    "抖动吧", cohorts=2, sample_per_cohort=2, max_pages=500
+                )
+
+        ds = asyncio.run(_run())
+        self.assertTrue(ds.truncated)
+        self.assertFalse(ds.page_capped)
+        self.assertIn("抓取失败", ds.note)
+
+    def test_soft_error_page_is_not_an_empty_page(self) -> None:
+        """BUG-01: a res.err member page must never pass as a normal empty page."""
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+
+        class _ErrClient(FakePagedClient):
+            def __init__(self) -> None:
+                super().__init__(total_pages=2, per_page=5)
+                self.err: Exception | None = None
+
+            async def get_member_users(self, fname: str, pn: int = 1):
+                res = await super().get_member_users(fname, pn=pn)
+                res.err = self.err
+                return res
+
+        async def _passthrough(fn, *args, **kwargs):
+            # Simulate a caller that opted into soft errors: the err-bearing
+            # result reaches the collector instead of being raised by gateway.
+            # TiebaGateway.call consumes this flag, so it must not reach the client.
+            kwargs.pop("allow_soft_errors", None)
+            return await fn(*args, **kwargs)
+
+        async def _run():
+            client = _ErrClient()
+            client.err = _SoftErr("权限不足")
+            async with TiebaGateway(cfg, client_factory=lambda: client) as gw:
+                gw.call = _passthrough
+                return await ForumHistoryCollector(gw).collect_forum_history(
+                    "受限吧", cohorts=2, sample_per_cohort=2, max_pages=500
+                )
+
+        ds = asyncio.run(_run())
+        self.assertTrue(ds.truncated)  # soft errors count as failures
+        self.assertEqual(ds.total_members_listed, 0)
+        self.assertIn("抓取失败", ds.note)
 
 
 if __name__ == "__main__":

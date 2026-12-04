@@ -124,7 +124,9 @@ class UserCollector:
 
         for pn in range(1, max_pages + 1):
             try:
-                res = await self.gateway.call(client.get_follow_forums, id_arg, pn=pn, rn=rn)
+                res = await self.gateway.call(
+                    client.get_follow_forums, id_arg, pn=pn, rn=rn, allow_soft_errors=True
+                )
                 err = getattr(res, "err", None)
                 if err is not None:
                     err_text = str(err).lower()
@@ -160,7 +162,9 @@ class UserCollector:
         if not records and hasattr(client, "get_follow_forums_pc"):
             try:
                 for pn in range(1, min(max_pages, 5) + 1):
-                    res_pc = await self.gateway.call(client.get_follow_forums_pc, id_arg, pn=pn)
+                    res_pc = await self.gateway.call(
+                        client.get_follow_forums_pc, id_arg, pn=pn, allow_soft_errors=True
+                    )
                     if getattr(res_pc, "err", None) is not None:
                         break
                     objs = (res_pc.objs if hasattr(res_pc, "objs") else list(res_pc))

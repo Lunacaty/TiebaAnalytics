@@ -315,15 +315,53 @@ def distance_matrix(table: CompositionTable, *, metric: str = "hellinger") -> np
             else:
                 d = 1.0 - max(0.0, _cosine(props[i], props[j]))
             dist[i, j] = dist[j, i] = d
+    if metric == "aitchison":
+        sums = np.asarray(table.counts, dtype=float).sum(axis=1)
+        empty = sums <= 0
+        if empty.any():
+            dist = _fill_empty_aitchison(dist, empty, table.counts.shape[1])
     return dist
 
 
 def _aitchison(p: np.ndarray, q: np.ndarray, delta: float = 1e-5) -> float:
-    if np.asarray(p).size == 0 or np.asarray(q).size == 0:
-        return 0.0
-    cp = _clr_rows(np.asarray(p, dtype=float)[None, :], delta=delta)[0]
-    cq = _clr_rows(np.asarray(q, dtype=float)[None, :], delta=delta)[0]
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    if p.size == 0 or q.size == 0 or p.sum() <= 0 or q.sum() <= 0:
+        return 1.0  # an empty composition has no finite CLR position
+    cp = _clr_rows(p[None, :], delta=delta)[0]
+    cq = _clr_rows(q[None, :], delta=delta)[0]
     return float(np.linalg.norm(cp - cq))
+
+
+def _aitchison_ceiling(dim: int, delta: float = 1e-5) -> float:
+    """乘性替换下 Aitchison 距离的解析上界（两个成分完全不重叠时取到）。"""
+    if dim <= 1:
+        return 0.0
+    return math.sqrt(2.0) * math.log((1.0 - (dim - 1) * delta) / delta)
+
+
+def _fill_empty_aitchison(dist: np.ndarray, empty: np.ndarray, dim: int) -> np.ndarray:
+    """零和行（空贴吧）不参与真实测距，取当前矩阵内最大有效距离。
+
+    零和行的 CLR 为零向量，几何上等价于均匀分布，直接参与计算会得到 0 距离，
+    把空贴吧放到成分重心上；这里统一抬到可观测的最大有限距离（无有效配对时
+    退化为 delta 决定的解析上界），既保持有限又不与"完全均匀"混淆。
+    """
+    filled = dist.copy()
+    valid = ~empty
+    ceiling = 0.0
+    if int(valid.sum()) >= 2:
+        sub = filled[np.ix_(valid, valid)]
+        mask = ~np.eye(sub.shape[0], dtype=bool)
+        ceiling = float(sub[mask].max())
+    if not math.isfinite(ceiling) or ceiling <= 0.0:
+        ceiling = _aitchison_ceiling(dim)
+    for i in np.flatnonzero(empty):
+        for j in range(filled.shape[0]):
+            if i == j:
+                continue
+            filled[i, j] = filled[j, i] = ceiling
+    return filled
 
 
 # --------------------------------------------------------------------------- #
@@ -692,6 +730,8 @@ def analyze_affinity(
     centrifugality_k: float = 3.0,
 ) -> AffinityReport:
     """Full affinity + distance + family-structure + axis + centrifugality analysis."""
+    if embedding_method not in {"ca", "mds"}:
+        raise ValueError(f"unsupported embedding method: {embedding_method!r}")
     requested_axes = list(axes) if axes else []
     targets = set(samples_by_forum.keys())
     # Cross-forum metrics must exclude every target forum: keeping A's own

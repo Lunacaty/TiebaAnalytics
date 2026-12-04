@@ -27,7 +27,6 @@ from ..models import (
 )
 
 SCHEMA_SQL = """
-PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -294,7 +293,8 @@ class ScholarDatabase:
             offset_i = int(offset)
         except (TypeError, ValueError, OverflowError):
             offset_i = 0
-        return max(1, min(limit_i, 10000)), max(0, offset_i)
+        # SQLite binds integers as signed 64-bit; a larger offset raises OverflowError.
+        return max(1, min(limit_i, 10000)), max(0, min(offset_i, (1 << 63) - 1))
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -327,6 +327,18 @@ class ScholarDatabase:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # WAL is switched separately: concurrent open of a fresh DB can
+            # transiently return "database is locked" during the mode change.
+            for attempt in range(5):
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            # Serialize migration checks so two processes cannot both ALTER.
+            conn.execute("BEGIN IMMEDIATE")
             # Lightweight migration for databases created before later columns existed.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_coverage)").fetchall()}
             for column, ddl in (
@@ -338,13 +350,25 @@ class ScholarDatabase:
                 ("weight_window", "ALTER TABLE activity_coverage ADD COLUMN weight_window REAL DEFAULT 0"),
             ):
                 if column not in columns:
-                    conn.execute(ddl)
+                    try:
+                        conn.execute(ddl)
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
             snap_cols = {row["name"] for row in conn.execute("PRAGMA table_info(forum_snapshots)").fetchall()}
             if "scoped_follows" not in snap_cols:
-                conn.execute("ALTER TABLE forum_snapshots ADD COLUMN scoped_follows INTEGER DEFAULT 0")
+                try:
+                    conn.execute("ALTER TABLE forum_snapshots ADD COLUMN scoped_follows INTEGER DEFAULT 0")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
             sm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(snapshot_members)").fetchall()}
             if "weight" not in sm_cols:
-                conn.execute("ALTER TABLE snapshot_members ADD COLUMN weight REAL DEFAULT 1.0")
+                try:
+                    conn.execute("ALTER TABLE snapshot_members ADD COLUMN weight REAL DEFAULT 1.0")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
             try:
                 conn.executescript(FTS_SCHEMA_SQL)
                 self._fts_enabled = True
@@ -1996,6 +2020,11 @@ class ScholarDatabase:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,))
             conn.execute("DELETE FROM collection_runs WHERE run_key = ?", (run_key,))
+            # member_history buffers finished cohorts under `partial:{run_key}`;
+            # leaving it behind would resume from data the user asked to discard.
+            conn.execute(
+                "DELETE FROM collection_cache WHERE cache_key = ?", (f"partial:{run_key}",)
+            )
 
     def list_runs(self, kind: str = "", limit: int = 100) -> list[dict[str, Any]]:
         limit, _ = self._page(limit, 0)
@@ -2193,11 +2222,12 @@ class ScholarDatabase:
             raise ValueError("只允许 SELECT / WITH / PRAGMA 只读查询")
         if lowered.startswith("pragma"):
             pattern = (
-                r"^pragma\s+(table_info|table_xinfo|index_info|index_list|database_list|"
+                r"^pragma\s+(table_info|table_xinfo|index_info|index_list|"
                 r"page_count|page_size|user_version|schema_version)\s*(\([^)]*\))?\s*;?$"
             )
             if not re.match(pattern, lowered):
-                raise ValueError("仅允许只读 PRAGMA（table_info / index_list / database_list 等）")
+                # database_list is excluded on purpose: it leaks the host path of the file.
+                raise ValueError("仅允许只读 PRAGMA（table_info / index_list / page_count 等）")
 
         # A真正只读的连接：URI mode=ro + query_only，配合 fetchmany 限制行数，
         # 避免括号式 PRAGMA 写入、外层 LIMIT 注释逃逸等问题。

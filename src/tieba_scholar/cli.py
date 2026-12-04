@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from .analytics.forum_stats import (
 from .analytics.history_stats import analyze_history
 from .analytics.user_stats import analyze_user_dataset
 from .collector.forum_collector import ForumCollector
-from .collector.gateway import TiebaGateway
+from .collector.gateway import TiebaGateway, UpstreamCollectionError
 from .collector.activity_history import build_periods, parse_date_to_ts
 from .collector.cache import CollectionService
 from .config import AppConfig
@@ -40,8 +41,39 @@ console = Console()
 def _run_async(fn) -> None:
     try:
         asyncio.run(fn())
-    except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+    except (ValueError, UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
+        # Upstream (aiotieba/aiohttp) errors surface as one friendly line, never a traceback.
         raise click.ClickException(str(exc)) from exc
+
+
+def _finite(value: float, name: str) -> float:
+    """Reject NaN/inf: ``click.FloatRange`` only compares, so both slip through."""
+    if not math.isfinite(value):
+        raise click.BadParameter(f"{name} 必须是有限数值（不能为 nan/inf）", param_hint=f"--{name}")
+    return value
+
+
+def _required_name(value: str, name: str) -> str:
+    """Trim a positional forum/user argument and reject a blank one."""
+    text = (value or "").strip()
+    if not text:
+        raise click.BadParameter(f"{name} 不能为空")
+    return text
+
+
+def _is_loopback(host: str) -> bool:
+    """True when binding ``host`` cannot expose the service beyond this machine."""
+    text = (host or "").strip().strip("[]").lower()
+    if text in {"", "localhost", "::1", "0:0:0:0:0:0:0:1"}:
+        return True
+    if text.startswith("127."):
+        return True
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
 
 
 def _safe_name(value: Any, default: str = "unknown") -> str:
@@ -129,6 +161,7 @@ def forum(
     out_dir: str | None,
 ) -> None:
     """采集并分析单个贴吧的人员成分与多维生态指标。"""
+    forum_name = _required_name(forum_name, "吧名")
 
     async def _run() -> None:
         db = ScholarDatabase(cfg.db_path)
@@ -169,6 +202,8 @@ def forum(
 @click.pass_obj
 def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid: int) -> None:
     """基于已有快照对某关联吧人群执行交叉成分二次下钻（离线零请求）。"""
+    snapshot_id = _required_name(snapshot_id, "快照 ID")
+    sub_forum_name = _required_name(sub_forum_name, "关联吧名")
     db = ScholarDatabase(cfg.db_path)
     try:
         parent_meta, parent_samples = db.load_forum_snapshot(snapshot_id)
@@ -207,6 +242,7 @@ def user(
     out_dir: str | None,
 ) -> None:
     """采集指定用户的历史主题帖、评论回复、关注信息并生成 AI 画像。"""
+    identifier = _required_name(identifier, "用户标识")
     ident: str | int = identifier
     if identifier.isascii() and identifier.isdigit():
         if len(identifier) > 19:
@@ -324,7 +360,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--axes", default="", help="降维坐标轴，逗号分隔，如 A吧,B吧（可任意多个）")
 @click.option("--dims", default=0, type=click.IntRange(min=0), show_default=True, help="非降维时保留的维度数（0=按圈子规模自动：2×吧数）")
 @click.option("--min-share", default=0.02, type=click.FloatRange(0.0, 1.0), show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
-@click.option("--min-count", default=0, show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
+@click.option("--min-count", default=0, type=click.IntRange(min=0), show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
 @click.option("--centrifugality-k", default=3.0, type=click.FloatRange(min=0.0), show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -357,6 +393,11 @@ def family(
 ) -> None:
     """分析多个贴吧之间的家族亲和度与成分距离（中心吧 + 衍生吧）。"""
     from collections import Counter
+
+    center_forum = _required_name(center_forum, "中心吧")
+    cluster_threshold = _finite(cluster_threshold, "cluster-threshold")
+    min_share = _finite(min_share, "min-share")
+    centrifugality_k = _finite(centrifugality_k, "centrifugality-k")
 
     async def _run() -> None:
         center = center_forum.strip()
@@ -409,6 +450,8 @@ def family(
                     *(_collect(n) for n in others), return_exceptions=True
                 )
                 for name, samples in zip(others, collected):
+                    if isinstance(samples, asyncio.CancelledError):
+                        raise samples
                     if isinstance(samples, BaseException):
                         console.print(
                             f"[yellow]跳过 {escape(str(name))}：{escape(str(samples))}[/yellow]"
@@ -519,6 +562,7 @@ def family(
 @click.option("--cohorts", default=8, type=click.IntRange(1, 100), show_default=True, help="按成员加入顺序划分的批次数量")
 @click.option("--sample", "sample_per_cohort", default=0, type=click.IntRange(min=0), show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
 @click.option("--max-pages", default=500, type=click.IntRange(1, 500), show_default=True, help="成员列表最多抓取页数（上限 500）")
+@click.option("--follow-forum-pages", default=5, type=click.IntRange(1, 20), show_default=True, help="用户关注吧最多抓取页数")
 @click.option("--level-valid", default=1, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -531,6 +575,7 @@ def history(
     cohorts: int,
     sample_per_cohort: int,
     max_pages: int,
+    follow_forum_pages: int,
     level_valid: int,
     refresh: bool,
     restart: bool,
@@ -538,6 +583,7 @@ def history(
     out_dir: str | None,
 ) -> None:
     """按成员加入顺序（新→旧）近似还原吧的成分发展历史。"""
+    forum_name = _required_name(forum_name, "吧名")
     async def _run() -> None:
         db = ScholarDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
@@ -547,6 +593,7 @@ def history(
                 cohorts=cohorts,
                 sample_per_cohort=(sample_per_cohort or None),
                 max_pages=max_pages,
+                follow_forum_pages=follow_forum_pages,
                 refresh=refresh,
                 restart=restart,
                 max_age_seconds=max_age_hours * 3600,
@@ -638,6 +685,8 @@ def activity(
     out_dir: str | None,
 ) -> None:
     """按真实发帖时间采集吧成分历史（精确时序，覆盖活跃发帖用户）。"""
+    forum_name = _required_name(forum_name, "吧名")
+    activity_window_hours = _finite(activity_window_hours, "activity-window-hours")
     try:
         periods = build_periods(start, end, segments)
     except ValueError as exc:
@@ -737,8 +786,8 @@ def db_stats(cfg: AppConfig) -> None:
 
 @db_group.command("forums")
 @click.option("--keyword", "-k", default="", help="按吧名模糊搜索")
-@click.option("--limit", default=50, show_default=True)
-@click.option("--offset", default=0, show_default=True)
+@click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
 @click.option("--json", "as_json", is_flag=True, help="输出 JSON")
 @click.pass_obj
 def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bool) -> None:
@@ -762,10 +811,10 @@ def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bo
 @click.option("--keyword", "-k", default="", help="按 user_key/用户名/昵称/签名模糊搜索")
 @click.option("--gender", default="", help="male / female / unknown")
 @click.option("--ip", default="", help="IP 属地模糊匹配")
-@click.option("--min-post", default=0, show_default=True, help="最低发帖数")
+@click.option("--min-post", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True, help="最低发帖数")
 @click.option("--order", type=click.Choice(["fetched_at", "post_num", "fan_num", "age", "name"]), default="fetched_at", show_default=True)
-@click.option("--limit", default=50, show_default=True)
-@click.option("--offset", default=0, show_default=True)
+@click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
 @click.option("--json", "as_json", is_flag=True, help="输出 JSON")
 @click.pass_obj
 def db_users(cfg: AppConfig, keyword: str, gender: str, ip: str, min_post: int, order: str, limit: int, offset: int, as_json: bool) -> None:
@@ -810,8 +859,8 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
 @db_group.command("search")
 @click.option("--kind", type=click.Choice(["users", "threads", "posts"]), default="posts", show_default=True)
 @click.option("--keyword", "-k", required=True, help="全文关键词（>=3 字走 FTS5，否则 LIKE）")
-@click.option("--limit", default=50, show_default=True)
-@click.option("--offset", default=0, show_default=True)
+@click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def db_search(cfg: AppConfig, kind: str, keyword: str, limit: int, offset: int, as_json: bool) -> None:
@@ -846,8 +895,8 @@ def db_rebuild_fts(cfg: AppConfig) -> None:
 @db_group.command("snapshots")
 @click.option("--forum", default="", help="按吧名过滤")
 @click.option("--strategy", default="", help="采样策略")
-@click.option("--limit", default=50, show_default=True)
-@click.option("--offset", default=0, show_default=True)
+@click.option("--limit", default=50, type=click.IntRange(1, 500), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def db_snapshots(cfg: AppConfig, forum: str, strategy: str, limit: int, offset: int, as_json: bool) -> None:
@@ -890,8 +939,8 @@ def db_snapshot(cfg: AppConfig, snapshot_id: str, as_json: bool) -> None:
 @click.option("--user", "user_key", default="")
 @click.option("--start", default="", help="起始日期 YYYY-MM-DD 或 Unix 秒")
 @click.option("--end", default="", help="结束日期 YYYY-MM-DD 或 Unix 秒")
-@click.option("--limit", default=200, show_default=True)
-@click.option("--offset", default=0, show_default=True)
+@click.option("--limit", default=200, type=click.IntRange(1, 2000), show_default=True)
+@click.option("--offset", default=0, type=click.IntRange(0, (1 << 63) - 1), show_default=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, limit: int, offset: int, as_json: bool) -> None:
@@ -1043,6 +1092,13 @@ def serve(cfg: AppConfig, host: str, port: int) -> None:
 
     from .api.app import create_app
 
+    if not cfg.api_token and not _is_loopback(host):
+        console.print(
+            f"[bold red]安全警告:[/bold red] 未设置 TIEBA_SCHOLAR_API_TOKEN，"
+            f"却绑定了非回环地址 {escape(host)}。"
+            "所有接口（含 /api/v1/maintenance/* 的删除与只读 SQL）将对网络内任何客户端开放。"
+            "请设置 TIEBA_SCHOLAR_API_TOKEN 启用 Bearer 鉴权，或改回 --host 127.0.0.1。"
+        )
     console.print(f"[green]API 文档:[/green] http://{host}:{port}/docs")
     console.print(f"[green]OpenAPI :[/green] http://{host}:{port}/openapi.json")
     uvicorn.run(create_app(cfg), host=host, port=port)

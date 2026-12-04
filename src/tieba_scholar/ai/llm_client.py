@@ -20,29 +20,33 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     """Extract the intended JSON object from an LLM response.
 
     Reasoning models may echo large input JSON inside  thinking blocks. We strip
-    thinking, prefer the last valid fenced block (the final answer), then fall
-    back to a linear raw_decode scan that advances past each decoded object
-    (avoiding the previous O(N^2) rescanning).
+    thinking (including the implicit form where only the closing tag is
+    present), try the whole payload first, then the last valid fenced block
+    (models put the final answer at the end), and finally a linear raw_decode
+    scan that advances past each decoded object (avoiding O(N^2) rescanning).
     """
     if not isinstance(text, str):
         raise ValueError("LLM 返回内容不是文本")
     cleaned = re.sub(r"<think\b[^>]*>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = cleaned.replace("</think>", "")
+    # 隐式推理前缀：部分推理模型由服务端预填开标签，返回里只剩闭合标签，
+    # 标签之前的整段思考（常含 ```json 示例）必须整体丢弃。
+    cleaned = re.sub(r"^.*?</think\s*>", "", cleaned, count=1, flags=re.DOTALL | re.IGNORECASE)
 
-    # 1) Last valid fenced block wins (models put the final answer at the end).
-    blocks = re.findall(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
-    for block in reversed(blocks):
+    # 1) 整体即合法 JSON（JSON Mode 下常态）：先于围栏解析，
+    #    否则字符串字段里回显的 ```json 片段会劫持外层对象。
+    for candidate in (cleaned.strip(), cleaned.strip().strip("`").strip()):
         try:
-            obj = json.loads(block.strip())
+            obj = json.loads(candidate)
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
             return obj
 
-    # 2) Whole payload (pure JSON / unfenced).
-    for candidate in (cleaned.strip(), cleaned.strip().strip("`").strip()):
+    # 2) Last valid fenced block wins (models put the final answer at the end).
+    blocks = re.findall(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
+    for block in reversed(blocks):
         try:
-            obj = json.loads(candidate)
+            obj = json.loads(block.strip())
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):

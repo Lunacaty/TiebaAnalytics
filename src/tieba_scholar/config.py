@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 # Sampling caps (statistics must never silently drop the tail; exceed -> uniform sample).
@@ -24,8 +26,8 @@ def load_dotenv(dotenv_path: str | Path = ".env") -> None:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.lower().startswith("export "):
-            line = line[7:].lstrip()
+        # "export KEY=1" and "export\tKEY=1" are both valid shell prefixes.
+        line = re.sub(r"^export\s+", "", line, count=1, flags=re.IGNORECASE)
         if "=" not in line:
             continue
         key, value = line.split("=", 1)
@@ -35,9 +37,20 @@ def load_dotenv(dotenv_path: str | Path = ".env") -> None:
             continue
         if value and value[0] in ("'", '"'):
             quote = value[0]
-            value = value[1:]
-            if quote in value:
-                value = value[: value.index(quote)]
+            body = value[1:]
+            decoded: list[str] = []
+            index = 0
+            while index < len(body):
+                char = body[index]
+                if char == "\\" and index + 1 < len(body) and body[index + 1] in ("\\", quote):
+                    decoded.append(body[index + 1])
+                    index += 2
+                    continue
+                if char == quote:
+                    break
+                decoded.append(char)
+                index += 1
+            value = "".join(decoded)
         else:
             # Inline comment only for unquoted values.
             for marker in (" #", "\t#"):
@@ -81,6 +94,29 @@ def _env_float(name: str, default: float, *, minimum: float | None = None) -> fl
     return value
 
 
+def _finite_float(value: Any, default: float, *, minimum: float | None = None) -> float:
+    """Coerce a value to a finite float, falling back on NaN/inf/garbage."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        parsed = default
+    if not math.isfinite(parsed):
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    return parsed
+
+
+def _finite_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    return parsed
+
+
 @dataclass(slots=True)
 class TiebaConfig:
     bduss: str = ""
@@ -93,11 +129,22 @@ class TiebaConfig:
     proxy: str | None = None
 
     def __post_init__(self) -> None:
-        self.max_concurrency = max(1, int(self.max_concurrency))
-        self.rate_limit_per_sec = max(0.1, float(self.rate_limit_per_sec))
-        self.request_timeout = max(1.0, float(self.request_timeout))
-        self.max_retries = max(0, int(self.max_retries))
-        self.retry_base_delay = max(0.0, float(self.retry_base_delay))
+        # NaN/inf would hang the rate limiter or the retry backoff, so every
+        # numeric field is coerced to a finite value and falls back to default.
+        self.max_concurrency = _finite_int(self.max_concurrency, 12, minimum=1)
+        self.rate_limit_per_sec = _finite_float(self.rate_limit_per_sec, 8.0, minimum=0.1)
+        self.request_timeout = _finite_float(self.request_timeout, 15.0, minimum=1.0)
+        self.max_retries = _finite_int(self.max_retries, 3, minimum=0)
+        self.retry_base_delay = _finite_float(self.retry_base_delay, 0.6, minimum=0.0)
+
+
+def _is_openai_default(url: str) -> bool:
+    """True only for the real OpenAI host, never for a proxy path containing it."""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "api.openai.com"
 
 
 @dataclass(slots=True)
@@ -129,12 +176,12 @@ class LLMConfig:
             timeout = 60.0
         self.timeout = timeout
         if self.provider == "ollama":
-            if not base or "api.openai.com" in base:
+            if not base or _is_openai_default(base):
                 base = "http://localhost:11434/v1"
             if self.model == "gpt-4o-mini":
                 self.model = "llama3.1"
         elif self.provider == "gemini":
-            if not base or "api.openai.com" in base:
+            if not base or _is_openai_default(base):
                 base = "https://generativelanguage.googleapis.com/v1beta"
             if self.model == "gpt-4o-mini":
                 self.model = "gemini-2.5-flash"

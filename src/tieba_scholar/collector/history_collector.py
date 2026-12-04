@@ -26,7 +26,7 @@ from typing import Any, Callable
 from ..analytics.history_stats import CohortData
 from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
-from .concurrency import run_bounded
+from .concurrency import has_page_error, run_bounded
 from .gateway import TiebaGateway
 from .serialization import sample_from_dict, sample_to_dict
 from .user_collector import UserCollector
@@ -48,6 +48,7 @@ class ForumHistoryDataset:
     total_members_listed: int
     truncated: bool
     max_pages: int
+    page_capped: bool = False
     cohorts: list[CohortData] = field(default_factory=list)
     note: str = ""
     time_filter_supported: bool = TIME_FILTER_SUPPORTED
@@ -58,6 +59,7 @@ class ForumHistoryDataset:
             "total_pages": self.total_pages,
             "total_members_listed": self.total_members_listed,
             "truncated": self.truncated,
+            "page_capped": self.page_capped,
             "max_pages": self.max_pages,
             "time_filter_supported": self.time_filter_supported,
             "note": self.note,
@@ -78,6 +80,7 @@ class ForumHistoryDataset:
             "total_pages": self.total_pages,
             "total_members_listed": self.total_members_listed,
             "truncated": self.truncated,
+            "page_capped": self.page_capped,
             "max_pages": self.max_pages,
             "note": self.note,
             "cohorts": [
@@ -112,6 +115,7 @@ class ForumHistoryDataset:
             total_members_listed=int(data.get("total_members_listed", 0) or 0),
             truncated=bool(data.get("truncated", False)),
             max_pages=int(data.get("max_pages", 500) or 500),
+            page_capped=bool(data.get("page_capped", False)),
             cohorts=cohorts,
             note=data.get("note", ""),
         )
@@ -130,6 +134,11 @@ class ForumHistoryCollector:
     async def _fetch_member_pages(self, forum_name: str, max_pages: int) -> tuple[dict[int, list[Any]], int, bool, int]:
         client = self.gateway.client
         first = await self.gateway.call(client.get_member_users, forum_name, pn=1)
+        if has_page_error(first):
+            # 软错误（权限不足 / 贴吧不存在）绝不能当成空成员列表，否则会用
+            # 0 样本的分布覆盖长期缓存。
+            logger.warning("成员页 1 返回错误: %r", getattr(first, "err", None))
+            return {1: []}, 1, True, 1
         first_objs = list(getattr(first, "objs", []) or [])
         page_meta = getattr(first, "page", None)
         total_page = int(getattr(page_meta, "total_page", 1) or 1)
@@ -145,11 +154,13 @@ class ForumHistoryCollector:
                 limit=self._concurrency(),
             )
             for pn, res in zip(nums, results):
-                if res is None:
+                if res is None or has_page_error(res):
                     failed += 1
+                    if res is not None:
+                        logger.warning("成员页 %d 返回错误: %r", pn, getattr(res, "err", None))
                 else:
                     pages[pn] = list(getattr(res, "objs", []) or [])
-        truncated = total_page > max_pages or failed > 0
+        truncated = failed > 0
         return pages, total_page, truncated, failed
 
     @staticmethod
@@ -177,7 +188,7 @@ class ForumHistoryCollector:
         resume_from: int = 0,
         existing_cohorts: list[CohortData] | None = None,
         bounds: list[tuple[int, int]] | None = None,
-        on_bounds: Callable[[list[tuple[int, int]], int], None] | None = None,
+        on_bounds: Callable[[list[tuple[int, int]], int, int], None] | None = None,
         on_cohort: Callable[[CohortData], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ForumHistoryDataset:
@@ -188,10 +199,11 @@ class ForumHistoryCollector:
         ordered = self._ordered_members(pages, last_page)
         total_listed = len(ordered)
 
+        page_capped = total_page > max_pages
         notes = [TIME_FILTER_NOTE]
-        if truncated:
+        if page_capped:
             notes.append(
-                f"成员页数 {total_page} 超过 {max_pages} 页上限或存在抓取失败页，仅覆盖最新约 {total_listed} 名成员。"
+                f"成员页数 {total_page} 超过 {max_pages} 页上限，仅覆盖最新约 {total_listed} 名成员（正常分页上限，不是抓取失败）。"
             )
         if failed:
             notes.append(f"有 {failed} 页成员抓取失败，已跳过。")
@@ -203,6 +215,7 @@ class ForumHistoryCollector:
             total_members_listed=total_listed,
             truncated=truncated,
             max_pages=max_pages,
+            page_capped=page_capped,
             note=" ".join(notes),
             cohorts=list(existing_cohorts or []),
         )
@@ -230,7 +243,7 @@ class ForumHistoryCollector:
             else max(1, DEFAULT_SAMPLE_CAP // max(1, n_cohorts))
         )
         if on_bounds is not None:
-            on_bounds(bounds, total_listed)
+            on_bounds(bounds, total_listed, failed)
 
         total_tasks = sum(
             min(per_cohort, max(0, min(end, len(ordered)) - start))
@@ -304,7 +317,7 @@ class ForumHistoryCollector:
                 )
                 dataset.cohorts.append(cohort)
                 if on_cohort is not None:
-                    on_cohort(cohort)
+                    on_cohort(cohort, 0)
                 continue
             take = min(per_cohort, len(chunk))
             rng = random.Random(f"{forum_name}:{k}")
@@ -326,6 +339,6 @@ class ForumHistoryCollector:
             )
             dataset.cohorts.append(cohort)
             if on_cohort is not None:
-                on_cohort(cohort)
+                on_cohort(cohort, len(chosen) - len(samples))
 
         return dataset

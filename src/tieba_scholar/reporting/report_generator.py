@@ -323,13 +323,28 @@ def _md_code(value: Any) -> str:
     return f"{fence} {text} {fence}" if text.startswith("`") or text.endswith("`") else f"{fence}{text}{fence}"
 
 
+_MD_BLOCK_MARKER = re.compile(
+    r"^(?:#{1,6}\s|[-+*]\s|\d+[.)]\s|(?:[-*_]{3,}|={3,})\s*$)"
+)
+_MD_FENCE_OPEN = re.compile(r"[`~]{3,}")
+
+
 def _md_block(value: Any) -> str:
-    """Escape line-start block markers so external text cannot create headings."""
+    """Escape line-start block markers so external text cannot create blocks."""
     lines = []
-    for line in _as_text(value).splitlines() or [""]:
+    for raw in _as_text(value).splitlines() or [""]:
+        # 去掉前导 4 空格缩进：否则会形成缩进代码块并吞掉后续内容。
+        line = raw[4:] if raw.startswith("    ") else raw
         line = line.replace("<", "&lt;").replace(">", "&gt;")
+        for marker in ("[", "]"):
+            line = line.replace(marker, "\\" + marker)
         stripped = line.lstrip()
-        if re.match(r"^(#{1,6}\s|[-+*]\s|>\s|\d+\.\s|(-{3,}|={3,})\s*$)", stripped):
+        fence = _MD_FENCE_OPEN.match(stripped)
+        if fence:
+            # 逐字符转义围栏，行首的反引号围栏不再截断后续报告。
+            escaped = "".join("\\" + char for char in fence.group())
+            lines.append(escaped + stripped[fence.end():])
+        elif _MD_BLOCK_MARKER.match(stripped):
             lines.append("\\" + stripped)
         else:
             lines.append(line)
@@ -468,11 +483,13 @@ def generate_user_markdown_report(
         "",
     ]
     if ai_analysis:
+        summary = _md_block(ai_analysis.get("executive_summary", "")).replace("  \n", "\n")
+        summary = summary.replace("\n", "\n  ")
         lines += [
             "## AI 用户画像结论",
             "",
             f"- **角色定位**: {_md_cell(ai_analysis.get('community_role', ''))}（置信度 {ai_analysis.get('confidence_score') if ai_analysis.get('confidence_score') is not None else '--'}）",
-            f"- **摘要**: {_md_block(ai_analysis.get('executive_summary', ''))}",
+            f"- **摘要**: {summary}",
             f"- **时间行为**: {_md_cell(ai_analysis.get('temporal_behavior_insight', ''))}",
             "",
         ]

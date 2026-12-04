@@ -23,6 +23,8 @@ Authorization: Bearer <token>
 
 未设置该变量则不鉴权。方案名大小写不敏感（RFC 7235）。
 
+> **安全**：未设置 `TIEBA_SCHOLAR_API_TOKEN` 却绑定非回环地址时，`tieba-scholar serve` 会打印醒目警告——此时所有接口（含 `DELETE /api/v1/maintenance/*` 与只读 SQL）对网络内任何客户端开放。生产部署请务必设置 Token 并只绑定回环地址或置于反向代理之后。
+
 ## 能力与 CLI 对应关系
 
 | CLI 命令 | REST 接口 |
@@ -153,7 +155,7 @@ Authorization: Bearer <token>
 }
 ```
 
-`sample_per_cohort=0` 表示自动（总上限 7000 按批均分）。
+`sample_per_cohort=0` 表示自动（总上限 7000 按批均分）。`follow_forum_pages`（默认 5，范围 1..20）控制每个成员关注吧最多抓取页数，与 CLI `history --follow-forum-pages` 对齐。
 
 ### POST /api/v1/collect/history/activity
 
@@ -177,7 +179,7 @@ Authorization: Bearer <token>
 }
 ```
 
-同一用户在同一 `activity_window_hours` 窗口内的多条发言按 `1 + log2(条数)` 计权，避免短时刷屏/对骂扭曲成分。`activity_window_hours >= 1`；`sample_per_period=0` 表示不限。日期非法或结束早于开始返回 400。
+同一用户在同一 `activity_window_hours` 窗口内的多条发言按 `1 + log2(条数)` 计权，避免短时刷屏/对骂扭曲成分。`activity_window_hours` 必须为有限数值且 `>= 1`（`NaN`/`Inf` 返回 422）；`sample_per_period=0` 表示不限，**且没有 12000 上限**——12,000 只约束成员列表类接口（`forum`/`family`），`activity` 按发帖时间采样，与 CLI `--sample` 保持一致。日期非法或结束早于开始返回 400。
 
 ## 快照类接口
 
@@ -220,6 +222,8 @@ Authorization: Bearer <token>
 | DELETE | `/api/v1/maintenance/cache/{cache_key}` | 删除单条 |
 | POST | `/api/v1/maintenance/fts/rebuild` | 重建全文索引（不支持 FTS5 时 409） |
 | POST | `/api/v1/maintenance/sql` | 只读 SQL（`SELECT`/`WITH`/`PRAGMA`，上限 10000 行、5 秒超时；BLOB 以 hex 返回，NaN/Inf 归一为 null） |
+
+`PRAGMA` 仅限白名单：`table_info` / `table_xinfo` / `index_info` / `index_list` / `page_count` / `page_size` / `user_version` / `schema_version`。`database_list` 已移除，避免泄露服务端 SQLite 文件的宿主机路径；其余 PRAGMA 返回 400。
 | DELETE | `/api/v1/maintenance/users/{user_key}` | 删除用户档案 |
 | DELETE | `/api/v1/maintenance/forums/{forum_name}` | 删除贴吧归档 |
 | POST | `/api/v1/maintenance/vacuum` | 压缩数据库 |

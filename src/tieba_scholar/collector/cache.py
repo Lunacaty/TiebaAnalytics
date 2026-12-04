@@ -45,6 +45,38 @@ from .user_collector import UserCollector
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_AGE_SECONDS = 7 * 24 * 3600
+# Per-sample checkpoint writes are buffered and flushed in one executemany,
+# so a 12,000-sample crawl does not open 12,000 SQLite connections.
+PARTIAL_SAMPLE_BATCH = 200
+
+
+class _PartialSampleBuffer:
+    """Buffer checkpoint samples and flush them in batches."""
+
+    def __init__(
+        self,
+        db: ScholarDatabase,
+        run_key: str,
+        batch_size: int | None = None,
+    ) -> None:
+        self._db = db
+        self._run_key = run_key
+        self._batch = max(1, int(batch_size if batch_size is not None else PARTIAL_SAMPLE_BATCH))
+        self._pending: dict[int, list[ForumMemberSample]] = {}
+        self._count = 0
+
+    def add(self, sample: ForumMemberSample, period_index: int = -1) -> None:
+        self._pending.setdefault(int(period_index), []).append(sample)
+        self._count += 1
+        if self._count >= self._batch:
+            self.flush()
+
+    def flush(self) -> None:
+        for period_index, samples in self._pending.items():
+            if samples:
+                self._db.add_partial_samples(self._run_key, samples, period_index=period_index)
+        self._pending.clear()
+        self._count = 0
 
 
 def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
@@ -68,9 +100,13 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
         if name in ("identifier",) and value is not None:
             value = str(value)
         if name == "periods" and isinstance(value, (list, tuple)):
+            # activity_history() sorts periods by start_ts before deriving its
+            # run_key, so the lock key must sort too; otherwise [P2, P1] and
+            # [P1, P2] take different locks yet contend on one run_key.
+            ordered = sorted(value, key=lambda p: getattr(p, "start_ts", 0))
             value = tuple(
                 (getattr(p, "start_ts", 0), getattr(p, "end_ts", 0), getattr(p, "label", ""))
-                for p in value
+                for p in ordered
             )
         parts.append(f"{name}={value!r}")
     return "|".join(parts)
@@ -183,6 +219,7 @@ class CollectionService:
             "forum": forum_name, "strategy": strategy, "pages": pages,
             "level_to_out": level_to_out, "level_to_valid": level_to_valid, "max_members": max_members,
         }, cursor={"partial": len(existing)})
+        buffer = _PartialSampleBuffer(self.db, run_key)
         try:
             meta, samples = await ForumCollector(self.gateway).collect_forum_composition(
                 forum_name,
@@ -192,11 +229,13 @@ class CollectionService:
                 level_to_valid=level_to_valid,
                 max_members=max_members,
                 existing_samples=existing,
-                on_sample=lambda sample: self.db.add_partial_samples(run_key, [sample]),
+                on_sample=buffer.add,
             )
         except BaseException as exc:
+            buffer.flush()  # keep every sample already fetched for the resume
             self._mark_interrupted(run_key, exc)
             raise
+        buffer.flush()
         self.db.save_forum_snapshot(meta, samples)
         self.db.put_cache(
             key,
@@ -358,10 +397,12 @@ class CollectionService:
             c.sampled == 0 and c.member_count > 0 for c in existing_cohorts
         )
 
-        def _on_bounds(new_bounds: list[tuple[int, int]], total: int) -> None:
-            nonlocal current_bounds, current_total
+        def _on_bounds(new_bounds: list[tuple[int, int]], total: int, page_failed: int = 0) -> None:
+            nonlocal current_bounds, current_total, partial_truncated
             current_bounds = list(new_bounds)
             current_total = int(total)
+            if page_failed > 0:
+                partial_truncated = True
             self.db.update_run(
                 run_key, stage="cohort",
                 cursor={
@@ -372,10 +413,10 @@ class CollectionService:
                 },
             )
 
-        def _on_cohort(cohort: CohortData) -> None:
+        def _on_cohort(cohort: CohortData, failed: int = 0) -> None:
             nonlocal partial_truncated
             collected.append(cohort)
-            if cohort.sampled == 0 and cohort.member_count > 0:
+            if failed > 0 or (cohort.sampled == 0 and cohort.member_count > 0):
                 partial_truncated = True
             partial_ds = ForumHistoryDataset(
                 forum_name=forum_name, total_pages=0, total_members_listed=0,
@@ -422,8 +463,14 @@ class CollectionService:
                 for sample in cohort.samples
             ]
         )
-        dataset.truncated = dataset.truncated or initial_truncated or partial_truncated
-        if not dataset.truncated:
+        # Note the two distinct semantics restored here: ``truncated`` means
+        # *incomplete* (failures / shrunken member list) and alone forbids
+        # caching; ``page_capped`` only reports the coverage range (a normal
+        # max_pages or Baidu 500-page cut-off) and must not block the cache,
+        # otherwise every forum above ~12,000 members re-crawls forever.
+        incomplete = bool(dataset.truncated or initial_truncated or partial_truncated)
+        dataset.truncated = incomplete
+        if not incomplete:
             self.db.put_cache(
                 key,
                 "member_history",
@@ -434,7 +481,7 @@ class CollectionService:
             )
         self.db.finish_run(run_key)
         self.db.delete_cache_entry(partial_key)
-        if dataset.truncated:
+        if incomplete:
             dataset.note += " 结果不完整（历史批次失败或成员列表缩水），未写入长期缓存（下次将重新采集）。"
         return dataset
 
@@ -665,8 +712,10 @@ class CollectionService:
             cursor.update(page_cursor)
             self.db.update_run(run_key, stage="scan", cursor=cursor)
 
+        buffer = _PartialSampleBuffer(self.db, run_key)
+
         def _on_sample_period(period_index: int, sample: ForumMemberSample) -> None:
-            self.db.add_partial_samples(run_key, [sample], period_index=period_index)
+            buffer.add(sample, period_index)
 
         try:
             dataset = await ForumActivityHistoryCollector(self.gateway).collect_forum_activity_history(
@@ -689,8 +738,10 @@ class CollectionService:
                 on_sample_period=_on_sample_period,
             )
         except BaseException as exc:
+            buffer.flush()  # keep already-collected per-period samples
             self._mark_interrupted(run_key, exc)
             raise
+        buffer.flush()
         self.db.add_activity_events(forum_name, dataset.events)
         if dataset.event_remap:
             self.db.remap_activity_user_keys(forum_name, dataset.event_remap)

@@ -14,6 +14,10 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+class UpstreamCollectionError(RuntimeError):
+    """Upstream (aiotieba/aiohttp/HTTP) failure surfaced to API/CLI as a 502."""
+
+
 class AsyncRateLimiter:
     """Simple token-bucket rate limiter for polite Tieba API crawling."""
 
@@ -95,7 +99,13 @@ class TiebaGateway:
             raise RuntimeError("TiebaGateway must be used inside an `async with` block.")
         return self._client
 
-    async def call(self, fn: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
+    async def call(
+        self,
+        fn: Callable[..., Coroutine[Any, Any, T]],
+        *args: Any,
+        allow_soft_errors: bool = False,
+        **kwargs: Any,
+    ) -> T:
         """Execute an aiotieba client method with concurrency cap, rate limit, and retry."""
         attempts = 1 + max(0, int(self.config.max_retries))
         last_exc: Exception | None = None
@@ -110,13 +120,17 @@ class TiebaGateway:
                     )
                     err = getattr(res, "err", None)
                     if err is not None:
-                        # Privacy-restricted or not-found errors should not be retried.
+                        # Only explicitly opted-in privacy/follow lookups may
+                        # receive a soft error object; all other callers must
+                        # treat it as an upstream failure (never an empty page).
                         err_text = str(err).lower()
-                        if any(k in err_text for k in ("privacy", "hidden", "隐藏", "不存在", "权限")):
+                        if allow_soft_errors and any(
+                            k in err_text for k in ("privacy", "hidden", "隐藏", "不存在", "权限")
+                        ):
                             return res
-                        if not isinstance(err, BaseException):
-                            raise RuntimeError(f"aiotieba 返回错误对象: {err!r}")
-                        raise err
+                        if isinstance(err, BaseException):
+                            raise UpstreamCollectionError(f"上游接口返回错误: {err}") from err
+                        raise UpstreamCollectionError(f"上游接口返回错误对象: {err!r}")
                     return res
                 except asyncio.CancelledError:
                     raise
@@ -131,4 +145,6 @@ class TiebaGateway:
                 logger.debug("Retry %d/%d after error: %s", attempt, attempts, last_exc)
                 await asyncio.sleep(delay)
         assert last_exc is not None
-        raise last_exc
+        if isinstance(last_exc, UpstreamCollectionError):
+            raise last_exc
+        raise UpstreamCollectionError(f"上游采集失败: {last_exc}") from last_exc

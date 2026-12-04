@@ -29,8 +29,8 @@ from typing import Any, Callable
 from ..analytics.history_stats import CohortData
 from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
-from .concurrency import run_bounded
-from .gateway import TiebaGateway
+from .concurrency import has_page_error, run_bounded
+from .gateway import TiebaGateway, UpstreamCollectionError
 from .user_collector import UserCollector
 
 logger = logging.getLogger(__name__)
@@ -133,6 +133,27 @@ def temporal_activity_weight(timestamps: list[int], window_hours: float = 8.0) -
     window = max(1.0, float(window_hours)) * 3600.0
     buckets = Counter(int(ts // window) for ts in valid)
     return float(sum(1.0 + math.log2(count) for count in buckets.values() if count > 0))
+
+
+def _dedupe_events(
+    events: list[dict[str, Any]], resolve: Callable[[str], str]
+) -> list[dict[str, Any]]:
+    """Collapse identical ``(user_key, ts, kind)`` events after key unification.
+
+    A resumed scan may re-read floors already archived by an earlier attempt
+    (page drift after new posts), and the restored ``prior_events`` already
+    contain them. SQLite de-duplicates on insert, but the in-memory list feeds
+    ``temporal_activity_weight`` directly, so a duplicate would double the
+    weight of that event for the run that resumed.
+    """
+    deduped: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for event in events:
+        key = resolve(str(event.get("user_key") or ""))
+        event["user_key"] = key
+        deduped.setdefault(
+            (key, int(event.get("ts") or 0), str(event.get("kind") or "")), event
+        )
+    return list(deduped.values())
 
 
 class ForumActivityHistoryCollector:
@@ -241,38 +262,44 @@ class ForumActivityHistoryCollector:
         # Prefer portrait as canonical; otherwise reuse any alias already mapped
         # so the same person is never split into uid:/portrait/un: rows.
         portrait = entry["portrait"]
-        known = next((self._identity[k] for k in keys if k in self._identity), None)
-        canonical = self._resolve_identity(portrait or known or keys[0])
-        old = self._identity.get(keys[0])
-        if old and old != canonical:
-            # Path compression: every alias that pointed at the old canonical
-            # key must follow the upgrade to the final portrait.
+        old_roots = {self._resolve_identity(k) for k in keys if k in self._identity}
+        canonical = self._resolve_identity(portrait or (next(iter(old_roots)) if old_roots else keys[0]))
+        if old_roots:
+            # Path compression across every alias pointing at any prior root,
+            # and an unconditional upgrade record: a user first seen as uid:100
+            # in an earlier period must still remap to the portrait later.
             for alias, target in list(self._identity.items()):
-                if target == old:
+                if target in old_roots and alias != canonical:
                     self._identity[alias] = canonical
+                    self._alias_upgrades.setdefault(alias, canonical)
+        for root in old_roots:
+            if root != canonical:
+                self._alias_upgrades[root] = canonical
         for alias in keys:
             self._identity[alias] = canonical
-        # A previously-seen alias may point at another bucket: fold it in.
-        for alias in keys:
-            if alias == canonical or alias not in store:
+        # Fold every bucket keyed by a previous root (or by another alias of
+        # this entry) into the canonical bucket, so a multi-hop upgrade
+        # (un:alice -> uid:100 -> tb.1.aaa) never leaves a second entity.
+        for stale_key in sorted(old_roots | set(keys)):
+            if stale_key == canonical or stale_key not in store:
                 continue
-            stale = store.pop(alias)
+            stale = store.pop(stale_key)
             stale["user_key"] = canonical
-            self._alias_upgrades[alias] = canonical
+            self._alias_upgrades[stale_key] = canonical
             merged = store.get(canonical)
             if merged is None:
                 store[canonical] = stale
             else:
-                for field in ("portrait", "user_id", "user_name"):
-                    if stale.get(field):
-                        merged[field] = stale[field]
+                for name in ("portrait", "user_id", "user_name"):
+                    if stale.get(name):
+                        merged[name] = stale[name]
         existing = store.get(canonical)
         if existing is None:
             store[canonical] = {"user_key": canonical, **entry}
         else:
-            for field in ("portrait", "user_id", "user_name"):
-                if entry[field]:
-                    existing[field] = entry[field]
+            for name in ("portrait", "user_id", "user_name"):
+                if entry[name]:
+                    existing[name] = entry[name]
         if ts > 0:
             events.append(
                 {
@@ -310,6 +337,11 @@ class ForumActivityHistoryCollector:
         while lo <= hi:
             mid = (lo + hi) // 2
             res = await self.gateway.call(client.get_threads, forum_name, pn=mid, rn=rn, sort=thread_sort)
+            if has_page_error(res):
+                # 软错误不能当成「该页无帖」参与二分，否则会定位错页并采空。
+                raise UpstreamCollectionError(
+                    f"线程页 {mid} 返回错误: {getattr(res, 'err', None)!r}"
+                )
             objs = list(getattr(res, "objs", []) or [])
             if not objs:
                 hi = mid - 1
@@ -352,6 +384,11 @@ class ForumActivityHistoryCollector:
                 with_comments=False,
                 comment_rn=1,
             )
+            if has_page_error(res):
+                # Cannot trust this probe; keep the conservative page bound.
+                raise UpstreamCollectionError(
+                    f"楼层页 {mid} 返回错误: {getattr(res, 'err', None)!r}"
+                )
             posts = list(getattr(res, "objs", []) or [])
             probe = posts
             if mid == 1:
@@ -402,6 +439,11 @@ class ForumActivityHistoryCollector:
             with_comments=False,
             comment_rn=1,
         )
+        if has_page_error(first):
+            # 含 err 的结果不能当作「没有回复」；交给调用方计入失败。
+            raise UpstreamCollectionError(
+                f"帖子 {tid} 楼层页 1 返回错误: {getattr(first, 'err', None)!r}"
+            )
         total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
         start_page = await self._locate_post_page(tid, end_ts, total_page, rn, max_reply_pages)
 
@@ -420,6 +462,10 @@ class ForumActivityHistoryCollector:
                 with_comments=with_comments,
                 comment_rn=comment_limit,
             )
+            if has_page_error(res):
+                raise UpstreamCollectionError(
+                    f"帖子 {tid} 楼层页 {pn} 返回错误: {getattr(res, 'err', None)!r}"
+                )
             posts = list(getattr(res, "objs", []) or [])
             if not posts:
                 exhausted = True
@@ -496,6 +542,12 @@ class ForumActivityHistoryCollector:
         thread_sort = _THREAD_SORT_CREATE
 
         first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
+        if has_page_error(first):
+            # 软错误（权限不足 / 贴吧不存在）绝不能登记成「该时间段无活动」，
+            # activity_coverage_ranges 按设计永不过期，空覆盖会永久污染结果。
+            raise UpstreamCollectionError(
+                f"线程页 1 返回错误: {getattr(first, 'err', None)!r}"
+            )
         total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
         start_page = await self._locate_start_page(forum_name, max_end, total_page, max_pages, rn)
 
@@ -539,7 +591,12 @@ class ForumActivityHistoryCollector:
             canonical = self._resolve_identity(str(event.get("portrait") or "") or known or keys[0])
             for alias in keys:
                 self._identity[alias] = canonical
-            event["user_key"] = canonical
+            # Registering the keys above may itself be an alias upgrade for an
+            # event restored earlier, so every event is resolved a second time.
+            event["user_key"] = self._resolve_identity(canonical)
+        for event in events:
+            event["user_key"] = self._resolve_identity(str(event.get("user_key") or ""))
+        events = _dedupe_events(events, self._resolve_identity)
         for event in events:
             idx = self._period_index(periods, int(event["ts"]))
             if idx is not None:
@@ -563,6 +620,11 @@ class ForumActivityHistoryCollector:
         while pn <= last_page:
             page_events_start = len(events)
             res = await self.gateway.call(client.get_threads, forum_name, pn=pn, rn=rn, sort=thread_sort)
+            if has_page_error(res):
+                # 含 err 的一页不计入扫描，整轮标记为不完整（不写覆盖区间）。
+                raise UpstreamCollectionError(
+                    f"线程页 {pn} 返回错误: {getattr(res, 'err', None)!r}"
+                )
             threads = list(getattr(res, "objs", []) or [])
             if not threads:
                 stopped_by_time = True
@@ -635,7 +697,8 @@ class ForumActivityHistoryCollector:
         if reply_truncated_any:
             truncated = True
         dataset.truncated = truncated
-        dataset.events = events
+        # Events are de-duplicated and remapped below; assigning the list here
+        # would keep a reference to the pre-normalisation copy.
         if truncated:
             reasons: list[str] = []
             if done_threads >= max_threads:
@@ -784,7 +847,7 @@ class ForumActivityHistoryCollector:
                 }
                 for old, profile in remap.items()
             }
-            # Folded aliases (uid: -> portrait) must be written back even when the
+        # Folded aliases (uid: -> portrait) must be written back even when the
         # profile happened to resolve without an extra remap entry.
         for old, canonical in self._alias_upgrades.items():
             dataset.event_remap.setdefault(
@@ -808,6 +871,11 @@ class ForumActivityHistoryCollector:
                 self._identity[alias] = profile.canonical_key
         for event in events:
             event["user_key"] = self._resolve_identity(event["user_key"])
+        # Final pass: key unification above may collapse two formerly distinct
+        # events onto the same (user_key, ts, kind), and they must not both feed
+        # temporal_activity_weight.
+        events = _dedupe_events(events, self._resolve_identity)
+        dataset.events = events
         unified_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
         for event in events:
             idx = self._period_index(periods, int(event["ts"]))

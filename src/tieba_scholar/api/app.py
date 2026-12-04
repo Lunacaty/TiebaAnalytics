@@ -13,6 +13,7 @@ import logging
 import math
 import secrets
 import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,7 +21,7 @@ from typing import Any, Callable, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..ai.profiler import AIProfiler
@@ -35,7 +36,7 @@ from ..analytics.user_stats import analyze_user_dataset
 from ..collector.activity_history import build_periods
 from ..collector.cache import CollectionService
 from ..collector.forum_collector import ForumCollector
-from ..collector.gateway import TiebaGateway
+from ..collector.gateway import TiebaGateway, UpstreamCollectionError
 from ..collector.user_collector import UserCollector
 from ..config import AppConfig
 from ..storage.database import ScholarDatabase
@@ -137,7 +138,7 @@ class ActivityHistoryRequest(BaseModel):
     comment_limit: int = Field(10, ge=1, le=50)
     max_reply_pages: int = Field(3, ge=1, le=20)
     activity_window_hours: float = Field(8.0, ge=1.0, description="同人多条发言的对数加权时间窗")
-    sample_per_period: int = Field(7000, ge=0, le=12000)
+    sample_per_period: int = Field(7000, ge=0, description="每段最多分析的用户数，0=不限")
     follow_forum_pages: int = Field(5, ge=1, le=20)
     level_valid: int = Field(1, ge=1, le=18)
     refresh: bool = False
@@ -161,6 +162,108 @@ class SqlRequest(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Collection runtime
+# --------------------------------------------------------------------------- #
+class _CollectionRuntime:
+    """Owns the gateway and the CollectionService on a private event loop thread.
+
+    ``CollectionService`` mixes ``aiotieba``/``aiohttp`` awaits with inline SQLite
+    I/O (including per-sample writes and FTS rebuilds). Running it on the FastAPI
+    loop would freeze every other request, so it lives on its own loop in its own
+    thread and handlers await it from the outside.
+
+    The single instance per app keeps the single-flight locks, the concurrency
+    semaphore, the token bucket and the aiotieba session intact across requests,
+    which a per-call ``asyncio.to_thread`` could not do: those primitives are bound
+    to the loop they first run on.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        db: ScholarDatabase,
+        client_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._config = config
+        self._db = db
+        self._client_factory = client_factory
+        self._loop: asyncio.AbstractEventLoop | None = asyncio.new_event_loop()
+        self._thread: threading.Thread | None = None
+        self.gateway: TiebaGateway | None = None
+        self.service: CollectionService | None = None
+
+    def _spawn(self) -> asyncio.AbstractEventLoop:
+        loop = self._loop
+        if loop is None or self._thread is None:
+            raise RuntimeError("collection runtime 已关闭")
+        return loop
+
+    async def _astart(self) -> None:
+        gateway = TiebaGateway(self._config.tieba, client_factory=self._client_factory)
+        await gateway.__aenter__()
+        self.gateway = gateway
+        self.service = CollectionService(self._db, gateway)
+
+    async def start(self) -> None:
+        loop = self._loop
+        if loop is None:
+            raise RuntimeError("collection runtime 已关闭")
+        self._thread = threading.Thread(
+            target=loop.run_forever, name="tieba-collection", daemon=True
+        )
+        self._thread.start()
+        await self._await_future(asyncio.run_coroutine_threadsafe(self._astart(), loop))
+
+    async def _await_future(self, future: Any) -> Any:
+        current = asyncio.get_running_loop()
+        wrapped = asyncio.wrap_future(future, loop=current)
+        try:
+            return await wrapped
+        except asyncio.CancelledError:
+            # A client disconnect must reach the worker loop: never swallow it.
+            future.cancel()
+            raise
+
+    async def call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Run ``service.<name>`` on the collection loop and return its result."""
+        service = self.service
+        if service is None:
+            raise RuntimeError("collection runtime 尚未启动")
+        loop = self._spawn()
+        future = asyncio.run_coroutine_threadsafe(
+            getattr(service, name)(*args, **kwargs), loop
+        )
+        return await self._await_future(future)
+
+    async def aclose(self) -> None:
+        loop, thread, gateway = self._loop, self._thread, self.gateway
+        self._loop = None
+        self._thread = None
+        self.gateway = None
+        self.service = None
+        if loop is None:
+            return
+        try:
+            if thread is not None and thread.is_alive():
+                if gateway is not None:
+                    try:
+                        await self._await_future(
+                            asyncio.run_coroutine_threadsafe(
+                                gateway.__aexit__(None, None, None), loop
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 - shutdown must not raise
+                        logger.warning("failed to close collection gateway", exc_info=True)
+                loop.call_soon_threadsafe(loop.stop)
+                # Join off the event loop so a slow close never blocks /health.
+                await asyncio.to_thread(thread.join, 5.0)
+            if thread is None or not thread.is_alive():
+                loop.close()
+        except RuntimeError:  # pragma: no cover - loop already torn down
+            logger.debug("collection loop already closed", exc_info=True)
+
+
+# --------------------------------------------------------------------------- #
 # App factory
 # --------------------------------------------------------------------------- #
 def create_app(
@@ -170,39 +273,72 @@ def create_app(
     cfg = config or AppConfig.from_env()
     db = ScholarDatabase(cfg.db_path)
     profiler = AIProfiler(cfg.llm)
-    init_lock = asyncio.Lock()
+    lazy: dict[str, Any] = {"runtime": None, "loop": None, "users": 0}
+    lazy_lock = asyncio.Lock()
 
     def _upstream_failure(exc: BaseException) -> HTTPException:
         logger.warning("upstream collection failed: %s", exc)
         # Do not leak internal exception details to clients.
         return HTTPException(status_code=502, detail="上游采集失败，请稍后重试")
 
+    async def _open_runtime() -> _CollectionRuntime:
+        runtime = _CollectionRuntime(cfg, db, client_factory)
+        await runtime.start()
+        return runtime
+
     @asynccontextmanager
     async def lifespan(application: FastAPI):  # type: ignore[no-untyped-def]
-        gateway = TiebaGateway(cfg.tieba, client_factory=client_factory)
-        await gateway.__aenter__()
-        application.state.gateway = gateway
-        application.state.service = CollectionService(db, gateway)
+        runtime = await _open_runtime()
+        application.state.runtime = runtime
+        application.state.gateway = runtime.gateway
+        application.state.service = runtime.service
         try:
             yield
         finally:
-            await gateway.__aexit__(None, None, None)
+            # Reset before closing so a failed shutdown cannot leave an
+            # already-closed gateway behind for the next startup.
+            application.state.runtime = None
+            application.state.gateway = None
+            application.state.service = None
+            await runtime.aclose()
+
+    async def _close_idle_runtime() -> None:
+        runtime = lazy["runtime"]
+        lazy["runtime"] = None
+        if runtime is not None:
+            await runtime.aclose()
 
     @asynccontextmanager
     async def _shared_service():
-        # Reuse the lifespan singleton: single-flight locks, concurrency cap and
-        # rate limiter must survive across HTTP requests.
-        service = getattr(app.state, "service", None)
-        if service is None:
-            async with init_lock:
-                service = getattr(app.state, "service", None)
-                if service is None:
-                    gateway = TiebaGateway(cfg.tieba, client_factory=client_factory)
-                    await gateway.__aenter__()
-                    app.state.gateway = gateway
-                    service = CollectionService(db, gateway)
-                    app.state.service = service
-        yield service
+        # Reuse the lifespan runtime: single-flight locks, concurrency cap, rate
+        # limiter and the aiotieba session all live on one loop that must survive
+        # across HTTP requests.
+        runtime = getattr(app.state, "runtime", None)
+        if runtime is not None:
+            yield runtime
+            return
+        # No ASGI lifespan (a bare TestClient, some serverless adapters). Keep one
+        # runtime alive while requests overlap, so the single-flight locks and the
+        # concurrency cap still apply, and close it as soon as the last one ends —
+        # that is what keeps an unmanaged gateway from leaking.
+        loop = asyncio.get_running_loop()
+        async with lazy_lock:
+            if lazy["runtime"] is None or lazy["loop"] is not loop:
+                await _close_idle_runtime()
+                lazy["runtime"] = await _open_runtime()
+                lazy["loop"] = loop
+            lazy["users"] += 1
+            runtime = lazy["runtime"]
+        try:
+            yield runtime
+        finally:
+            async with lazy_lock:
+                lazy["users"] -= 1
+                idle = lazy["users"] <= 0
+                if idle:
+                    lazy["users"] = 0
+            if idle:
+                await _close_idle_runtime()
 
     app = FastAPI(
         title="TiebaScholar Analytics API",
@@ -266,9 +402,10 @@ def create_app(
     # ------------------------------------------------------------------ #
     @app.post("/api/v1/collect/forum", tags=["collect"], summary="单吧成分采集 + 多维统计 + AI 综述")
     async def collect_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
-        async with _shared_service() as service:
+        async with _shared_service() as runtime:
             try:
-                meta, samples = await service.forum_composition(
+                meta, samples = await runtime.call(
+                    "forum_composition",
                     req.forum_name,
                     strategy=req.strategy,
                     pages=req.pages,
@@ -281,7 +418,7 @@ def create_app(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except (RuntimeError, TimeoutError, OSError) as exc:
+            except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
                 raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = await profiler.analyze_forum(report) if req.with_ai else None
@@ -309,8 +446,9 @@ def create_app(
             if ident <= 0:
                 raise HTTPException(status_code=400, detail="user_id 必须为正整数")
         try:
-            async with _shared_service() as service:
-                dataset = await service.user_dataset(
+            async with _shared_service() as runtime:
+                dataset = await runtime.call(
+                    "user_dataset",
                     ident,
                     thread_pages=req.thread_pages,
                     post_pages=req.post_pages,
@@ -321,7 +459,7 @@ def create_app(
                 )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (RuntimeError, TimeoutError, OSError) as exc:
+        except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
             raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(analyze_user_dataset, dataset)
         ai_res = await profiler.analyze_user(dataset, report) if req.with_ai else None
@@ -355,13 +493,21 @@ def create_app(
         for name in [center, *(x.strip() for x in req.forums)]:
             if name and name not in names:
                 names.append(name)
+        # Reject a body that can never yield two forums before touching the network:
+        # a duplicate/blank member list must not burn a full centre-forum crawl first.
+        if len(names) < 2 and not req.discover:
+            raise HTTPException(
+                status_code=400,
+                detail=f"去重后只有 {len(names)} 个贴吧，至少需要 2 个（或用 discover 自动发现）",
+            )
 
-        async with _shared_service() as service:
+        async with _shared_service() as runtime:
             sem = asyncio.Semaphore(4)  # cap concurrent forum fan-out
 
             async def _collect(name: str):
                 async with sem:
-                    _, samples = await service.forum_composition(
+                    _, samples = await runtime.call(
+                        "forum_composition",
                         name,
                         strategy="member_list",
                         pages=req.pages,
@@ -378,7 +524,7 @@ def create_app(
                 center_samples = await _collect(center)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except (RuntimeError, TimeoutError, OSError) as exc:
+            except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
                 raise _upstream_failure(exc) from exc
             samples_by_forum: dict[str, Any] = {center: center_samples}
             failed_forums = 0
@@ -405,6 +551,10 @@ def create_app(
                     *(_collect(n) for n in others), return_exceptions=True
                 )
                 for name, samples in zip(others, collected):
+                    if isinstance(samples, asyncio.CancelledError):
+                        # gather(return_exceptions=True) also catches cancellation;
+                        # a disconnect must still unwind the whole fan-out.
+                        raise samples
                     if isinstance(samples, BaseException):
                         logger.warning("family collect failed for %s: %s", name, samples)
                         skipped.append(name)
@@ -449,8 +599,9 @@ def create_app(
     )
     async def collect_member_history(req: MemberHistoryRequest) -> dict[str, Any]:
         try:
-            async with _shared_service() as service:
-                dataset = await service.member_history(
+            async with _shared_service() as runtime:
+                dataset = await runtime.call(
+                    "member_history",
                     req.forum_name,
                     cohorts=req.cohorts,
                     sample_per_cohort=(req.sample_per_cohort or None),
@@ -462,7 +613,7 @@ def create_app(
                 )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except (RuntimeError, TimeoutError, OSError) as exc:
+        except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
             raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(
             analyze_history,
@@ -489,8 +640,9 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            async with _shared_service() as service:
-                dataset = await service.activity_history(
+            async with _shared_service() as runtime:
+                dataset = await runtime.call(
+                    "activity_history",
                     req.forum_name,
                     periods,
                     max_pages=req.max_pages,
@@ -507,7 +659,7 @@ def create_app(
                 )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except (RuntimeError, TimeoutError, OSError) as exc:
+        except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
             raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(
             analyze_history,
@@ -532,7 +684,8 @@ def create_app(
     # ------------------------------------------------------------------ #
     @app.get("/api/v1/snapshots", tags=["snapshots"], summary="快照列表（分页）")
     def list_snapshots(
-        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> list[dict[str, Any]]:
         return [s.to_dict() for s in db.list_snapshots(limit=limit, offset=offset)]
 
@@ -582,12 +735,15 @@ def create_app(
         return compare_forum_snapshots(rep_a, rep_b).to_dict()
 
     @app.get("/api/v1/snapshots/{snapshot_id}/export", tags=["snapshots"], summary="导出报告/边表/网络")
-    def export_snapshot(
+    async def export_snapshot(
         snapshot_id: str,
         format: Literal["json", "csv", "gexf"] = Query("json"),
     ) -> Response:
-        meta, samples = _load(snapshot_id)
-        report = analyze_forum_snapshot(meta, samples)
+        # The CSV branch streams the edge table straight from the database; only the
+        # report-backed formats need the (whole-snapshot) re-analysis.
+        if format != "csv":
+            meta, samples = await asyncio.to_thread(_load, snapshot_id)
+            report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in snapshot_id)
         safe = safe.replace("..", "_").strip("._") or "snapshot"
         ascii_name = "".join(
@@ -603,16 +759,29 @@ def create_app(
         with tempfile.TemporaryDirectory(prefix="tieba_export_") as tmp:
             tmpdir = Path(tmp)
             if format == "csv":
-                path = db.export_snapshot_csv(snapshot_id, tmpdir / f"{safe}_edges.csv", base_dir=tmpdir)
-                content = path.read_text(encoding="utf-8-sig")
-                return PlainTextResponse(
+                try:
+                    path = await asyncio.to_thread(
+                        db.export_snapshot_csv,
+                        snapshot_id,
+                        tmpdir / f"{safe}_edges.csv",
+                        base_dir=tmpdir,
+                    )
+                except KeyError as exc:
+                    raise HTTPException(
+                        status_code=404, detail=f"快照不存在: {snapshot_id}"
+                    ) from exc
+                # Read bytes, not text: the UTF-8 BOM is intentional (Excel 中文).
+                content = await asyncio.to_thread(path.read_bytes)
+                return Response(
                     content,
-                    media_type="text/csv",
+                    media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": _disp("_edges.csv")},
                 )
             if format == "gexf":
-                path = export_cooccurrence_gexf(report, tmpdir / f"network_{safe}.gexf")
-                content = path.read_bytes()
+                path = await asyncio.to_thread(
+                    export_cooccurrence_gexf, report, tmpdir / f"network_{safe}.gexf"
+                )
+                content = await asyncio.to_thread(path.read_bytes)
                 return Response(
                     content,
                     media_type="application/gexf+xml",
@@ -634,7 +803,9 @@ def create_app(
 
     @app.get("/api/v1/archive/forums", tags=["archive"], summary="检索贴吧档案")
     def archive_forums(
-        keyword: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+        keyword: str = "",
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> dict[str, Any]:
         return {
             "total": db.count_forums(keyword),

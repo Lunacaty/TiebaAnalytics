@@ -53,6 +53,16 @@ async def run_bounded(
     return out
 
 
+def has_page_error(result: Any) -> bool:
+    """True when a pagination result carries a soft "err".
+
+    aiotieba returns an error *object* (rather than raising) for cases such as
+    "权限不足" or "贴吧不存在". Such a result must never be read as a normal
+    empty page, or a temporary auth failure gets cached as a 0-sample snapshot.
+    """
+    return getattr(result, "err", None) is not None
+
+
 def get_total_page(result: Any) -> int:
     """Best-effort read of ``.page.total_page`` from an aiotieba pagination result."""
     page = getattr(result, "page", None)
@@ -83,6 +93,9 @@ async def fetch_pages(
     if int(max_pages) <= 0:
         return [], 0
     first = await fetch_page(1)
+    if has_page_error(first):
+        logger.warning("fetch_pages page 1 returned err: %r", getattr(first, "err", None))
+        return [], 1
     pages: list[Any] = [first]
     failed = 0
     total_page = get_total_page(first)
@@ -92,8 +105,11 @@ async def fetch_pages(
             extras = await run_bounded(
                 range(2, last + 1), fetch_page, limit=concurrency
             )
-            failed += sum(1 for p in extras if p is None)
-            pages.extend(p for p in extras if p is not None)
+            for page in extras:
+                if page is None or has_page_error(page):
+                    failed += 1
+                else:
+                    pages.append(page)
     elif getattr(first, "has_more", False):
         pn = 2
         consecutive_failures = 0
@@ -106,6 +122,14 @@ async def fetch_pages(
                 failed += 1
                 consecutive_failures += 1
                 logger.warning("fetch_pages failed at page %d: %s", pn, exc)
+                if consecutive_failures >= 3:
+                    break
+                pn += 1
+                continue
+            if has_page_error(res):
+                failed += 1
+                consecutive_failures += 1
+                logger.warning("fetch_pages page %d returned err: %r", pn, getattr(res, "err", None))
                 if consecutive_failures >= 3:
                     break
                 pn += 1

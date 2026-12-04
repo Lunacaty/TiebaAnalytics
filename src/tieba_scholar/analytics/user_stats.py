@@ -246,11 +246,20 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
             keys.add(f"uid:{uid}")
         return keys
 
+    uid_to_portrait: dict[int, str] = {}
+    for record in list(dataset.followings) + list(dataset.followers):
+        portrait = str(getattr(record, "target_portrait", "") or "").split("?")[0]
+        uid = int(getattr(record, "target_user_id", 0) or 0)
+        if portrait and uid:
+            uid_to_portrait[uid] = portrait
+
     def _entity(r: Any) -> str:
         portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0]
+        uid = int(getattr(r, "target_user_id", 0) or 0)
+        if uid and uid in uid_to_portrait:
+            return uid_to_portrait[uid]
         if portrait:
             return portrait
-        uid = int(getattr(r, "target_user_id", 0) or 0)
         return f"uid:{uid}" if uid else ""
 
     following_entities: dict[str, set[str]] = {}

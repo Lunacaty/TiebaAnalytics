@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,43 +16,52 @@ _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
-    """Robustly parse the first valid JSON object from an LLM response."""
+    """Extract the intended JSON object from an LLM response.
+
+    Reasoning models may echo large input JSON inside  thinking blocks. We strip
+    thinking, prefer the last valid fenced block (the final answer), then fall
+    back to a linear raw_decode scan that advances past each decoded object
+    (avoiding the previous O(N^2) rescanning).
+    """
     if not isinstance(text, str):
         raise ValueError("LLM 返回内容不是文本")
+    cleaned = re.sub(r"<think\b[^>]*>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = cleaned.replace("</think>", "")
+
+    # 1) Last valid fenced block wins (models put the final answer at the end).
+    blocks = re.findall(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
+    for block in reversed(blocks):
+        try:
+            obj = json.loads(block.strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+
+    # 2) Whole payload (pure JSON / unfenced).
+    for candidate in (cleaned.strip(), cleaned.strip().strip("`").strip()):
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+
+    # 3) Linear scan over raw text; return the last complete object.
     decoder = json.JSONDecoder()
-    best: dict[str, Any] | None = None
-    best_len = -1
-
-    def _consider(candidate: str) -> None:
-        nonlocal best, best_len
-        cleaned = candidate.strip()
-        index = cleaned.find("{")
-        while index != -1:
-            try:
-                obj, _ = decoder.raw_decode(cleaned[index:])
-            except json.JSONDecodeError:
-                index = cleaned.find("{", index + 1)
-                continue
-            if isinstance(obj, dict):
-                size = len(json.dumps(obj, ensure_ascii=False))
-                if size > best_len:
-                    best, best_len = obj, size
+    index = cleaned.find("{")
+    last: dict[str, Any] | None = None
+    while index != -1:
+        try:
+            obj, end = decoder.raw_decode(cleaned, index)
+        except json.JSONDecodeError:
             index = cleaned.find("{", index + 1)
-
-    # Whole payload first (no fences / pure JSON).
-    _consider(text)
-    # Outer fence only: avoid truncating a JSON string that itself contains ```.
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, count=1)
-    if stripped.endswith("```"):
-        stripped = stripped[:-3]
-    _consider(stripped)
-    # Every fenced block as a fallback.
-    for block in re.findall(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL):
-        _consider(block)
-    if best is not None:
-        return best
+            continue
+        if isinstance(obj, dict):
+            last = obj
+        index = cleaned.find("{", end)
+    if last is not None:
+        return last
     raise ValueError("LLM 未返回合法 JSON 对象")
 
 
@@ -71,33 +81,44 @@ class AsyncLLMClient:
 
     async def _post_with_retry(self, url: str, *, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
         last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+        retryable_status = {429, 500, 502, 503, 504}
+        async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+            for attempt in range(3):
+                try:
                     resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                    await asyncio.sleep(0.5 * (2 ** attempt))
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                if not isinstance(data, dict):
-                    raise ValueError("LLM 响应不是 JSON 对象")
-                return data
-            except httpx.HTTPStatusError as exc:
-                # 4xx (except 429) are not transient; do not burn retries.
-                if exc.response.status_code not in (429, 500, 502, 503, 504):
+                    if resp.status_code in retryable_status and attempt < 2:
+                        delay = 0.5 * (2 ** attempt)
+                        if resp.status_code == 429:
+                            retry_after = resp.headers.get("Retry-After", "")
+                            try:
+                                delay = max(delay, float(retry_after))
+                            except (TypeError, ValueError):
+                                pass
+                        await asyncio.sleep(delay)
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        raise ValueError("LLM 响应不是 JSON 对象")
+                    return data
+                except (httpx.InvalidURL, httpx.UnsupportedProtocol):
+                    # Permanent configuration error; retrying cannot help.
                     raise
-                last_exc = exc
-                if attempt < 2:
-                    await asyncio.sleep(0.5 * (2 ** attempt))
-                    continue
-                break
-            except (httpx.HTTPError, ValueError) as exc:
-                last_exc = exc
-                if attempt < 2:
-                    await asyncio.sleep(0.5 * (2 ** attempt))
-                    continue
-                break
+                except httpx.HTTPStatusError as exc:
+                    # 4xx (except 429) are not transient; do not burn retries.
+                    if exc.response.status_code not in retryable_status:
+                        raise
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (2 ** attempt))
+                        continue
+                    break
+                except (httpx.HTTPError, ValueError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (2 ** attempt))
+                        continue
+                    break
         raise last_exc or RuntimeError("LLM 请求失败")
 
     async def _call_openai_compatible(
@@ -131,13 +152,24 @@ class AsyncLLMClient:
             raise ValueError("LLM 响应缺少 choices")
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            # OpenRouter/LiteLLM style: [{"type": "text", "text": "..."}]
+            content = "".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
         if not isinstance(content, str) or not content.strip():
             raise ValueError("LLM 响应 content 为空")
         return _extract_json_block(content)
 
     async def _call_gemini(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         base = (self.config.base_url or _DEFAULT_GEMINI_BASE).rstrip("/")
-        if "openai.com" in base:
+        try:
+            host = (urlparse(base).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if host == "api.openai.com" or host.endswith(".openai.com"):
             # Mislabelled default: never send a Gemini key to OpenAI.
             base = _DEFAULT_GEMINI_BASE
         url = f"{base}/models/{self.config.model.removeprefix('models/')}:generateContent"
@@ -164,7 +196,9 @@ class AsyncLLMClient:
         text = "".join(
             part.get("text", "")
             for part in parts
-            if isinstance(part, dict) and part.get("text") and not part.get("thought")
+            if isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+            and not part.get("thought")
         )
         if not text.strip():
             raise ValueError("Gemini 响应 parts.text 为空")

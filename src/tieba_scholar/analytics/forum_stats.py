@@ -384,7 +384,7 @@ def compare_forum_snapshots(
                 jsd += 0.5 * q_i * math.log2(q_i / m_i)
         jsd = min(1.0, max(0.0, jsd))
 
-    raw_rows: list[tuple[str, int, float, int, float, float, float, float]] = []
+    raw_rows: list[tuple[str, int, float, int, float, float, float, float | None]] = []
     p_vals: list[float] = []
     for fname in vocab:
         ka = min(map_a.get(fname, 0), n_a)
@@ -410,12 +410,15 @@ def compare_forum_snapshots(
             log2_odds_ratio=round(row[6], 3),
             chi2_stat=row[7],
             p_value=round(p_val, 6),
-            q_value_fdr=round(q_val, 6),
+            q_value_fdr=q_val,
             significant=(q_val < alpha),
         )
         for row, p_val, q_val in zip(raw_rows, p_vals, q_vals)
     ]
     items.sort(key=lambda x: (x.q_value_fdr, -abs(x.diff_pp)))
+    for item in items:
+        # Round only after ranking, otherwise all tiny q-values collapse to 0.0.
+        item.q_value_fdr = round(item.q_value_fdr, 6)
 
     return ForumComparisonReport(
         forum_a=report_a.meta.forum_name,

@@ -64,6 +64,7 @@ class UserCollector:
         """Resolve a user by user_id, portrait, user_name, or tieba_uid."""
         client = self.gateway.client
         profile = UserProfile()
+        network_errors: list[Exception] = []
 
         # Try homepage first because it returns rich stats (age, ip, post_num, fan_num, follow_num)
         try:
@@ -73,6 +74,7 @@ class UserCollector:
                 profile = _extract_profile(user_obj, identifier)
         except Exception as exc:  # noqa: BLE001
             logger.debug("get_homepage failed for %s: %s", identifier, exc)
+            network_errors.append(exc)
 
         # Fallback / enrich via get_user_info (may return an empty profile with a soft error).
         if not profile.portrait and not profile.user_id:
@@ -83,6 +85,7 @@ class UserCollector:
                     profile = candidate
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_info failed for %s: %s", identifier, exc)
+                network_errors.append(exc)
 
         # Final fallback: tieba_uid2user_info for pure ASCII digits. This must be
         # attempted even when get_user_info "succeeded" with an empty profile,
@@ -97,6 +100,9 @@ class UserCollector:
                     profile = candidate
             except Exception as exc:  # noqa: BLE001
                 logger.debug("tieba_uid2user_info failed for %s: %s", identifier, exc)
+                network_errors.append(exc)
+        if not profile.has_identity and network_errors:
+            raise RuntimeError(f"用户身份解析失败（瞬态网络错误）: {identifier!r}") from network_errors[-1]
         return profile
 
     async def fetch_follow_forums(
@@ -177,6 +183,10 @@ class UserCollector:
                     if not getattr(res_pc, "has_more", False):
                         pc_completed = True
                         break
+                else:
+                    # Loop exhausted its page budget without an error/err break:
+                    # the 5-page cap is still a usable (if partial) result.
+                    pc_completed = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
                 network_error = network_error or exc

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
+import os
 import re
+import tempfile
 from typing import Any
 
 from jinja2 import Environment
@@ -68,6 +71,9 @@ FORUM_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
     <p><strong>核心结论：</strong>{{ ai_analysis.executive_summary }}</p>
     <p><strong>结构多样性评估：</strong>{{ ai_analysis.structural_diversity_assessment }}</p>
     <p><strong>分层与地理特征：</strong>{{ ai_analysis.stratification_and_geography }}</p>
+    {% if ai_analysis.subculture_clusters %}
+    <p><strong>亚文化圈层：</strong>{% for item in ai_analysis.subculture_clusters %}{{ item.cluster_name }}（{{ item.representative_forums | join("、") }}）{% if not loop.last %}；{% endif %}{% endfor %}</p>
+    {% endif %}
     {% if ai_analysis.methodological_caveats %}
     <p><strong>方法论局限：</strong>{{ ai_analysis.methodological_caveats | join("；") }}</p>
     {% endif %}
@@ -182,6 +188,12 @@ USER_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
     <p><strong>时间行为动力学：</strong>{{ ai_analysis.temporal_behavior_insight }}</p>
     <p><strong>语言风格与互动：</strong>{{ ai_analysis.discourse_and_style.tone_profile }} {{ ai_analysis.discourse_and_style.interaction_pattern }}</p>
     <p><strong>社交资本评估：</strong>{{ ai_analysis.social_capital_assessment }}</p>
+    {% if ai_analysis.discourse_and_style.evidence_quotes %}
+    <p><strong>证据引用：</strong>{{ ai_analysis.discourse_and_style.evidence_quotes | join("；") }}</p>
+    {% endif %}
+    {% if ai_analysis.interest_clusters %}
+    <p><strong>兴趣圈层：</strong>{% for item in ai_analysis.interest_clusters %}{{ item.cluster }}（{{ item.interpretation }}）{% if not loop.last %}；{% endif %}{% endfor %}</p>
+    {% endif %}
     {% if ai_analysis.methodological_limitations %}
     <p><strong>方法论局限：</strong>{{ ai_analysis.methodological_limitations | join("；") }}</p>
     {% endif %}
@@ -253,73 +265,111 @@ def _normalize_user_ai(ai: Any) -> dict[str, Any] | None:
     d["discourse_and_style"] = {
         "tone_profile": _as_text(discourse.get("tone_profile")),
         "interaction_pattern": _as_text(discourse.get("interaction_pattern")),
+        "evidence_quotes": [
+            q for q in discourse.get("evidence_quotes", [])
+            if isinstance(q, str)
+        ] if isinstance(discourse.get("evidence_quotes"), list) else [],
     }
     d["_meta"] = d.get("_meta") if isinstance(d.get("_meta"), dict) else {"mode": "unknown"}
-    try:
-        score = float(d.get("confidence_score"))
-        d["confidence_score"] = score if score == score and abs(score) != float("inf") else None
-    except (TypeError, ValueError):
+    raw_score = d.get("confidence_score")
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
         d["confidence_score"] = None
+    else:
+        score = float(raw_score)
+        d["confidence_score"] = min(1.0, max(0.0, score)) if math.isfinite(score) else None
     return d
 
 
 def _md_code(value: Any) -> str:
     """CommonMark-safe inline code span (longer fence than any embedded run)."""
     text = _as_text(value).replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        text = "—"
     fence_len = max((len(run) for run in re.findall(r"`+", text)), default=0) + 1
     fence = "`" * fence_len
     return f"{fence} {text} {fence}" if text.startswith("`") or text.endswith("`") else f"{fence}{text}{fence}"
+
+
+def _md_block(value: Any) -> str:
+    """Escape line-start block markers so external text cannot create headings."""
+    lines = []
+    for line in _as_text(value).splitlines() or [""]:
+        line = line.replace("<", "&lt;").replace(">", "&gt;")
+        stripped = line.lstrip()
+        if re.match(r"^(#{1,6}\s|[-+*]\s|>\s|\d+\.\s|(-{3,}|={3,})\s*$)", stripped):
+            lines.append("\\" + stripped)
+        else:
+            lines.append(line)
+    return "  \n".join(lines)
 
 
 def _md_cell(value: Any) -> str:
     text = _as_text(value)
     text = text.replace("\\", "\\\\").replace("`", "\\`")
     text = text.replace("<", "&lt;").replace(">", "&gt;")
-    for marker in ("[", "]", "(", ")"):
+    for marker in ("[", "]"):
         text = text.replace(marker, "\\" + marker)
     return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _write_report(out: Path, text: str, base_dir: str | Path | None = None) -> Path:
+    if base_dir is not None:
+        root = Path(base_dir).resolve()
+        if not out.resolve().is_relative_to(root):
+            raise ValueError(f"报告路径越界: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=out.parent, prefix=".report_", suffix=out.suffix)
+    os.close(fd)
+    try:
+        Path(tmp_name).write_text(text, encoding="utf-8")
+        os.replace(tmp_name, out)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+    return out
 
 
 def generate_forum_html_report(
     report: ForumAnalyticsReport,
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
+    *,
+    base_dir: str | Path | None = None,
 ) -> Path:
     ai_analysis = _normalize_forum_ai(ai_analysis)
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     html = FORUM_HTML_TEMPLATE.render(
         report=report,
         ai_analysis=ai_analysis,
         chart_composition=plot_forum_composition_ci(report),
         chart_levels=plot_forum_level_distribution(report),
     )
-    out.write_text(html, encoding="utf-8")
-    return out
+    return _write_report(out, html, base_dir)
 
 
 def generate_user_html_report(
     report: UserAnalyticsReport,
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
+    *,
+    base_dir: str | Path | None = None,
 ) -> Path:
     ai_analysis = _normalize_user_ai(ai_analysis)
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     html = USER_HTML_TEMPLATE.render(
         report=report,
         ai_analysis=ai_analysis,
         chart_heatmap=plot_user_activity_heatmap(report),
         chart_forums=plot_user_top_forums(report),
     )
-    out.write_text(html, encoding="utf-8")
-    return out
+    return _write_report(out, html, base_dir)
 
 
 def generate_forum_markdown_report(
     report: ForumAnalyticsReport,
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
+    *,
+    base_dir: str | Path | None = None,
 ) -> Path:
     ai_analysis = _normalize_forum_ai(ai_analysis)
     out = Path(output_path)
@@ -327,8 +377,8 @@ def generate_forum_markdown_report(
     lines = [
         f"# {_md_cell(report.meta.forum_name)}吧 — 多维度社区成分统计报告",
         "",
-        f"- 快照 ID: `{report.meta.snapshot_id}`",
-        f"- 采样策略: `{report.meta.sampling_strategy}`（准出 ≥ Lv.{report.meta.level_to_out}，准入 ≥ Lv.{report.meta.level_to_valid}）",
+        f"- 快照 ID: {_md_code(report.meta.snapshot_id)}",
+        f"- 采样策略: {_md_code(report.meta.sampling_strategy)}（准出 ≥ Lv.{report.meta.level_to_out}，准入 ≥ Lv.{report.meta.level_to_valid}）",
         f"- 有效公开样本 / 总采样: **{report.valid_user_count} / {report.meta.total_sampled_users}**（隐私隐藏率 {report.privacy_hidden_rate:.1%}）",
         f"- 信息论与集中度: Shannon 熵 `{report.shannon_entropy_bits:.3f} bits`，Pielou 均匀度 `{report.pielou_evenness:.3f}`，HHI `{report.hhi_concentration:.4f}`，目标吧等级 Gini `{report.target_level_gini:.3f}`",
         "",
@@ -337,9 +387,21 @@ def generate_forum_markdown_report(
         lines += [
             "## AI 社区生态综述",
             "",
-            _md_cell(ai_analysis.get("executive_summary", "")),
+            _md_block(ai_analysis.get("executive_summary", "")),
             "",
         ]
+        clusters = ai_analysis.get("subculture_clusters") or []
+        if clusters:
+            lines.append("- **亚文化圈层**：" + "；".join(
+                _md_cell(f"{c.get('cluster_name', '')}（{'、'.join(c.get('representative_forums', []))}）")
+                for c in clusters if isinstance(c, dict)
+            ))
+            lines.append("")
+        hypotheses = ai_analysis.get("research_hypotheses") or []
+        if hypotheses:
+            lines.append("**研究假设**：")
+            lines.extend(f"- {_md_cell(h)}" for h in hypotheses)
+            lines.append("")
     lines += [
         "## Top 20 关联贴吧成分（含 95% Wilson 置信区间）",
         "",
@@ -351,14 +413,15 @@ def generate_forum_markdown_report(
             f"| {idx} | {_md_cell(r.fname)} | {r.user_count} | {r.coverage:.2%} | "
             f"[{r.ci_low:.1%}, {r.ci_high:.1%}] | Lv.{r.mean_level:.1f} | {r.total_exp:,} | {r.exp_weighted_affinity:.2%} |"
         )
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out
+    return _write_report(out, "\n".join(lines) + "\n", base_dir)
 
 
 def generate_user_markdown_report(
     report: UserAnalyticsReport,
     output_path: str | Path,
     ai_analysis: dict[str, Any] | None = None,
+    *,
+    base_dir: str | Path | None = None,
 ) -> Path:
     ai_analysis = _normalize_user_ai(ai_analysis)
     out = Path(output_path)
@@ -367,7 +430,7 @@ def generate_user_markdown_report(
     lines = [
         f"# {_md_cell(report.profile.display_name)} — 用户行为与画像分析报告",
         "",
-        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP {_md_code(report.profile.ip_location or '未知')}",
+        f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 {_md_code(report.profile.gender)} · IP {_md_code(report.profile.ip_location or '未知')}",
         f"- 关注结构: 关注 `{report.followed_forum_count}` 个吧（兴趣熵 `{report.forum_interest_entropy:.3f} bits`，经验 Gini `{report.forum_exp_gini:.3f}`）",
         f"- 时间动力学: 主题帖 `{report.total_collected_threads}` · 回复 `{report.total_collected_posts}` · 峰值 `{peak_txt}` · 熬夜率 `{report.nocturnal_ratio:.1%}` · Burstiness `{report.burstiness:.3f}`",
         f"- 社交资本: 粉丝 `{report.follower_count}` / 关注 `{report.following_count}`（粉关比 `{report.follower_following_ratio:.2f}`，互关率 `{report.reciprocity_rate:.1%}`）",
@@ -378,9 +441,12 @@ def generate_user_markdown_report(
             "## AI 用户画像结论",
             "",
             f"- **角色定位**: {_md_cell(ai_analysis.get('community_role', ''))}（置信度 {ai_analysis.get('confidence_score') if ai_analysis.get('confidence_score') is not None else '--'}）",
-            f"- **摘要**: {_md_cell(ai_analysis.get('executive_summary', ''))}",
+            f"- **摘要**: {_md_block(ai_analysis.get('executive_summary', ''))}",
             f"- **时间行为**: {_md_cell(ai_analysis.get('temporal_behavior_insight', ''))}",
             "",
         ]
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out
+        quotes = (ai_analysis.get("discourse_and_style") or {}).get("evidence_quotes") or []
+        if quotes:
+            lines.append(f"- **证据引用**: {'；'.join(_md_cell(q) for q in quotes)}")
+            lines.append("")
+    return _write_report(out, "\n".join(lines) + "\n", base_dir)

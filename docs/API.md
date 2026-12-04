@@ -135,7 +135,7 @@ Authorization: Bearer <token>
 - `weight`：`tfidf` | `count` | `binary`
 - `embedding_method`：`ca`（对应分析）| `mds`
 - `axes`：**任意多个**坐标轴；`dims=0` 时维度数自动取 `2 × 吧数`
-- `forums` 最多 30 个、`discover` 最多 30；成员吧并发采集上限 4
+- `forums` 最多 30 个、`discover` 最多 30；成员吧并发采集上限 4；`sample_per_forum=0` 表示不限
 - 少于 2 个可用吧返回 400；成员吧全部失败返回 502
 
 ### POST /api/v1/collect/history/member-order
@@ -177,7 +177,7 @@ Authorization: Bearer <token>
 }
 ```
 
-同一用户在同一 `activity_window_hours` 窗口内的多条发言按 `1 + log2(条数)` 计权，避免短时刷屏/对骂扭曲成分。日期非法或结束早于开始返回 400。
+同一用户在同一 `activity_window_hours` 窗口内的多条发言按 `1 + log2(条数)` 计权，避免短时刷屏/对骂扭曲成分。`activity_window_hours >= 1`；`sample_per_period=0` 表示不限。日期非法或结束早于开始返回 400。
 
 ## 快照类接口
 

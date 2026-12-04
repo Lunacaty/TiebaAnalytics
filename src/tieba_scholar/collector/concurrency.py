@@ -68,22 +68,23 @@ async def fetch_pages(
     *,
     max_pages: int,
     concurrency: int = 8,
-) -> list[Any]:
+) -> tuple[list[Any], int]:
     """Fetch a paginated resource efficiently.
 
     Strategy:
     1. Always fetch page 1 first (cheap, also reveals ``total_page`` / ``has_more``).
     2. If the endpoint exposes ``page.total_page``, fetch the remaining pages
-       concurrently up to ``max_pages`` (this is the large win: 500 member pages
-       are no longer fetched one-after-another).
+       concurrently up to ``max_pages``.
     3. Otherwise fall back to the classic sequential ``has_more`` walk.
 
-    Returns the list of successful page results (page order preserved).
+    Returns ``(successful_pages, failed_page_count)``. Callers must treat a
+    non-zero failure count as an incomplete crawl (never cache it as complete).
     """
     if int(max_pages) <= 0:
-        return []
+        return [], 0
     first = await fetch_page(1)
     pages: list[Any] = [first]
+    failed = 0
     total_page = get_total_page(first)
     if total_page > 1:
         last = min(total_page, max_pages)
@@ -91,6 +92,7 @@ async def fetch_pages(
             extras = await run_bounded(
                 range(2, last + 1), fetch_page, limit=concurrency
             )
+            failed += sum(1 for p in extras if p is None)
             pages.extend(p for p in extras if p is not None)
     elif getattr(first, "has_more", False):
         pn = 2
@@ -101,6 +103,7 @@ async def fetch_pages(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - skip this page, keep going
+                failed += 1
                 consecutive_failures += 1
                 logger.warning("fetch_pages failed at page %d: %s", pn, exc)
                 if consecutive_failures >= 3:
@@ -114,4 +117,4 @@ async def fetch_pages(
             if not getattr(res, "has_more", False):
                 break
             pn += 1
-    return pages
+    return pages, failed

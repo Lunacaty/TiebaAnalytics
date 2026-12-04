@@ -31,10 +31,8 @@ def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
     ps, qs = float(p.sum()), float(q.sum())
-    if ps <= 0.0 and qs <= 0.0:
-        return 0.0
     if ps <= 0.0 or qs <= 0.0:
-        return 1.0  # one distribution is empty -> maximal divergence
+        return 1.0  # either distribution empty -> no similarity evidence
     p, q = p / ps, q / qs
     m = 0.5 * (p + q)
     jsd = 0.0
@@ -58,8 +56,6 @@ def _hellinger(p: np.ndarray, q: np.ndarray) -> float:
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
     ps, qs = float(p.sum()), float(q.sum())
-    if ps <= 0.0 and qs <= 0.0:
-        return 0.0
     if ps <= 0.0 or qs <= 0.0:
         return 1.0
     p, q = p / ps, q / qs
@@ -254,9 +250,7 @@ def pairwise_affinity(
         for j in range(i + 1, n):
             cos = _cosine(vectors[i], vectors[j])
             jsd = _jsd(props[i], props[j])
-            if float(props[i].sum()) <= 0 and float(props[j].sum()) <= 0:
-                bha = 1.0  # two identical empty distributions are maximally similar
-            elif float(props[i].sum()) <= 0 or float(props[j].sum()) <= 0:
+            if float(props[i].sum()) <= 0 or float(props[j].sum()) <= 0:
                 bha = 0.0
             else:
                 bha = max(0.0, min(1.0, float(np.sum(np.sqrt(props[i] * props[j])))))
@@ -302,6 +296,8 @@ def distance_matrix(table: CompositionTable, *, metric: str = "hellinger") -> np
     """
     props = table.proportions()
     n = len(table.forums)
+    if metric not in {"hellinger", "jsd", "aitchison", "cosine"}:
+        raise ValueError(f"unsupported distance metric: {metric!r}")
     dist = np.zeros((n, n))
     for i in range(n):
         for j in range(i + 1, n):
@@ -320,17 +316,12 @@ def distance_matrix(table: CompositionTable, *, metric: str = "hellinger") -> np
     return dist
 
 
-def _aitchison(p: np.ndarray, q: np.ndarray, delta: float = 0.5) -> float:
+def _aitchison(p: np.ndarray, q: np.ndarray, delta: float = 1e-5) -> float:
     if np.asarray(p).size == 0 or np.asarray(q).size == 0:
         return 0.0
-
-    def clr(vec: np.ndarray) -> np.ndarray:
-        safe = vec + delta
-        safe = safe / safe.sum()
-        logv = np.log(safe)
-        return logv - logv.mean()
-
-    return float(np.linalg.norm(clr(p) - clr(q)))
+    cp = _clr_rows(np.asarray(p, dtype=float)[None, :], delta=delta)[0]
+    cq = _clr_rows(np.asarray(q, dtype=float)[None, :], delta=delta)[0]
+    return float(np.linalg.norm(cp - cq))
 
 
 # --------------------------------------------------------------------------- #
@@ -360,32 +351,39 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     p = n / total
     r = p.sum(axis=1)
     c = p.sum(axis=0)
-    r_safe = np.where(r <= 0, 1e-12, r)
-    c_safe = np.where(c <= 0, 1e-12, c)
-    expected = np.outer(r_safe, c_safe)
-    standardized = (p - expected) / np.sqrt(expected)
+    active_rows = np.flatnonzero(r > 0)
+    active_cols = np.flatnonzero(c > 0)
+    if len(active_rows) < 2 or len(active_cols) < 2:
+        return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)
+    # Drop zero rows/columns before SVD: they would otherwise inject artificial
+    # residuals (r_safe/c_safe placeholders) into the inertia.
+    p_active = p[np.ix_(active_rows, active_cols)]
+    r_active = p_active.sum(axis=1)
+    c_active = p_active.sum(axis=0)
+    expected = np.outer(r_active, c_active)
+    standardized = (p_active - expected) / np.sqrt(expected)
     u, s, _ = np.linalg.svd(standardized, full_matrices=False)
 
     inertia = s**2
     total_inertia = float(inertia.sum()) or 1.0
     k = min(dims, len(s))
-    coords = (u[:, :k] * s[:k]) / np.sqrt(r_safe)[:, None]
+    coords = (u[:, :k] * s[:k]) / np.sqrt(r_active)[:, None]
     explained = (inertia[:k] / total_inertia).tolist() + [0.0] * (dims - k)
 
     coordinates: dict[str, list[float]] = {}
+    active_map = {int(src): int(dst) for dst, src in enumerate(active_rows)}
     for i, forum in enumerate(table.forums):
-        # A forum with no valid members has row mass 0; diving by the 1e-12
-        # placeholder would explode its coordinate and distort the centroid.
-        if r[i] <= 0:
+        if i not in active_map:
             coordinates[forum] = [0.0] * dims
             continue
-        row = coords[i].tolist() + [0.0] * (dims - k)
+        row = coords[active_map[i]].tolist() + [0.0] * (dims - k)
         coordinates[forum] = [round(v, 5) for v in row]
     return Embedding(coordinates, [round(v, 4) for v in explained])
 
 
 def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2) -> Embedding:
     """Classical multidimensional scaling from a distance matrix."""
+    dims = max(0, int(dims))
     d = np.asarray(distance, dtype=float)
     n = d.shape[0]
     if n < 2:
@@ -408,13 +406,15 @@ def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2)
     return Embedding(coordinates, [round(v, 4) for v in explained])
 
 
-def geometric_center(coordinates: dict[str, Sequence[float]]) -> str:
+def geometric_center(
+    coordinates: dict[str, Sequence[float]], valid_forums: set[str] | None = None
+) -> str:
     """Return the forum nearest the centroid of the embedding (the family hub).
 
     This matches the "center = forum closest to the centre of mass in the
     distance space" definition rather than a graph-centrality notion.
     """
-    names = list(coordinates)
+    names = [name for name in coordinates if valid_forums is None or name in valid_forums]
     if not names:
         return ""
     dims = len(coordinates[names[0]])
@@ -556,11 +556,20 @@ class CentrifugalityRow:
         }
 
 
-def _clr_rows(props: np.ndarray, delta: float = 1e-6) -> np.ndarray:
-    safe = np.asarray(props, dtype=float) + delta
+def _clr_rows(values: np.ndarray, delta: float = 1e-5) -> np.ndarray:
+    arr = np.asarray(values, dtype=float)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    sums = arr.sum(axis=1, keepdims=True)
+    safe = np.divide(arr, sums, out=np.zeros_like(arr), where=sums > 0)
+    # multiplicative replacement of structural zeros on the proportion scale,
+    # so CLR is invariant to sample size / weight scale.
+    safe = np.where(safe <= 0, delta, safe)
     safe = safe / safe.sum(axis=1, keepdims=True)
     logv = np.log(safe)
-    return logv - logv.mean(axis=1, keepdims=True)
+    centered = logv - logv.mean(axis=1, keepdims=True)
+    centered[sums.ravel() <= 0] = 0.0
+    return centered
 
 
 def centrifugality(
@@ -579,29 +588,36 @@ def centrifugality(
     n = len(table.forums)
     if n == 0:
         return [], 0.0
-    props = table.proportions()
-    if props.shape[1] == 0:
-        dists = np.zeros(n, dtype=float)
-    elif metric == "hellinger":
+    allowed = {"hellinger", "jsd", "aitchison", "cosine"}
+    if metric not in allowed:
+        raise ValueError(f"unsupported distance metric: {metric!r}")
+    active = np.asarray(table.counts.sum(axis=1) > 0)
+    if not active.any() or table.counts.shape[1] == 0:
+        return [], 0.0
+    props = table.proportions()[active]
+    dists = np.zeros(n, dtype=float)
+    if metric == "hellinger":
         x = np.sqrt(props)
         centroid = x.mean(axis=0)
-        dists = np.linalg.norm(x - centroid, axis=1) / math.sqrt(2.0)
+        d_active = np.linalg.norm(x - centroid, axis=1) / math.sqrt(2.0)
     elif metric == "jsd":
         centroid = props.mean(axis=0)
-        dists = np.array([math.sqrt(_jsd(props[i], centroid)) for i in range(n)])
+        d_active = np.array([math.sqrt(_jsd(props[i], centroid)) for i in range(len(props))])
     elif metric == "cosine":
         centroid = props.mean(axis=0)
-        dists = np.array([1.0 - max(0.0, _cosine(props[i], centroid)) for i in range(n)])
-    else:  # aitchison (same CLR geometry as distance_matrix: counts + delta=0.5)
-        x = _clr_rows(table.counts, delta=0.5)
+        d_active = np.array([1.0 - max(0.0, _cosine(props[i], centroid)) for i in range(len(props))])
+    else:  # aitchison
+        x = _clr_rows(table.counts[active])
         centroid = x.mean(axis=0)
-        dists = np.linalg.norm(x - centroid, axis=1)
+        d_active = np.linalg.norm(x - centroid, axis=1)
+    dists[active] = d_active
 
-    median = float(np.median(dists))
-    mad = float(np.median(np.abs(dists - median)))
+    active_dists = dists[active]
+    median = float(np.median(active_dists))
+    mad = float(np.median(np.abs(active_dists - median)))
     scale = 1.4826 * mad
     if scale <= 1e-12:
-        scale = float(np.std(dists)) or 1.0
+        scale = float(np.std(active_dists)) or 1.0
     scores = (dists - median) / scale
     threshold = median + max(0.0, float(k)) * scale
     rows = [
@@ -674,12 +690,24 @@ def analyze_affinity(
 ) -> AffinityReport:
     """Full affinity + distance + family-structure + axis + centrifugality analysis."""
     requested_axes = list(axes) if axes else []
+    targets = set(samples_by_forum.keys())
+    # Cross-forum metrics must exclude every target forum: keeping A's own
+    # column in A's row (and vice versa) creates artificial orthogonality.
     table = build_composition_table(
         samples_by_forum,
         level_to_valid=level_to_valid,
         min_component_share=min_component_share,
         min_component_count=min_component_count,
-        protected_forums=set(requested_axes) | set(samples_by_forum.keys()),
+        exclude_forums=targets,
+        protected_forums=set(requested_axes),
+    )
+    # Separate feature space for user-requested axes (may themselves be targets).
+    axis_table = build_composition_table(
+        samples_by_forum,
+        level_to_valid=level_to_valid,
+        min_component_share=min_component_share,
+        min_component_count=min_component_count,
+        protected_forums=set(requested_axes) | targets,
     )
     if len(table.forums) < 2:
         raise ValueError("至少需要两个贴吧才能计算亲和度")
@@ -706,11 +734,18 @@ def analyze_affinity(
         center = center_forum
         center_method = "manual"
     else:
-        center = geometric_center(embedding.coordinates) or (cent[0].forum if cent else table.forums[0])
+        valid_forums = {
+            table.forums[i]
+            for i in range(len(table.forums))
+            if float(table.valid_members[i]) > 0 and float(table.counts[i].sum()) > 0
+        }
+        center = geometric_center(embedding.coordinates, valid_forums) or (
+            cent[0].forum if cent else table.forums[0]
+        )
         center_method = "centroid"
 
     axis_list = requested_axes
-    axis_coords = axis_projection(table, axis_list) if axis_list else {}
+    axis_coords = axis_projection(axis_table, axis_list) if axis_list else {}
     center_axis = axis_coords.get(center, []) if axis_list else []
     cent_rows, cent_threshold = centrifugality(table, metric=distance_metric, k=centrifugality_k)
 

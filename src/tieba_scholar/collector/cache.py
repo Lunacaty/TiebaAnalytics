@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
 import random
@@ -47,20 +48,31 @@ DEFAULT_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
 def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
-    """Canonical single-flight key: positional/default/control-arg agnostic.
+    """Canonical single-flight key from the bound signature.
 
-    The first positional argument identifies the resource (forum / identifier);
-    ``refresh``/``restart``/``max_age_seconds`` are control switches that must
-    NOT create a second lock for the same underlying run_key.
+    Positional/keyword/default/type variants of the same collection must map to
+    one lock; control switches (refresh/restart/max_age) are excluded.
     """
-    first = args[0] if args else kwargs.get("forum_name") or kwargs.get("identifier")
-    parts = [method.__name__, repr(first)]
-    for name, value in sorted(kwargs.items()):
-        if name in ("refresh", "restart", "max_age_seconds"):
+    controlled = {"self", "refresh", "restart", "max_age_seconds"}
+    try:
+        bound = inspect.signature(method).bind(None, *args, **kwargs)
+        bound.apply_defaults()
+        params = dict(bound.arguments)
+    except (TypeError, ValueError):
+        params = {"args": args, "kwargs": kwargs}
+    first = params.get("forum_name") or params.get("identifier") or params.get("run_key")
+    parts = [method.__name__, str(first)]
+    for name, value in sorted(params.items()):
+        if name in controlled:
             continue
+        if name in ("identifier",) and value is not None:
+            value = str(value)
+        if name == "periods" and isinstance(value, (list, tuple)):
+            value = tuple(
+                (getattr(p, "start_ts", 0), getattr(p, "end_ts", 0), getattr(p, "label", ""))
+                for p in value
+            )
         parts.append(f"{name}={value!r}")
-    if len(args) > 1:
-        parts.append(f"args={args[1:]!r}")
     return "|".join(parts)
 
 
@@ -341,6 +353,10 @@ class CollectionService:
         collected: list[CohortData] = []
         current_bounds: list[tuple[int, int]] = list(bounds or [])
         current_total: int = int(saved_cursor.get("total", 0) or 0)
+        initial_truncated = bool(saved_cursor.get("truncated"))
+        partial_truncated = initial_truncated or any(
+            c.sampled == 0 and c.member_count > 0 for c in existing_cohorts
+        )
 
         def _on_bounds(new_bounds: list[tuple[int, int]], total: int) -> None:
             nonlocal current_bounds, current_total
@@ -352,14 +368,19 @@ class CollectionService:
                     "done_cohorts": len(existing_cohorts) + len(collected),
                     "bounds": [[s, e] for s, e in current_bounds],
                     "total": current_total,
+                    "truncated": partial_truncated,
                 },
             )
 
         def _on_cohort(cohort: CohortData) -> None:
+            nonlocal partial_truncated
             collected.append(cohort)
+            if cohort.sampled == 0 and cohort.member_count > 0:
+                partial_truncated = True
             partial_ds = ForumHistoryDataset(
                 forum_name=forum_name, total_pages=0, total_members_listed=0,
-                truncated=False, max_pages=max_pages, cohorts=existing_cohorts + collected,
+                truncated=partial_truncated, max_pages=max_pages,
+                cohorts=existing_cohorts + collected,
             )
             self.db.put_cache(
                 partial_key, "member_history_partial", {"run": run_key},
@@ -371,6 +392,7 @@ class CollectionService:
                     "done_cohorts": len(existing_cohorts) + len(collected),
                     "bounds": [[s, e] for s, e in current_bounds],
                     "total": current_total,
+                    "truncated": partial_truncated,
                 },
             )
             self.db.save_profiles_and_follows_batch(
@@ -400,6 +422,7 @@ class CollectionService:
                 for sample in cohort.samples
             ]
         )
+        dataset.truncated = dataset.truncated or initial_truncated or partial_truncated
         if not dataset.truncated:
             self.db.put_cache(
                 key,
@@ -412,7 +435,7 @@ class CollectionService:
         self.db.finish_run(run_key)
         self.db.delete_cache_entry(partial_key)
         if dataset.truncated:
-            dataset.note += " 成员列表不完整，未写入长期缓存（下次将重新采集）。"
+            dataset.note += " 结果不完整（历史批次失败或成员列表缩水），未写入长期缓存（下次将重新采集）。"
         return dataset
 
     # ------------------------------------------------------------------ #
@@ -464,9 +487,7 @@ class CollectionService:
                 stores[i].values(),
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
             )
-            loaded_map = {
-                entry["user_key"]: self.db.load_profile_and_follows(entry["user_key"]) for entry in entries
-            }
+            loaded_map = self.db.load_profiles_and_follows([entry["user_key"] for entry in entries])
             archived = [e for e in entries if loaded_map[e["user_key"]] is not None]
             if not archived:
                 # No archived profile at all: a placeholder-only cohort would be
@@ -561,8 +582,11 @@ class CollectionService:
         ranges = self.db.get_activity_ranges(forum_name, sort)
 
         def _depth_ok(row: dict[str, Any]) -> bool:
+            archived_cap = int(row.get("max_users", 0) or 0)
+            req_cap = int(max_users_per_period)
+            cap_ok = archived_cap <= 0 or (req_cap > 0 and archived_cap >= req_cap)
             return (
-                int(row.get("max_users", 0) or 0) >= max_users_per_period
+                cap_ok
                 and (not with_comments or int(row.get("with_comments", 0) or 0) >= 1)
                 and (not with_comments or int(row.get("comment_limit", 0) or 0) >= comment_limit)
                 and int(row.get("max_reply_pages", 0) or 0) >= max_reply_pages

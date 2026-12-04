@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from typing import Any
 
@@ -30,13 +31,25 @@ def _wrap_untrusted(payload: str) -> str:
     ``</UNTRUSTED_DATA>`` tag.
     """
     nonce = uuid.uuid4().hex[:12]
-    safe = payload.replace("</UNTRUSTED_DATA", "<\\/UNTRUSTED_DATA")
+    safe = re.sub(
+        r"</\s*untrusted_data[^>]*>",
+        "<\\/UNTRUSTED_DATA>",
+        payload,
+        flags=re.IGNORECASE,
+    )
     return _UNTRUSTED_WRAP.format(nonce=nonce, payload=safe)
 
 
 def _require_text(obj: dict[str, Any], key: str) -> None:
     if not isinstance(obj.get(key), str) or not obj.get(key, "").strip():
         raise ValueError(f"LLM 输出缺少文本字段 {key}")
+
+
+def _require_string_list(obj: dict[str, Any], key: str) -> None:
+    if key in obj:
+        value = obj.get(key)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"{key} 必须是字符串列表")
 
 
 def _validate_user_result(result: dict[str, Any]) -> None:
@@ -46,15 +59,23 @@ def _validate_user_result(result: dict[str, Any]) -> None:
     _require_text(result, "community_role")
     _require_text(result, "temporal_behavior_insight")
     _require_text(result, "social_capital_assessment")
-    for key in ("interest_clusters", "research_hypotheses", "methodological_limitations"):
-        if key in result and not isinstance(result.get(key), list):
-            raise ValueError(f"{key} 必须是列表")
     discourse = result.get("discourse_and_style")
-    if discourse is not None:
-        if not isinstance(discourse, dict):
-            raise ValueError("discourse_and_style 必须是对象")
-        _require_text(discourse, "tone_profile")
-        _require_text(discourse, "interaction_pattern")
+    if not isinstance(discourse, dict):
+        raise ValueError("discourse_and_style 必须是对象")
+    _require_text(discourse, "tone_profile")
+    _require_text(discourse, "interaction_pattern")
+    clusters = result.get("interest_clusters")
+    if not isinstance(clusters, list) or not all(isinstance(item, dict) for item in clusters):
+        raise ValueError("interest_clusters 必须是对象列表")
+    _require_string_list(result, "research_hypotheses")
+    _require_string_list(result, "methodological_limitations")
+    _require_string_list(discourse, "evidence_quotes")
+    if "confidence_score" in result and result["confidence_score"] is not None:
+        score = result["confidence_score"]
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            raise ValueError("confidence_score 必须是 0..1 的数值")
+        if not 0.0 <= float(score) <= 1.0:
+            raise ValueError("confidence_score 必须在 [0, 1]")
 
 
 def _validate_forum_result(result: dict[str, Any]) -> None:
@@ -63,9 +84,11 @@ def _validate_forum_result(result: dict[str, Any]) -> None:
     _require_text(result, "executive_summary")
     _require_text(result, "structural_diversity_assessment")
     _require_text(result, "stratification_and_geography")
-    for key in ("subculture_clusters", "methodological_caveats", "research_hypotheses"):
-        if key in result and not isinstance(result.get(key), list):
-            raise ValueError(f"{key} 必须是列表")
+    clusters = result.get("subculture_clusters")
+    if not isinstance(clusters, list) or not all(isinstance(item, dict) for item in clusters):
+        raise ValueError("subculture_clusters 必须是对象列表")
+    _require_string_list(result, "methodological_caveats")
+    _require_string_list(result, "research_hypotheses")
 
 
 class AIProfiler:
@@ -162,8 +185,9 @@ class AIProfiler:
                 "reply_num": t.reply_num,
                 "agree": t.agree,
             }
-            for t in dataset.threads[: max_sample_texts // 2]
+            for t in dataset.threads[:max_sample_texts]
         ]
+        remaining_quota = max(0, max_sample_texts - len(sample_threads))
         sample_posts = [
             {
                 "fname": p.fname,
@@ -171,7 +195,7 @@ class AIProfiler:
                 "text": p.text[:200],
                 "is_comment": p.is_comment,
             }
-            for p in dataset.posts[: max_sample_texts - len(sample_threads)]
+            for p in dataset.posts[:remaining_quota]
         ]
         return {
             "quantitative_report": report.to_dict(),
@@ -210,12 +234,17 @@ class AIProfiler:
         if not limitations:
             limitations.append("基于公开接口抽样时间窗统计，未覆盖已删除或私密贴吧内容。")
 
+        activity_factor = min(
+            1.0, (report.total_collected_threads + report.total_collected_posts) / 40.0
+        )
+        breadth_factor = min(1.0, report.followed_forum_count / 10.0)
         conf = min(
             0.88,
             round(
-                0.35
-                + 0.25 * min(1.0, (report.total_collected_threads + report.total_collected_posts) / 40)
-                + 0.28 * (0.0 if dataset.profile.follow_forums_hidden else 1.0),
+                0.15
+                + 0.35 * activity_factor
+                + 0.15 * breadth_factor
+                + 0.20 * (0.0 if dataset.profile.follow_forums_hidden else 1.0),
                 2,
             ),
         )

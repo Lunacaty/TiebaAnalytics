@@ -111,7 +111,23 @@ class LLMConfig:
 
     def __post_init__(self) -> None:
         self.provider = (self.provider or "").strip().lower()
+        self.api_key = (self.api_key or "").strip()
+        self.model = (self.model or "").strip() or "gpt-4o-mini"
         base = (self.base_url or "").strip()
+        try:
+            temperature = float(self.temperature)
+        except (TypeError, ValueError):
+            temperature = 0.2
+        if not math.isfinite(temperature) or temperature < 0:
+            temperature = 0.2
+        self.temperature = temperature
+        try:
+            timeout = float(self.timeout)
+        except (TypeError, ValueError):
+            timeout = 60.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 60.0
+        self.timeout = timeout
         if self.provider == "ollama":
             if not base or "api.openai.com" in base:
                 base = "http://localhost:11434/v1"

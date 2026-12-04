@@ -108,7 +108,7 @@ class TestJsdAndFdr(unittest.TestCase):
         samples = {"A": [_sample(1, {})], "B": [_sample(2, {})]}
         report = analyze_affinity(samples, level_to_valid=1)
         pair = report.pairwise[0]
-        self.assertEqual(pair.bhattacharyya, 1.0)
+        self.assertEqual(pair.bhattacharyya, 0.0)
 
 
 class TestHistoryCoverage(unittest.TestCase):

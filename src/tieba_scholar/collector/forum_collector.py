@@ -68,11 +68,13 @@ class ForumCollector:
         low_seen: set[str] = set()
 
         if strategy == "member_list":
-            page_results = await fetch_pages(
+            page_results, failed_pages = await fetch_pages(
                 lambda pn: self.gateway.call(client.get_member_users, forum_name, pn=pn),
                 max_pages=pages,
                 concurrency=concurrency,
             )
+            if failed_pages:
+                raise RuntimeError(f"成员列表有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
             for res in page_results:
                 for m in getattr(res, "objs", []) or []:
                     lvl = int(getattr(m, "level", 1) or 1)
@@ -84,11 +86,13 @@ class ForumCollector:
                     _add(prof, lvl)
 
         elif strategy == "rank_list":
-            page_results = await fetch_pages(
+            page_results, failed_pages = await fetch_pages(
                 lambda pn: self.gateway.call(client.get_rank_users, forum_name, pn=pn),
                 max_pages=pages,
                 concurrency=concurrency,
             )
+            if failed_pages:
+                raise RuntimeError(f"等级排行有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
             for res in page_results:
                 for m in getattr(res, "objs", []) or []:
                     lvl = int(getattr(m, "level", 1) or 1)
@@ -101,11 +105,13 @@ class ForumCollector:
                     _add(prof, lvl)
 
         elif strategy == "active_threads":
-            page_results = await fetch_pages(
+            page_results, failed_pages = await fetch_pages(
                 lambda pn: self.gateway.call(client.get_threads, forum_name, pn=pn, rn=30),
                 max_pages=pages,
                 concurrency=concurrency,
             )
+            if failed_pages:
+                raise RuntimeError(f"活跃线程有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
             for res in page_results:
                 for th in getattr(res, "objs", []) or []:
                     author = getattr(th, "user", None)

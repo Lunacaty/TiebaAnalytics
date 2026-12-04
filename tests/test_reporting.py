@@ -83,7 +83,8 @@ class TestMarkdownEscaping(unittest.TestCase):
             path = Path(tmp) / "f.md"
             generate_forum_markdown_report(report, path, None)
             text = path.read_text(encoding="utf-8")
-            self.assertNotIn("](javascript:", text)
+            self.assertIn("!\\[x\\]", text)
+            self.assertNotIn("![x](", text)
 
     def test_user_inline_code_with_backticks(self) -> None:
         report = analyze_user_dataset(_user_dataset())

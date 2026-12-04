@@ -14,8 +14,10 @@ import math
 import secrets
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
@@ -39,6 +41,7 @@ from ..config import AppConfig
 from ..storage.database import ScholarDatabase
 
 logger = logging.getLogger(__name__)
+MAX_SQLITE_INT = (1 << 63) - 1
 
 TAGS = [
     {"name": "meta", "description": "健康检查与服务信息"},
@@ -90,7 +93,7 @@ class FamilyAnalyzeRequest(BaseModel):
     discover: int = Field(0, ge=0, le=30, description="从中心吧成分自动发现 Top N 关联吧")
     match: str = Field("", description="discover 时只保留名字含该子串的吧")
     pages: int = Field(3, ge=1, le=500)
-    sample_per_forum: int = Field(7000, ge=1, le=12000)
+    sample_per_forum: int = Field(7000, ge=0, le=12000)
     level_valid: int = Field(4, ge=1, le=18)
     distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"
     weight: Literal["tfidf", "count", "binary"] = "tfidf"
@@ -133,8 +136,8 @@ class ActivityHistoryRequest(BaseModel):
     with_comments: bool = True
     comment_limit: int = Field(10, ge=1, le=50)
     max_reply_pages: int = Field(3, ge=1, le=20)
-    activity_window_hours: float = Field(8.0, gt=0.0, description="同人多条发言的对数加权时间窗")
-    sample_per_period: int = Field(7000, ge=1, le=12000)
+    activity_window_hours: float = Field(8.0, ge=1.0, description="同人多条发言的对数加权时间窗")
+    sample_per_period: int = Field(7000, ge=0, le=12000)
     follow_forum_pages: int = Field(5, ge=1, le=20)
     level_valid: int = Field(1, ge=1, le=18)
     refresh: bool = False
@@ -173,9 +176,36 @@ def create_app(
         # Do not leak internal exception details to clients.
         return HTTPException(status_code=502, detail="上游采集失败，请稍后重试")
 
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):  # type: ignore[no-untyped-def]
+        gateway = TiebaGateway(cfg.tieba, client_factory=client_factory)
+        await gateway.__aenter__()
+        application.state.gateway = gateway
+        application.state.service = CollectionService(db, gateway)
+        try:
+            yield
+        finally:
+            await gateway.__aexit__(None, None, None)
+
+    @asynccontextmanager
+    async def _shared_service():
+        # Reuse the lifespan singleton: single-flight locks, concurrency cap and
+        # rate limiter must survive across HTTP requests.
+        service = getattr(app.state, "service", None)
+        if service is None:
+            # TestClient without a context manager may skip lifespan; create the
+            # shared instance lazily so single-flight still works.
+            gateway = TiebaGateway(cfg.tieba, client_factory=client_factory)
+            await gateway.__aenter__()
+            app.state.gateway = gateway
+            service = CollectionService(db, gateway)
+            app.state.service = service
+        yield service
+
     app = FastAPI(
         title="TiebaScholar Analytics API",
         version="2.0.0",
+        lifespan=lifespan,
         description=(
             "Baidu Tieba community & user analytics built on lumina37/aiotieba。\n\n"
             "**能力对齐 CLI**：`forum` → `/api/v1/collect/forum`，`family` → `/api/v1/collect/family`，"
@@ -234,8 +264,7 @@ def create_app(
     # ------------------------------------------------------------------ #
     @app.post("/api/v1/collect/forum", tags=["collect"], summary="单吧成分采集 + 多维统计 + AI 综述")
     async def collect_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
-        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            service = CollectionService(db, gw)
+        async with _shared_service() as service:
             try:
                 meta, samples = await service.forum_composition(
                     req.forum_name,
@@ -277,9 +306,8 @@ def create_app(
             ident = int(raw)
             if ident <= 0:
                 raise HTTPException(status_code=400, detail="user_id 必须为正整数")
-        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            service = CollectionService(db, gw)
-            try:
+        try:
+            async with _shared_service() as service:
                 dataset = await service.user_dataset(
                     ident,
                     thread_pages=req.thread_pages,
@@ -289,10 +317,10 @@ def create_app(
                     restart=req.restart,
                     max_age_seconds=req.max_age_hours * 3600,
                 )
-            except ValueError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
-            except RuntimeError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            raise _upstream_failure(exc) from exc
         report = await asyncio.to_thread(analyze_user_dataset, dataset)
         ai_res = await profiler.analyze_user(dataset, report) if req.with_ai else None
         if ai_res:
@@ -326,8 +354,7 @@ def create_app(
             if name and name not in names:
                 names.append(name)
 
-        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            service = CollectionService(db, gw)
+        async with _shared_service() as service:
             sem = asyncio.Semaphore(4)  # cap concurrent forum fan-out
 
             async def _collect(name: str):
@@ -409,7 +436,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return report.to_dict()
+        return {**report.to_dict(), "skipped_forums": skipped}
 
     # ------------------------------------------------------------------ #
     # collect: histories
@@ -421,8 +448,7 @@ def create_app(
     )
     async def collect_member_history(req: MemberHistoryRequest) -> dict[str, Any]:
         try:
-            async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-                service = CollectionService(db, gw)
+            async with _shared_service() as service:
                 dataset = await service.member_history(
                     req.forum_name,
                     cohorts=req.cohorts,
@@ -462,8 +488,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-                service = CollectionService(db, gw)
+            async with _shared_service() as service:
                 dataset = await service.activity_history(
                     req.forum_name,
                     periods,
@@ -518,7 +543,7 @@ def create_app(
 
     @app.get("/api/v1/snapshots/{snapshot_id}", tags=["snapshots"], summary="快照重新分析")
     async def snapshot_report(snapshot_id: str, with_ai: bool = False) -> dict[str, Any]:
-        meta, samples = _load(snapshot_id)
+        meta, samples = await asyncio.to_thread(_load, snapshot_id)
         report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = None
         if with_ai:
@@ -564,6 +589,16 @@ def create_app(
         report = analyze_forum_snapshot(meta, samples)
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in snapshot_id)
         safe = safe.replace("..", "_").strip("._") or "snapshot"
+        ascii_name = "".join(
+            ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "_" for ch in safe
+        ) or "snapshot"
+
+        def _disp(ext: str) -> str:
+            return (
+                f'attachment; filename="{ascii_name}{ext}"; '
+                f"filename*=UTF-8''{quote(safe + ext)}"
+            )
+
         with tempfile.TemporaryDirectory(prefix="tieba_export_") as tmp:
             tmpdir = Path(tmp)
             if format == "csv":
@@ -572,7 +607,7 @@ def create_app(
                 return PlainTextResponse(
                     content,
                     media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="{safe}_edges.csv"'},
+                    headers={"Content-Disposition": _disp("_edges.csv")},
                 )
             if format == "gexf":
                 path = export_cooccurrence_gexf(report, tmpdir / f"network_{safe}.gexf")
@@ -580,13 +615,13 @@ def create_app(
                 return Response(
                     content,
                     media_type="application/gexf+xml",
-                    headers={"Content-Disposition": f'attachment; filename="network_{safe}.gexf"'},
+                    headers={"Content-Disposition": _disp(".gexf")},
                 )
             payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
             return Response(
                 payload.encode("utf-8"),
                 media_type="application/json",
-                headers={"Content-Disposition": f'attachment; filename="{safe}_stats.json"'},
+                headers={"Content-Disposition": _disp("_stats.json")},
             )
 
     # ------------------------------------------------------------------ #
@@ -609,11 +644,11 @@ def create_app(
     def archive_users(
         keyword: str = "",
         ip: str = "",
-        min_post: int = Query(0, ge=0),
+        min_post: int = Query(0, ge=0, le=MAX_SQLITE_INT),
         order: Literal["fetched_at", "post_num", "fan_num", "age", "name"] = Query("fetched_at"),
         gender: Literal["", "male", "female", "unknown", "m", "f"] = Query(""),
         limit: int = Query(50, ge=1, le=500),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> dict[str, Any]:
         total = db.count_users(keyword, gender, ip, min_post)
         items = db.search_users(
@@ -633,7 +668,7 @@ def create_app(
         forum: str = "",
         strategy: str = "",
         limit: int = Query(50, ge=1, le=500),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> dict[str, Any]:
         return {
             "total": db.count_snapshots(forum=forum, strategy=strategy),
@@ -651,10 +686,10 @@ def create_app(
     def archive_events(
         forum: str = "",
         user_key: str = "",
-        start_ts: int = Query(0, ge=0),
-        end_ts: int = Query(0, ge=0),
+        start_ts: int = Query(0, ge=0, le=MAX_SQLITE_INT),
+        end_ts: int = Query(0, ge=0, le=MAX_SQLITE_INT),
         limit: int = Query(200, ge=1, le=2000),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> dict[str, Any]:
         if start_ts and end_ts and end_ts < start_ts:
             raise HTTPException(status_code=400, detail="end_ts 不能早于 start_ts")
@@ -677,7 +712,7 @@ def create_app(
         kind: Literal["users", "threads", "posts"] = "posts",
         q: str = "",
         limit: int = Query(50, ge=1, le=500),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> dict[str, Any]:
         return {
             "kind": kind,
@@ -694,7 +729,7 @@ def create_app(
     ) -> dict[str, Any]:
         return {"items": db.list_runs(kind, limit=limit)}
 
-    @app.get("/api/v1/maintenance/runs/{run_key}", tags=["maintenance"], summary="单个断点详情")
+    @app.get("/api/v1/maintenance/runs/{run_key:path}", tags=["maintenance"], summary="单个断点详情")
     def get_run(run_key: str) -> dict[str, Any]:
         run = db.get_run(run_key)
         if run is None:
@@ -702,7 +737,7 @@ def create_app(
         run["partial_samples"] = db.count_partial_samples(run_key)
         return run
 
-    @app.delete("/api/v1/maintenance/runs/{run_key}", tags=["maintenance"], summary="清除断点")
+    @app.delete("/api/v1/maintenance/runs/{run_key:path}", tags=["maintenance"], summary="清除断点")
     def clear_run(run_key: str) -> dict[str, Any]:
         if db.get_run(run_key) is None:
             raise HTTPException(status_code=404, detail=f"断点不存在: {run_key}")
@@ -717,7 +752,7 @@ def create_app(
     def clear_cache(kind: str = "") -> dict[str, Any]:
         return {"cleared": db.clear_cache(kind)}
 
-    @app.delete("/api/v1/maintenance/cache/{cache_key}", tags=["maintenance"], summary="删除单条缓存")
+    @app.delete("/api/v1/maintenance/cache/{cache_key:path}", tags=["maintenance"], summary="删除单条缓存")
     def delete_cache(cache_key: str) -> dict[str, Any]:
         if not db.delete_cache_entry(cache_key):
             raise HTTPException(status_code=404, detail=f"缓存不存在: {cache_key}")
@@ -757,9 +792,12 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"用户不存在: {user_key}")
         return {"deleted": user_key}
 
-    @app.delete("/api/v1/maintenance/forums/{forum_name}", tags=["maintenance"], summary="删除贴吧归档")
+    @app.delete("/api/v1/maintenance/forums/{forum_name:path}", tags=["maintenance"], summary="删除贴吧归档")
     def delete_forum(forum_name: str) -> dict[str, Any]:
-        return {"deleted": forum_name, "counts": db.delete_forum(forum_name)}
+        counts = db.delete_forum(forum_name)
+        if not counts or sum(int(v) for v in counts.values()) == 0:
+            raise HTTPException(status_code=404, detail=f"贴吧归档不存在: {forum_name}")
+        return {"deleted": forum_name, "counts": counts}
 
     @app.post("/api/v1/maintenance/vacuum", tags=["maintenance"], summary="压缩数据库")
     def vacuum() -> dict[str, Any]:

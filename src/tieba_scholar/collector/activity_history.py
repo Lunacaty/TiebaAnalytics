@@ -143,6 +143,7 @@ class ForumActivityHistoryCollector:
         self.user_collector = UserCollector(gateway)
         # aliases (portrait / uid: / un:) -> provisional canonical key
         self._identity: dict[str, str] = {}
+        self._alias_upgrades: dict[str, str] = {}
 
     def _concurrency(self) -> int:
         return max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
@@ -242,6 +243,8 @@ class ForumActivityHistoryCollector:
             if alias == canonical or alias not in store:
                 continue
             stale = store.pop(alias)
+            stale["user_key"] = canonical
+            self._alias_upgrades[alias] = canonical
             merged = store.get(canonical)
             if merged is None:
                 store[canonical] = stale
@@ -336,7 +339,16 @@ class ForumActivityHistoryCollector:
                 comment_rn=1,
             )
             posts = list(getattr(res, "objs", []) or [])
-            stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
+            probe = posts
+            if mid == 1:
+                # Page 1 in descending order often embeds the thread's OP floor,
+                # whose old timestamp would always force best=1.
+                non_op = [
+                    p for p in posts
+                    if int(getattr(p, "floor", 0) or 0) > 1
+                ]
+                probe = non_op or posts
+            stamps = [int(getattr(p, "create_time", 0) or 0) for p in probe]
             stamps = [ts for ts in stamps if ts > 0]
             if not stamps:
                 hi = mid - 1
@@ -400,7 +412,8 @@ class ForumActivityHistoryCollector:
                 break
             scanned += 1
             stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
-            if max(stamps) < min_start and (
+            stamps = [ts for ts in stamps if ts > 0]
+            if stamps and max(stamps) < min_start and (
                 not with_comments or thread_last < min_start
             ):
                 # Descending order: rest are older. When comments are enabled and
@@ -455,6 +468,7 @@ class ForumActivityHistoryCollector:
         if sort != "create":
             raise ValueError("activity 仅支持按发布时间（sort=create）采集，reply 模式已移除")
         self._identity = {}
+        self._alias_upgrades = {}
         periods = sorted(periods, key=lambda p: p.start_ts)
         min_start = periods[0].start_ts
         max_end = periods[-1].end_ts
@@ -523,11 +537,11 @@ class ForumActivityHistoryCollector:
                 })
         truncated = False
         stopped_by_time = False
-        reply_failures = 0
-        sample_failures = 0
-        reply_truncated_any = False
-        last_page = min(total_page, max_pages)
         cursor = resume_cursor or {}
+        reply_failures = int(cursor.get("reply_failures", 0) or 0)
+        sample_failures = int(cursor.get("sample_failures", 0) or 0)
+        reply_truncated_any = bool(cursor.get("reply_truncated_any", False))
+        last_page = min(total_page, max_pages)
         pn = max(start_page, int(cursor.get("last_page_done", 0) or 0) + 1)
         done_threads = int(cursor.get("done_threads", 0) or 0)
         while pn <= last_page:
@@ -585,6 +599,9 @@ class ForumActivityHistoryCollector:
                         "done_threads": done_threads,
                         "start_page": start_page,
                         "total_page": total_page,
+                        "reply_failures": reply_failures,
+                        "reply_truncated_any": reply_truncated_any,
+                        "sample_failures": sample_failures,
                     },
                 )
             if truncated:
@@ -741,6 +758,18 @@ class ForumActivityHistoryCollector:
                 }
                 for old, profile in remap.items()
             }
+            # Folded aliases (uid: -> portrait) must be written back even when the
+        # profile happened to resolve without an extra remap entry.
+        for old, canonical in self._alias_upgrades.items():
+            dataset.event_remap.setdefault(
+                old,
+                {
+                    "user_key": canonical,
+                    "user_id": 0,
+                    "portrait": canonical if canonical.startswith("tb.") else "",
+                    "user_name": "",
+                },
+            )
         # Normalize once more (profile resolution may have upgraded uid: to a
         # portrait), then recompute weights/member_count on the unified keys.
         for old, profile in remap.items():

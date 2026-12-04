@@ -29,8 +29,8 @@ def wilson_ci(successes: int, total: int, confidence: float = 0.95) -> tuple[flo
 
 def shannon_entropy(counts: Sequence[float], base: float = 2.0) -> float:
     """Compute Shannon entropy H = -sum(p_i * log_base(p_i))."""
-    if base <= 1.0:
-        raise ValueError("entropy base 必须 > 1")
+    if not math.isfinite(float(base)) or base <= 1.0:
+        raise ValueError("entropy base 必须是有限且 > 1")
     arr = np.asarray([c for c in _finite(counts) if c > 0], dtype=float)
     if arr.size == 0:
         return 0.0
@@ -165,7 +165,11 @@ def benjamini_hochberg_fdr(p_values: Sequence[float]) -> list[float]:
     m_total = len(p_values)
     if m_total == 0:
         return []
-    valid = [(i, float(p)) for i, p in enumerate(p_values) if not math.isnan(float(p))]
+    valid = [
+        (i, float(p))
+        for i, p in enumerate(p_values)
+        if math.isfinite(float(p)) and 0.0 <= float(p) <= 1.0
+    ]
     m = len(valid)
     q_values = [float("nan")] * m_total
     if m == 0:

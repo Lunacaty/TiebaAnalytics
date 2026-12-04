@@ -6,6 +6,7 @@ import base64
 import io
 import logging
 import os
+import threading
 
 import matplotlib
 matplotlib.use("Agg")
@@ -22,10 +23,12 @@ logger = logging.getLogger(__name__)
 
 def _pick_cjk_font() -> str:
     override = (os.getenv("TIEBA_CHART_FONT") or "").strip()
-    if override:
-        return override
     # Sorted for determinism across PYTHONHASHSEED values.
     available = sorted({f.name for f in font_manager.fontManager.ttflist})
+    if override:
+        if override in available:
+            return override
+        logger.warning("TIEBA_CHART_FONT=%r 不存在于系统字体，回退自动探测", override)
     for name in (
         "Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC",
         "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei",
@@ -46,18 +49,36 @@ def _pick_cjk_font() -> str:
     return "DejaVu Sans"
 
 
-_CJK_FONT = _pick_cjk_font()
-matplotlib.rcParams["font.sans-serif"] = [_CJK_FONT, "DejaVu Sans"]
+_FONT_CACHE: dict[str, str] = {}
+
+
+def _ensure_font() -> str:
+    """Re-evaluate the chart font lazily so ``.env`` loaded after import works."""
+    env = (os.getenv("TIEBA_CHART_FONT") or "").strip()
+    cached = _FONT_CACHE.get(env)
+    if cached is None:
+        cached = _pick_cjk_font()
+        _FONT_CACHE[env] = cached
+        matplotlib.rcParams["font.sans-serif"] = [cached, "DejaVu Sans"]
+    return cached
+
+
+_ensure_font()
 matplotlib.rcParams["axes.unicode_minus"] = False
 # Forum/user names are external text; a pair of "$" must never be parsed as TeX.
 matplotlib.rcParams["text.parse_math"] = False
 
 
+_PLOT_LOCK = threading.Lock()
+
+
 def _fig_to_b64(fig: Figure) -> str:
+    _ensure_font()
     buf = io.BytesIO()
     try:
-        FigureCanvasAgg(fig)
-        fig.savefig(buf, format="png", bbox_inches="tight")
+        with _PLOT_LOCK:
+            FigureCanvasAgg(fig)
+            fig.savefig(buf, format="png", bbox_inches="tight")
         return base64.b64encode(buf.getvalue()).decode("ascii")
     finally:
         buf.close()
@@ -72,9 +93,9 @@ def plot_forum_composition_ci(report: ForumAnalyticsReport, top_n: int = 15) -> 
     if not items:
         return ""
     labels = [f"{r.fname} (n={r.user_count})" for r in items]
-    covs = [r.coverage * 100.0 for r in items]
-    err_low = [max(0.0, (r.coverage - r.ci_low) * 100.0) for r in items]
-    err_high = [max(0.0, (r.ci_high - r.coverage) * 100.0) for r in items]
+    covs = np.nan_to_num(np.asarray([r.coverage * 100.0 for r in items], dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    err_low = np.nan_to_num(np.asarray([max(0.0, (r.coverage - r.ci_low) * 100.0) for r in items], dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    err_high = np.nan_to_num(np.asarray([max(0.0, (r.ci_high - r.coverage) * 100.0) for r in items], dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
 
     fig = Figure(figsize=(8.6, max(4.0, 0.36 * len(items) + 1.2)))
     ax = fig.subplots()
@@ -148,7 +169,9 @@ def plot_user_top_forums(report: UserAnalyticsReport, top_n: int = 12) -> str:
     if not items:
         return ""
     labels = [f"{x['fname']} (Lv.{x['level']})" for x in items]
-    exps = [x["exp"] for x in items]
+    exps = np.nan_to_num(
+        np.asarray([x["exp"] for x in items], dtype=float), nan=0.0, posinf=0.0, neginf=0.0
+    )
 
     fig = Figure(figsize=(8.2, max(3.4, 0.34 * len(items) + 1.0)))
     ax = fig.subplots()

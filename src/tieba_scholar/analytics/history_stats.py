@@ -42,10 +42,8 @@ def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
     ps, qs = float(p.sum()), float(q.sum())
-    if ps <= 0.0 and qs <= 0.0:
-        return 0.0
     if ps <= 0.0 or qs <= 0.0:
-        return 1.0  # one side empty -> maximal divergence (not 0.5)
+        return 1.0  # either side empty -> no similarity evidence
     p, q = p / ps, q / qs
     m = 0.5 * (p + q)
     total = 0.0
@@ -98,6 +96,7 @@ def analyze_history(
     note: str = "",
 ) -> HistoryReport:
     """Turn ordered cohorts into a composition-over-time report."""
+    top_k = max(0, int(top_k))
     labels = [c.label for c in cohorts]
     # Unique internal keys avoid duplicate-label collision; exclude the target
     # forum explicitly (row keys here are cohort labels, not forum names).

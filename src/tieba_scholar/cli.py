@@ -40,7 +40,7 @@ console = Console()
 def _run_async(fn) -> None:
     try:
         asyncio.run(fn())
-    except ValueError as exc:
+    except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
@@ -106,8 +106,8 @@ def main(ctx: click.Context, db: str | None) -> None:
 @click.option("--strategy", type=click.Choice(["member_list", "rank_list", "active_threads"]), default="member_list")
 @click.option("--pages", default=10, type=click.IntRange(1, 500), show_default=True, help="采集页数")
 @click.option("--max-members", default=7000, type=click.IntRange(0, 12000), show_default=True, help="最多分析成员数（超出均匀抽样；0=不限，受 12000 硬上限）")
-@click.option("--level-out", default=4, show_default=True, help="目标吧准出等级")
-@click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
+@click.option("--level-out", default=4, type=click.IntRange(1, 18), show_default=True, help="目标吧准出等级")
+@click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -185,9 +185,9 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
 
 @main.command()
 @click.argument("identifier")
-@click.option("--thread-pages", default=5, show_default=True)
-@click.option("--post-pages", default=5, show_default=True)
-@click.option("--follow-pages", default=10, show_default=True)
+@click.option("--thread-pages", default=5, type=click.IntRange(1, 20), show_default=True)
+@click.option("--post-pages", default=5, type=click.IntRange(1, 20), show_default=True)
+@click.option("--follow-pages", default=10, type=click.IntRange(1, 20), show_default=True)
 @click.option("--no-ai", is_flag=True, help="禁用 AI 深度画像")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
@@ -314,15 +314,18 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--discover", "discover_n", default=0, type=click.IntRange(min=0), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族")
 @click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
 @click.option("--pages", default=3, type=click.IntRange(1, 500), show_default=True, help="每个吧采集的成员列表页数")
-@click.option("--sample", "sample_per_forum", default=7000, type=click.IntRange(1, 12000), show_default=True, help="每个吧最多分析的成员数（超出均匀抽样）")
-@click.option("--level-valid", default=4, show_default=True, help="关联吧准入等级")
+@click.option("--sample", "sample_per_forum", default=7000, type=click.IntRange(0, 12000), show_default=True, help="每个吧最多分析的成员数（0=不限；超出均匀抽样）")
+@click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
+@click.option("--weight", type=click.Choice(["tfidf", "count", "binary"]), default="tfidf", show_default=True)
+@click.option("--embedding", "embedding_method", type=click.Choice(["ca", "mds"]), default="ca", show_default=True)
+@click.option("--cluster-threshold", default=0.25, type=click.FloatRange(0.0, 1.0), show_default=True)
 @click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
 @click.option("--axes", default="", help="降维坐标轴，逗号分隔，如 A吧,B吧（可任意多个）")
 @click.option("--dims", default=0, type=click.IntRange(min=0), show_default=True, help="非降维时保留的维度数（0=按圈子规模自动：2×吧数）")
-@click.option("--min-share", default=0.02, show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
+@click.option("--min-share", default=0.02, type=click.FloatRange(0.0, 1.0), show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
 @click.option("--min-count", default=0, show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
-@click.option("--centrifugality-k", default=3.0, show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
+@click.option("--centrifugality-k", default=3.0, type=click.FloatRange(min=0.0), show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
@@ -338,6 +341,9 @@ def family(
     sample_per_forum: int,
     level_valid: int,
     distance_metric: str,
+    weight: str,
+    embedding_method: str,
+    cluster_threshold: float,
     manual_center: str,
     axes: str,
     dims: int,
@@ -359,8 +365,10 @@ def family(
         raw_names = [center] + [x.strip() for x in forums.split(",") if x.strip()]
         seen_names: set[str] = set()
         names = [n for n in raw_names if not (n in seen_names or seen_names.add(n))]
-        if len(names) < 1:
-            raise click.ClickException("至少需要 1 个贴吧")
+        if len(names) < 2 and not discover_n:
+            raise click.ClickException(
+                "至少需要 2 个贴吧（中心吧 + 成员吧），或用 --discover 自动发现"
+            )
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(ScholarDatabase(cfg.db_path), gw)
 
@@ -419,6 +427,9 @@ def family(
             samples_by_forum,
             level_to_valid=level_valid,
             distance_metric=distance_metric,
+            weight=weight,
+            embedding_method=embedding_method,
+            cluster_threshold=cluster_threshold,
             center_forum=manual_center.strip() or None,
             axes=axis_list,
             top_k_components=(dims if dims > 0 else None),
@@ -505,7 +516,7 @@ def family(
 
 @main.command()
 @click.argument("forum_name")
-@click.option("--cohorts", default=8, show_default=True, help="按成员加入顺序划分的批次数量")
+@click.option("--cohorts", default=8, type=click.IntRange(1, 100), show_default=True, help="按成员加入顺序划分的批次数量")
 @click.option("--sample", "sample_per_cohort", default=0, type=click.IntRange(min=0), show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
 @click.option("--max-pages", default=500, type=click.IntRange(1, 500), show_default=True, help="成员列表最多抓取页数（上限 500）")
 @click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
@@ -591,14 +602,16 @@ def history(
 @click.argument("forum_name")
 @click.option("--start", required=True, help="开始日期 YYYY-MM-DD")
 @click.option("--end", required=True, help="结束日期 YYYY-MM-DD")
-@click.option("--segments", default=4, show_default=True, help="把时间区间等分为几段（分代数量）")
+@click.option("--segments", default=4, type=click.IntRange(1, 100), show_default=True, help="把时间区间等分为几段（分代数量）")
 @click.option("--max-pages", default=200, type=click.IntRange(1, 500), show_default=True, help="最多扫描线程页数")
 @click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
-@click.option("--comment-limit", default=10, show_default=True, help="每层最多抓取楼中楼条数")
-@click.option("--activity-window-hours", default=8.0, show_default=True, help="同人多条发言的对数加权时间窗（小时）")
+@click.option("--comment-limit", default=10, type=click.IntRange(1, 50), show_default=True, help="每层最多抓取楼中楼条数")
+@click.option("--reply-pages", "max_reply_pages", default=3, type=click.IntRange(1, 20), show_default=True, help="每帖最多扫描回复页数")
+@click.option("--follow-forum-pages", default=5, type=click.IntRange(1, 20), show_default=True, help="用户关注吧最多抓取页数")
+@click.option("--activity-window-hours", default=8.0, type=click.FloatRange(min=1.0), show_default=True, help="同人多条发言的对数加权时间窗（小时，>=1）")
 @click.option("--sample", "max_users_per_period", default=7000, type=click.IntRange(min=0), show_default=True, help="每段最多分析的用户数（0=不限；超出上限均匀抽样）")
-@click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
+@click.option("--level-valid", default=1, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, show_default=True, help="当前/新数据的缓存有效期（小时）")
@@ -614,6 +627,8 @@ def activity(
     max_threads: int,
     with_comments: bool,
     comment_limit: int,
+    max_reply_pages: int,
+    follow_forum_pages: int,
     activity_window_hours: float,
     max_users_per_period: int,
     level_valid: int,
@@ -639,6 +654,8 @@ def activity(
                 max_threads=max_threads,
                 with_comments=with_comments,
                 comment_limit=comment_limit,
+                max_reply_pages=max_reply_pages,
+                follow_forum_pages=follow_forum_pages,
                 max_users_per_period=max_users_per_period,
                 activity_window_hours=activity_window_hours,
                 refresh=refresh,
@@ -947,7 +964,9 @@ def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str
     db = ScholarDatabase(cfg.db_path)
     if delete_key:
         ok = db.delete_cache_entry(delete_key)
-        console.print(f"[green]已删除[/green] {delete_key}" if ok else f"[yellow]未找到[/yellow] {delete_key}")
+        if not ok:
+            raise click.ClickException(f"未找到缓存: {delete_key}")
+        console.print(f"[green]已删除[/green] {escape(str(delete_key))}")
         return
     if clear:
         n = db.clear_cache(kind)
@@ -1001,7 +1020,7 @@ def db_delete_forum(cfg: AppConfig, forum_name: str, yes: bool) -> None:
     if not yes:
         raise click.ClickException(f"未确认删除贴吧 {forum_name}；请加 --yes")
     counts = ScholarDatabase(cfg.db_path).delete_forum(forum_name)
-    if counts.get("snapshots", 0) == 0 and counts.get("activity_events", 0) == 0:
+    if not counts or sum(int(v) for v in counts.values()) == 0:
         raise click.ClickException(f"未找到贴吧归档: {forum_name}")
     console.print(f"[green]已删除[/green] {escape(str(forum_name))}：{counts}")
 
@@ -1016,7 +1035,7 @@ def db_vacuum(cfg: AppConfig) -> None:
 
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
-@click.option("--port", default=8000, show_default=True)
+@click.option("--port", default=8000, type=click.IntRange(1, 65535), show_default=True)
 @click.pass_obj
 def serve(cfg: AppConfig, host: str, port: int) -> None:
     """启动 FastAPI REST 服务（JSON API，交互文档在 /docs）。"""

@@ -80,6 +80,7 @@ FORUM_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
   </div>
   {% endif %}
 
+  {% if report.related_forums %}
   {% if chart_composition %}
   <h2>一、跨吧人员成分与 95% Wilson 置信区间</h2>
   <div class="chart"><img src="data:image/png;base64,{{ chart_composition }}" alt="Composition Chart" /></div>
@@ -107,6 +108,7 @@ FORUM_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
       {% endfor %}
     </tbody>
   </table>
+  {% endif %}
 
   {% if chart_levels %}
   <h2>二、群体等级分层与人口统计特征</h2>
@@ -324,7 +326,9 @@ def _md_code(value: Any) -> str:
 
 
 _MD_BLOCK_MARKER = re.compile(
-    r"^(?:#{1,6}\s|[-+*]\s|\d+[.)]\s|(?:[-*_]{3,}|={3,})\s*$)"
+    # Setext 下划线在 CommonMark 里 1 个字符即成立（"=" / "-"），带空格的
+    # "_ _ _" 也是合法水平线；两者都要拦，否则外部文本可注入标题/分割线。
+    r"^(?:#{1,6}\s|[-+*]\s|\d+[.)]\s|(?:={1,}|-{1,})\s*$|(?:[-*_][ \t]*){3,}\s*$)"
 )
 _MD_FENCE_OPEN = re.compile(r"[`~]{3,}")
 
@@ -349,7 +353,13 @@ def _md_block(value: Any) -> str:
             escaped = "".join("\\" + char for char in fence.group())
             lines.append(escaped + stripped[fence.end():])
         elif _MD_BLOCK_MARKER.match(stripped):
-            lines.append("\\" + stripped)
+            ordered = re.match(r"^(\d+)([.)]\s)", stripped)
+            if ordered:
+                # "\" + "1." 里的反斜杠-数字在 CommonMark 中不是转义，会渲染出
+                # 字面反斜杠；转义序号后的标点才能阻止有序列表解析。
+                lines.append(stripped[: ordered.start(2)] + "\\" + stripped[ordered.start(2):])
+            else:
+                lines.append("\\" + stripped)
         else:
             lines.append(line)
     return "  \n".join(lines)

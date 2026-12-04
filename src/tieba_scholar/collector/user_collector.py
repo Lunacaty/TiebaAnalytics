@@ -135,8 +135,12 @@ class UserCollector:
                 )
                 err = getattr(res, "err", None)
                 if err is not None:
+                    # 已拿到部分数据再遇软错误：直接返回会把截断结果写进 7 天
+                    # 长期缓存，必须中止采集（与 PC 回退分支的保护一致）。
+                    if pn > 1 or records:
+                        raise RuntimeError(f"关注吧第 {pn} 页返回软错误，中止以防截断: {err}")
                     err_text = str(err).lower()
-                    if any(k in err_text for k in ("privacy", "hidden", "隐藏", "权限", "不存在")):
+                    if any(k in err_text for k in ("privacy", "hidden", "隐藏", "隐私", "权限", "不存在")):
                         privacy_hidden = True
                     break
                 objs = (res.objs if hasattr(res, "objs") else list(res))
@@ -236,6 +240,8 @@ class UserCollector:
                     client.get_user_threads, id_arg, pn=pn, allow_soft_errors=True
                 )
                 if getattr(res, "err", None) is not None:
+                    if pn > 1 or threads:
+                        raise RuntimeError(f"用户主题第 {pn} 页返回软错误，中止以防截断: {getattr(res, 'err', None)}")
                     break
                 objs = (res.objs if hasattr(res, "objs") else list(res))
                 if not objs:
@@ -289,6 +295,8 @@ class UserCollector:
                     client.get_user_posts, id_arg, pn=pn, rn=rn, allow_soft_errors=True
                 )
                 if getattr(res, "err", None) is not None:
+                    if pn > 1 or posts:
+                        raise RuntimeError(f"用户回复第 {pn} 页返回软错误，中止以防截断: {getattr(res, 'err', None)}")
                     break
                 groups = (res.objs if hasattr(res, "objs") else list(res))
                 if not groups:
@@ -381,6 +389,8 @@ class UserCollector:
                         method, id_arg, pn=pn, allow_soft_errors=True
                     )
                     if getattr(res, "err", None) is not None:
+                        if pn > 1 or bucket:
+                            raise RuntimeError(f"{method_name} 第 {pn} 页返回软错误，中止以防截断: {getattr(res, 'err', None)}")
                         break
                     objs = (res.objs if hasattr(res, "objs") else list(res))
                     if not objs:

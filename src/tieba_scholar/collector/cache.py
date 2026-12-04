@@ -38,7 +38,7 @@ from .activity_history import (
     temporal_activity_weight,
 )
 from .forum_collector import ForumCollector
-from .gateway import TiebaGateway
+from .gateway import TiebaGateway, _PermanentUpstreamError
 from .history_collector import ForumHistoryDataset, ForumHistoryCollector
 from .user_collector import UserCollector
 
@@ -155,7 +155,9 @@ class CollectionService:
         return await asyncio.to_thread(fn, *args, **kwargs)
 
     def _mark_interrupted(self, run_key: str, exc: BaseException) -> None:
-        if isinstance(exc, (ValueError, TypeError)):
+        if isinstance(exc, (ValueError, TypeError, _PermanentUpstreamError)):
+            # 永久性上游错误（如“吧不存在”）重试也不会成功，不应残留
+            # running 断点阻断历史缓存回退。
             self.db.update_run(run_key, stage="failed", status="failed")
         elif isinstance(exc, asyncio.CancelledError):
             self.db.update_run(run_key, stage="cancelled", status="running")
@@ -391,6 +393,7 @@ class CollectionService:
         existing_cohorts: list[CohortData] = []
         saved_cursor: dict[str, Any] = {}
         bounds: list[tuple[int, int]] | None = None
+        retry_cohorts: set[int] = set()
         if run is not None and run.get("status") == "running" and not restart:
             try:
                 saved_cursor = json.loads(run.get("cursor_json") or "{}")
@@ -410,10 +413,17 @@ class CollectionService:
                     bounds = [(int(s), int(e)) for s, e in raw_bounds]
                 except (TypeError, ValueError):
                     bounds = None
+            raw_failed = saved_cursor.get("failed_cohorts")
+            if isinstance(raw_failed, list) and raw_failed:
+                try:
+                    retry_cohorts = {int(k) for k in raw_failed}
+                except (TypeError, ValueError):
+                    retry_cohorts = set()
         self.db.start_run(run_key, "member_history", {
             "forum": forum_name, "cohorts": cohorts, "sample": sample_per_cohort,
             "max_pages": max_pages, "follow_forum_pages": follow_forum_pages,
-        }, cursor={"done_cohorts": len(existing_cohorts), "bounds": bounds or []})
+        }, cursor={"done_cohorts": len(existing_cohorts), "bounds": bounds or [],
+                  "failed_cohorts": sorted(retry_cohorts)})
 
         collected: list[CohortData] = []
         current_bounds: list[tuple[int, int]] = list(bounds or [])
@@ -436,14 +446,29 @@ class CollectionService:
                     "bounds": [[s, e] for s, e in current_bounds],
                     "total": current_total,
                     "truncated": partial_truncated,
+                    "failed_cohorts": sorted(retry_cohorts),
                 },
             )
+
+        def _cohort_index(cohort: CohortData) -> int:
+            for i, (s, e) in enumerate(current_bounds):
+                if s == int(cohort.start_rank) and e == int(cohort.end_rank):
+                    return i
+            return -1
 
         def _on_cohort(cohort: CohortData, failed: int = 0) -> None:
             nonlocal partial_truncated
             collected.append(cohort)
             if failed > 0 or (cohort.sampled == 0 and cohort.member_count > 0):
                 partial_truncated = True
+            # 按批次记录失败标记：成员抓取失败（failed > 0）的批次续采时重跑，
+            # 成功后清除；成员列表缩水（sampled == 0）属正常截断，不重跑。
+            idx = _cohort_index(cohort)
+            if idx >= 0:
+                if failed > 0:
+                    retry_cohorts.add(idx)
+                else:
+                    retry_cohorts.discard(idx)
             partial_ds = ForumHistoryDataset(
                 forum_name=forum_name, total_pages=0, total_members_listed=0,
                 truncated=partial_truncated, max_pages=max_pages,
@@ -460,6 +485,7 @@ class CollectionService:
                     "bounds": [[s, e] for s, e in current_bounds],
                     "total": current_total,
                     "truncated": partial_truncated,
+                    "failed_cohorts": sorted(retry_cohorts),
                 },
             )
             self.db.save_profiles_and_follows_batch(
@@ -475,6 +501,7 @@ class CollectionService:
                 follow_forum_pages=follow_forum_pages,
                 resume_from=len(existing_cohorts),
                 existing_cohorts=existing_cohorts,
+                retry_cohorts=retry_cohorts,
                 bounds=bounds,
                 on_bounds=_on_bounds,
                 on_cohort=_on_cohort,

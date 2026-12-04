@@ -61,22 +61,29 @@ def _require_string_list(obj: dict[str, Any], key: str, *, required: bool = Fals
         raise ValueError(f"{key} 必须是字符串列表")
 
 
-def _require_clusters(obj: dict[str, Any], key: str, fields: tuple[str, ...]) -> None:
-    """Validate that each cluster object carries its required fields with the right types."""
+def _require_clusters(
+    obj: dict[str, Any], key: str, str_fields: tuple[str, ...], list_fields: tuple[str, ...]
+) -> None:
+    """Validate that each cluster object carries its required fields with the right types.
+
+    字段类型按 schema 严格区分：字符串字段收到 list（或列表字段收到 str）都会
+    穿透到渲染层（join 逐字拆字），必须在这里拦下并触发 llm_fallback。
+    """
     clusters = obj.get(key)
     if not isinstance(clusters, list) or not all(isinstance(item, dict) for item in clusters):
         raise ValueError(f"{key} 必须是对象列表")
     for item in clusters:
-        for name in fields:
+        for name in (*str_fields, *list_fields):
             if name not in item:
                 raise ValueError(f"{key} 的元素缺少字段 {name}")
-        for name in fields:
+        for name in str_fields:
             value = item[name]
-            if isinstance(value, list):
-                if not all(isinstance(entry, str) for entry in value):
-                    raise ValueError(f"{key}.{name} 必须是字符串列表")
-            elif not isinstance(value, str):
-                raise ValueError(f"{key}.{name} 必须是字符串")
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{key}.{name} 必须是非空字符串")
+        for name in list_fields:
+            value = item[name]
+            if not isinstance(value, list) or not all(isinstance(entry, str) for entry in value):
+                raise ValueError(f"{key}.{name} 必须是字符串列表")
 
 
 def _validate_user_result(result: dict[str, Any]) -> None:
@@ -92,7 +99,10 @@ def _validate_user_result(result: dict[str, Any]) -> None:
     _require_text(discourse, "tone_profile")
     _require_text(discourse, "interaction_pattern")
     _require_clusters(
-        result, "interest_clusters", ("cluster", "evidence_forums", "intensity", "interpretation")
+        result,
+        "interest_clusters",
+        ("cluster", "intensity", "interpretation"),
+        ("evidence_forums",),
     )
     _require_string_list(result, "methodological_limitations", required=True)
     _require_string_list(discourse, "evidence_quotes")
@@ -114,7 +124,10 @@ def _validate_forum_result(result: dict[str, Any]) -> None:
     _require_text(result, "structural_diversity_assessment")
     _require_text(result, "stratification_and_geography")
     _require_clusters(
-        result, "subculture_clusters", ("cluster_name", "representative_forums", "statistical_basis")
+        result,
+        "subculture_clusters",
+        ("cluster_name", "statistical_basis"),
+        ("representative_forums",),
     )
     _require_string_list(result, "methodological_caveats", required=True)
     _require_string_list(result, "research_hypotheses")
@@ -258,9 +271,10 @@ class AIProfiler:
             if report.burstiness > 0.3
             else ("近似随机泊松分布" if report.burstiness > -0.2 else "高度规律周期型")
         )
-        quotes = [p.text[:80] for p in dataset.posts[:3] if p.text.strip()]
+        # 先过滤非空再取前 3 条：最近 3 条为纯图帖时不应丢弃后续有效发言。
+        quotes = [p.text[:80] for p in dataset.posts if p.text.strip()][:3]
         if not quotes:
-            quotes = [t.title[:80] for t in dataset.threads[:3] if t.title.strip()]
+            quotes = [t.title[:80] for t in dataset.threads if t.title.strip()][:3]
 
         limitations = []
         if dataset.profile.follow_forums_hidden:

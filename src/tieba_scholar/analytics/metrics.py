@@ -38,6 +38,9 @@ def shannon_entropy(counts: Sequence[float], base: float = 2.0) -> float:
     arr = np.asarray([c for c in _finite(counts) if c > 0], dtype=float)
     if arr.size == 0:
         return 0.0
+    # 先按 max 归一化再求和：极大有限值（如 1e308）直接求和会上溢为 inf，
+    # 概率归一化对整体缩放不变，结果语义不受影响。
+    arr = arr / arr.max()
     probs = arr / arr.sum()
     return float(max(0.0, float(-np.sum(probs * (np.log(probs) / math.log(base))))))
 
@@ -69,6 +72,9 @@ def herfindahl_index(counts: Sequence[float]) -> float:
     arr = np.asarray([c for c in _finite(counts) if c > 0], dtype=float)
     if arr.size == 0:
         return 0.0
+    # 先按 max 归一化再求和：极大有限值直接求和会上溢为 inf；
+    # HHI 对整体缩放不变，结果语义不受影响。
+    arr = arr / arr.max()
     shares = arr / arr.sum()
     return float(np.sum(shares * shares))
 
@@ -78,6 +84,9 @@ def gini_coefficient(values: Sequence[float]) -> float:
     arr = np.asarray([v for v in _finite(values) if v >= 0], dtype=float)
     if arr.size == 0 or np.all(arr == 0):
         return 0.0
+    # 先按 max 归一化再求和：极大有限值直接求和会上溢为 inf/nan；
+    # Gini 对整体缩放不变，结果语义不受影响。
+    arr = arr / arr.max()
     arr.sort()
     n = arr.size
     idx = np.arange(1, n + 1, dtype=float)

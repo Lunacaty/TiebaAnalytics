@@ -648,6 +648,12 @@ def centrifugality(
     n = len(table.forums)
     if n == 0:
         return [], 0.0
+    k_f = float(k)
+    if not math.isfinite(k_f) or k_f < 0:
+        raise ValueError("centrifugality_k 必须是非负有限数值")
+    # 极大有限 k（如 1.7e308）会令 median + k * scale 溢出为 inf；距离有界，
+    # 钳制到远超任何合理 sigma 倍数的上限即可保证阈值有限。
+    k_f = min(k_f, 1e6)
     allowed = {"hellinger", "jsd", "aitchison", "cosine"}
     if metric not in allowed:
         raise ValueError(f"unsupported distance metric: {metric!r}")
@@ -677,9 +683,12 @@ def centrifugality(
     mad = float(np.median(np.abs(active_dists - median)))
     scale = 1.4826 * mad
     if scale <= 1e-12:
-        scale = float(np.std(active_dists)) or 1.0
+        # 等距分布（如对称矩阵）的 std 只有 ~1e-16 的浮点噪声，同样视为零：
+        # 否则噪声被放大成虚假极端 z-score，误报离群点。
+        std = float(np.std(active_dists))
+        scale = std if std > 1e-12 else 1.0
     scores = (dists - median) / scale
-    threshold = median + max(0.0, float(k)) * scale
+    threshold = median + k_f * scale
     rows = [
         CentrifugalityRow(
             forum=table.forums[i],

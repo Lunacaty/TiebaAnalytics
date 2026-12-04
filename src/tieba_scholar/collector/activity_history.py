@@ -556,7 +556,9 @@ class ForumActivityHistoryCollector:
                 counted += 1
                 pt = int(getattr(post, "create_time", 0) or 0)
                 idx = self._period_index(periods, pt)
-                if idx is not None:
+                # 倒序抓楼层时第 1 页内嵌的 1 楼（楼主发帖）已在主题扫描阶段按
+                # kind="thread" 记录；去重键含 kind，这里再记一次会让楼主权重翻倍。
+                if idx is not None and int(getattr(post, "floor", 0) or 0) != 1:
                     self._record(stores[idx], events, getattr(post, "user", None), pt, "post")
                 for comment in getattr(post, "comments", []) or []:
                     ct = int(getattr(comment, "create_time", 0) or 0)
@@ -707,7 +709,23 @@ class ForumActivityHistoryCollector:
         last_page = min(total_page, max_pages)
         pn = max(start_page, int(cursor.get("last_page_done", 0) or 0) + 1)
         done_threads = int(cursor.get("done_threads", 0) or 0)
-        while pn <= last_page:
+
+        def _page_cursor(page_no: int) -> dict[str, Any]:
+            return {
+                "last_page_done": page_no,
+                "done_threads": done_threads,
+                "start_page": start_page,
+                "total_page": total_page,
+                "reply_failures": reply_failures,
+                "reply_truncated_any": reply_truncated_any,
+                "sample_failures": sample_failures,
+                "scan_truncated": truncated,
+                "stopped_by_time": stopped_by_time,
+            }
+
+        # 断点续采时 stopped_by_time / truncated 已从游标恢复，直接终止扫描，
+        # 避免重扫主题页（新帖翻页漂移会引发重复采集甚至误置 truncated）。
+        while pn <= last_page and not stopped_by_time and not truncated:
             page_events_start = len(events)
             res = await self.gateway.call(client.get_threads, forum_name, pn=pn, rn=rn, sort=thread_sort)
             if has_page_error(res):
@@ -718,6 +736,9 @@ class ForumActivityHistoryCollector:
             threads = list(getattr(res, "objs", []) or [])
             if not threads:
                 stopped_by_time = True
+                # 提前 break 会跳过循环尾部的 on_page 回调，终止标志必须就地持久化。
+                if on_page is not None:
+                    on_page(events[page_events_start:], _page_cursor(pn))
                 break
             stamps = self._valid_stamps(threads)
             if not stamps:
@@ -725,6 +746,8 @@ class ForumActivityHistoryCollector:
                 continue
             if max(stamps) < min_start:
                 stopped_by_time = True
+                if on_page is not None:
+                    on_page(events[page_events_start:], _page_cursor(pn))
                 break
             for thread in threads:
                 if getattr(thread, "is_top", False):
@@ -760,20 +783,7 @@ class ForumActivityHistoryCollector:
                 if progress_cb is not None:
                     progress_cb(done_threads, max_threads)
             if on_page is not None:
-                on_page(
-                    events[page_events_start:],
-                    {
-                        "last_page_done": pn,
-                        "done_threads": done_threads,
-                        "start_page": start_page,
-                        "total_page": total_page,
-                        "reply_failures": reply_failures,
-                        "reply_truncated_any": reply_truncated_any,
-                        "sample_failures": sample_failures,
-                        "scan_truncated": truncated,
-                        "stopped_by_time": stopped_by_time,
-                    },
-                )
+                on_page(events[page_events_start:], _page_cursor(pn))
             if truncated:
                 break
             pn += 1
@@ -805,6 +815,10 @@ class ForumActivityHistoryCollector:
         total_users = sum(len(s) for s in stores)
         built = 0
         remap: dict[str, UserProfile] = {}
+        # 跨周期活跃的同一用户会多次进入 _build：按 ident 缓存已解析的
+        # (profile, follows, hidden)，避免后一周期 resolve_profile 瞬态失败
+        # 时样本退回弱键（users 表出现重复行、权重查询落空）。
+        resolved_cache: dict[str, tuple[UserProfile, list[Any], bool]] = {}
 
         async def _build(entry: dict[str, Any], weight: float) -> ForumMemberSample | None:
             nonlocal built, sample_failures
@@ -815,12 +829,22 @@ class ForumActivityHistoryCollector:
                 user_name=entry["user_name"],
                 nick_name=entry["user_name"],
             )
-            try:
-                enriched = await self.user_collector.resolve_profile(ident)
-                if enriched.portrait or enriched.user_id:
-                    profile = enriched
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("activity history profile resolve failed for %s: %s", ident, exc)
+            cache_hit = resolved_cache.get(str(ident))
+            if cache_hit is not None:
+                profile, follows, hidden = cache_hit
+            else:
+                try:
+                    enriched = await self.user_collector.resolve_profile(ident)
+                    if enriched.portrait or enriched.user_id:
+                        # A partial enrichment may come back without a portrait;
+                        # replacing the profile wholesale then downgraded the
+                        # canonical key and detached the sample from its user row.
+                        for name in ("portrait", "user_id", "user_name", "nick_name"):
+                            if not getattr(enriched, name) and getattr(profile, name):
+                                setattr(enriched, name, getattr(profile, name))
+                        profile = enriched
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("activity history profile resolve failed for %s: %s", ident, exc)
             # Keep archived event keys aligned with the profile's canonical key
             # (portrait may have been filled in during resolve).
             canonical = profile.canonical_key
@@ -840,20 +864,22 @@ class ForumActivityHistoryCollector:
                     continue
                 remap.setdefault(stale, profile)
                 self._alias_upgrades[stale] = canonical
-            try:
-                follows, hidden = await self.user_collector.fetch_follow_forums(
-                    profile.canonical_key,
-                    profile.user_id or profile.portrait or ident,
-                    max_pages=follow_forum_pages,
-                )
-                profile.follow_forums_fetched = True
-            except Exception as exc:  # noqa: BLE001
-                # A transient failure must not be stored as "public, follows 0".
-                logger.warning("activity history follow fetch failed for %s: %s", ident, exc)
-                sample_failures += 1
-                built += 1
-                return None
-            profile.follow_forums_hidden = hidden
+            if cache_hit is None:
+                try:
+                    follows, hidden = await self.user_collector.fetch_follow_forums(
+                        profile.canonical_key,
+                        profile.user_id or profile.portrait or ident,
+                        max_pages=follow_forum_pages,
+                    )
+                    profile.follow_forums_fetched = True
+                except Exception as exc:  # noqa: BLE001
+                    # A transient failure must not be stored as "public, follows 0".
+                    logger.warning("activity history follow fetch failed for %s: %s", ident, exc)
+                    sample_failures += 1
+                    built += 1
+                    return None
+                profile.follow_forums_hidden = hidden
+                resolved_cache[str(ident)] = (profile, follows, hidden)
             built += 1
             return ForumMemberSample(
                 profile=profile,
@@ -1014,7 +1040,9 @@ class ForumActivityHistoryCollector:
             if i < len(unified_ts):
                 cohort.member_count = len(unified_ts[i])
             for sample in cohort.samples:
-                key = sample.profile.canonical_key
+                # 样本键先走别名解析：跨周期活跃用户的弱键样本（后一周期解析
+                # 失败）也能命中已重映射到强键的事件时间戳。
+                key = self._resolve_identity(sample.profile.canonical_key) or sample.profile.canonical_key
                 sample.weight = temporal_activity_weight(
                     unified_ts[i].get(key, []) if i < len(unified_ts) else [],
                     activity_window_hours,

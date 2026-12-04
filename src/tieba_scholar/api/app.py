@@ -112,7 +112,7 @@ class FamilyAnalyzeRequest(BaseModel):
     dims: int = Field(0, ge=0, description="非降维维度数，0=自动 2×吧数")
     min_share: float = Field(0.02, ge=0.0, le=1.0, description="稀有成分剔除阈值")
     min_count: int = Field(0, ge=0)
-    centrifugality_k: float = Field(3.0, ge=0.0, description="离心度阈值 k")
+    centrifugality_k: float = Field(3.0, ge=0.0, le=1000.0, description="离心度阈值 k")
     refresh: bool = False
     restart: bool = False
     max_age_hours: int = Field(168, ge=0)
@@ -270,13 +270,18 @@ class _CollectionRuntime:
                         )
                     except Exception:  # noqa: BLE001 - shutdown must not raise
                         logger.warning("failed to close collection gateway", exc_info=True)
-                loop.call_soon_threadsafe(loop.stop)
-                # Join off the event loop so a slow close never blocks /health.
-                await asyncio.to_thread(thread.join, 5.0)
-            if thread is None or not thread.is_alive():
-                loop.close()
-        except RuntimeError:  # pragma: no cover - loop already torn down
-            logger.debug("collection loop already closed", exc_info=True)
+        finally:
+            # Python 3.11+ 的 CancelledError 继承自 BaseException：停机取消时
+            # 也必须停循环、等线程退出并关闭循环，否则永久泄漏后台线程。
+            try:
+                if thread is not None and thread.is_alive():
+                    loop.call_soon_threadsafe(loop.stop)
+                    # Join off the event loop so a slow close never blocks /health.
+                    await asyncio.to_thread(thread.join, 5.0)
+                if thread is None or not thread.is_alive():
+                    loop.close()
+            except RuntimeError:  # pragma: no cover - loop already torn down
+                logger.debug("collection loop already closed", exc_info=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -341,8 +346,22 @@ def create_app(
                 # outside without detaching let a concurrent request reuse the
                 # runtime that was already being torn down.
                 stale, lazy["runtime"] = lazy["runtime"], None
-                lazy["runtime"] = await _open_runtime()
+                try:
+                    lazy["runtime"] = await _open_runtime()
+                except BaseException:
+                    lazy["loop"] = None
+                    # 重建失败时生成器不会再执行锁外代码：必须在抛出前回收旧
+                    # runtime，否则后台线程与网关会话永久泄漏。
+                    if stale is not None:
+                        try:
+                            await stale.aclose()
+                        except Exception:  # noqa: BLE001 - shutdown must not raise
+                            logger.warning("failed to close stale collection runtime", exc_info=True)
+                    raise
                 lazy["loop"] = loop
+                # 每个 runtime 实例的引用计数独立：跨循环重建时旧循环残留的
+                # 正计数会让新 runtime 永远无法归零关闭。
+                lazy["users"] = 0
             lazy["users"] += 1
             runtime = lazy["runtime"]
         if stale is not None:
@@ -352,13 +371,16 @@ def create_app(
         finally:
             to_close: _CollectionRuntime | None = None
             async with lazy_lock:
-                lazy["users"] -= 1
-                if lazy["users"] <= 0:
-                    lazy["users"] = 0
-                    # Take the runtime out of the shared slot while the lock is
-                    # still held: a request that starts right after this point
-                    # opens a fresh runtime instead of reusing this one.
-                    to_close, lazy["runtime"] = lazy["runtime"], None
+                # 仅当共享槽位仍是本请求使用的 runtime 时才递减与关闭：旧循环
+                # 请求退出时不得误减新 runtime 的计数、更不能提前关闭活跃实例。
+                if lazy["runtime"] is runtime:
+                    lazy["users"] -= 1
+                    if lazy["users"] <= 0:
+                        lazy["users"] = 0
+                        # Take the runtime out of the shared slot while the lock is
+                        # still held: a request that starts right after this point
+                        # opens a fresh runtime instead of reusing this one.
+                        to_close, lazy["runtime"] = lazy["runtime"], None
             if to_close is not None:
                 await to_close.aclose()
 
@@ -394,7 +416,12 @@ def create_app(
             if scheme.lower() != "bearer" or not secrets.compare_digest(
                 credential.strip().encode("utf-8"), cfg.api_token.encode("utf-8")
             ):
-                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized"},
+                    # RFC 7235 §3.1：401 响应必须携带 WWW-Authenticate。
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
             return await call_next(request)
 
     # ------------------------------------------------------------------ #
@@ -774,6 +801,9 @@ def create_app(
             report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in snapshot_id)
         safe = safe.replace("..", "_").strip("._") or "snapshot"
+        # Content-Disposition 只展示截断后的名字：超长 snapshot_id 拼出的
+        # 临时文件名会超过 Linux NAME_MAX（255 字节）直接 500。
+        safe = safe[:80]
         ascii_name = "".join(
             ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "_" for ch in safe
         ) or "snapshot"
@@ -791,7 +821,7 @@ def create_app(
                     path = await asyncio.to_thread(
                         db.export_snapshot_csv,
                         snapshot_id,
-                        tmpdir / f"{safe}_edges.csv",
+                        tmpdir / "edges.csv",
                         base_dir=tmpdir,
                     )
                 except KeyError as exc:
@@ -807,7 +837,7 @@ def create_app(
                 )
             if format == "gexf":
                 path = await asyncio.to_thread(
-                    export_cooccurrence_gexf, report, tmpdir / f"network_{safe}.gexf"
+                    export_cooccurrence_gexf, report, tmpdir / "network.gexf"
                 )
                 content = await asyncio.to_thread(path.read_bytes)
                 return Response(
@@ -815,7 +845,10 @@ def create_app(
                     media_type="application/gexf+xml",
                     headers={"Content-Disposition": _disp(".gexf")},
                 )
-            payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+            # json.dumps 对大报告是纯 CPU 同步操作，移出事件循环避免阻塞并发请求。
+            payload = await asyncio.to_thread(
+                json.dumps, report.to_dict(), ensure_ascii=False, indent=2
+            )
             return Response(
                 payload.encode("utf-8"),
                 media_type="application/json",

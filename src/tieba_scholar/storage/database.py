@@ -446,6 +446,23 @@ class ScholarDatabase:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column" not in str(exc).lower():
                             raise
+            # activity_coverage_ranges 与 activity_coverage 同期演进，旧库同样需要补列，
+            # 否则 set_activity_coverage 首次写入即抛 "no column named weight_window"。
+            range_columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_coverage_ranges)").fetchall()}
+            for column, ddl in (
+                ("max_users", "ALTER TABLE activity_coverage_ranges ADD COLUMN max_users INTEGER DEFAULT 0"),
+                ("with_comments", "ALTER TABLE activity_coverage_ranges ADD COLUMN with_comments INTEGER DEFAULT 0"),
+                ("comment_limit", "ALTER TABLE activity_coverage_ranges ADD COLUMN comment_limit INTEGER DEFAULT 0"),
+                ("max_reply_pages", "ALTER TABLE activity_coverage_ranges ADD COLUMN max_reply_pages INTEGER DEFAULT 0"),
+                ("follow_forum_pages", "ALTER TABLE activity_coverage_ranges ADD COLUMN follow_forum_pages INTEGER DEFAULT 0"),
+                ("weight_window", "ALTER TABLE activity_coverage_ranges ADD COLUMN weight_window REAL DEFAULT 0"),
+            ):
+                if column not in range_columns:
+                    try:
+                        conn.execute(ddl)
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
             snap_cols = {row["name"] for row in conn.execute("PRAGMA table_info(forum_snapshots)").fetchall()}
             if "scoped_follows" not in snap_cols:
                 try:
@@ -639,6 +656,9 @@ class ScholarDatabase:
 
     def upsert_user(self, profile: UserProfile) -> None:
         with self._connect() as conn:
+            # 先读后写（_upsert_user_cur 内含 SELECT + 合并），锁库串行化，
+            # 避免并发写同一旧身份键时的 TOCTOU 竞态。
+            conn.execute("BEGIN IMMEDIATE")
             self._upsert_user_cur(conn, profile)
             self._fts_refresh_user(conn, profile.canonical_key)
 
@@ -695,7 +715,7 @@ class ScholarDatabase:
                 overrides[name] = int(row[name])
         if row["is_vip"] and not p.is_vip:
             overrides["is_vip"] = True
-        if row["follow_forums_hidden"] and not p.follow_forums_hidden:
+        if row["follow_forums_hidden"] and not p.follow_forums_hidden and not getattr(p, "follow_forums_fetched", False):
             overrides["follow_forums_hidden"] = True
         if row["fetched_at"] and row["fetched_at"] > (p.fetched_at or ""):
             overrides["fetched_at"] = row["fetched_at"]
@@ -708,9 +728,29 @@ class ScholarDatabase:
 
         ``UPDATE OR IGNORE`` keeps a row that already exists under the target key
         (a duplicate); the follow-up DELETE clears exactly those stragglers before
-        the parent row is removed, so the CASCADE never orphans anything.
+        the parent row is removed, so the CASCADE never orphans anything. FTS
+        rows are keyed by rowid, so every FTS-indexed base row is de-indexed
+        before it is deleted or re-keyed; the historical AI analyses and
+        collection caches follow the identity upgrade as well.
         """
         for old in legacy_keys:
+            if self._fts_enabled:
+                for table, fts_table in (
+                    ("users", "users_fts"),
+                    ("user_threads", "user_threads_fts"),
+                    ("user_posts", "user_posts_fts"),
+                ):
+                    ids = [
+                        r["rowid"]
+                        for r in conn.execute(
+                            f"SELECT rowid FROM {table} WHERE user_key = ?", (old,)
+                        ).fetchall()
+                    ]
+                    if ids:
+                        placeholders = ",".join("?" * len(ids))
+                        conn.execute(
+                            f"DELETE FROM {fts_table} WHERE rowid IN ({placeholders})", ids
+                        )
             for table in self._USER_KEY_TABLES:
                 conn.execute(
                     f"UPDATE OR IGNORE {table} SET user_key = ? WHERE user_key = ?", (key, old)
@@ -718,6 +758,16 @@ class ScholarDatabase:
             for table in self._USER_KEY_TABLES:
                 conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (old,))
             conn.execute("DELETE FROM users WHERE user_key = ?", (old,))
+            # 旧键的历史画像与采集缓存一并迁移，否则身份升级后历史 AI 画像失联，
+            # delete_user(new_key) 也会遗留孤儿记录。
+            conn.execute(
+                "UPDATE ai_analyses SET target_key = ? WHERE target_type = 'user' AND target_key = ?",
+                (key, old),
+            )
+            conn.execute(
+                "UPDATE collection_cache SET ref_id = ? WHERE kind = 'user' AND ref_id = ?",
+                (key, old),
+            )
 
     def _upsert_user_cur(self, conn: sqlite3.Connection, p: UserProfile) -> None:
         # A user first stored without a portrait lands under "uid:<id>"; once the
@@ -970,6 +1020,7 @@ class ScholarDatabase:
 
     def save_user_dataset(self, dataset: UserDataset) -> None:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             self._upsert_user_cur(conn, dataset.profile)
             ukey = dataset.profile.canonical_key
             self._fts_refresh_user(conn, ukey)
@@ -990,11 +1041,26 @@ class ScholarDatabase:
             for th in dataset.threads:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO user_threads (
+                    INSERT INTO user_threads (
                         user_key, tid, pid, fid, fname, title, text,
                         view_num, reply_num, share_num, agree, disagree,
                         image_count, emoji_count, at_count, create_time
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_key, tid) DO UPDATE SET
+                        pid = excluded.pid,
+                        fid = excluded.fid,
+                        fname = excluded.fname,
+                        title = excluded.title,
+                        text = excluded.text,
+                        view_num = excluded.view_num,
+                        reply_num = excluded.reply_num,
+                        share_num = excluded.share_num,
+                        agree = excluded.agree,
+                        disagree = excluded.disagree,
+                        image_count = excluded.image_count,
+                        emoji_count = excluded.emoji_count,
+                        at_count = excluded.at_count,
+                        create_time = excluded.create_time
                     """,
                     (
                         ukey,
@@ -1018,10 +1084,20 @@ class ScholarDatabase:
             for post in dataset.posts:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO user_posts (
+                    INSERT INTO user_posts (
                         user_key, pid, tid, fid, fname, thread_title, text,
                         is_comment, image_count, at_count, create_time
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_key, pid) DO UPDATE SET
+                        tid = excluded.tid,
+                        fid = excluded.fid,
+                        fname = excluded.fname,
+                        thread_title = excluded.thread_title,
+                        text = excluded.text,
+                        is_comment = excluded.is_comment,
+                        image_count = excluded.image_count,
+                        at_count = excluded.at_count,
+                        create_time = excluded.create_time
                     """,
                     (
                         ukey,
@@ -1310,6 +1386,7 @@ class ScholarDatabase:
         self, profile: UserProfile, followed_forums: list[FollowForumRecord]
     ) -> None:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             self._upsert_user_cur(conn, profile)
             ukey = profile.canonical_key
             self._fts_refresh_user(conn, ukey)
@@ -2002,9 +2079,9 @@ class ScholarDatabase:
                 LIMIT :limit OFFSET :offset
                 """,
                 {
-                    "forum": forum,
-                    "like": self._like(forum),
-                    "strategy": strategy,
+                    "forum": str(forum or ""),
+                    "like": self._like(str(forum or "")),
+                    "strategy": str(strategy or ""),
                     "limit": int(limit),
                     "offset": int(offset),
                 },
@@ -2016,7 +2093,7 @@ class ScholarDatabase:
             row = conn.execute(
                 "SELECT COUNT(*) FROM forum_snapshots "
                 "WHERE (:forum = '' OR forum_name LIKE :like ESCAPE '!') AND (:strategy = '' OR sampling_strategy = :strategy)",
-                {"forum": forum, "like": self._like(forum), "strategy": strategy},
+                {"forum": str(forum or ""), "like": self._like(str(forum or "")), "strategy": str(strategy or "")},
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
@@ -2121,6 +2198,8 @@ class ScholarDatabase:
             return [dict(r) for r in rows]
 
     def list_cache_entries(self, kind: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        limit_i, _ = self._page(limit, 0)
+        kind_norm = str(kind or "")
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -2130,7 +2209,7 @@ class ScholarDatabase:
                 WHERE (:kind = '' OR kind = :kind)
                 ORDER BY fetched_at DESC, cache_key ASC LIMIT :limit
                 """,
-                {"kind": kind, "limit": max(0, min(int(limit), 10000))},
+                {"kind": kind_norm, "limit": limit_i},
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -2159,6 +2238,11 @@ class ScholarDatabase:
                     now = utc_now_iso()
                     conn.execute(
                         "DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,)
+                    )
+                    # member_history 的分期数据缓存在 partial:{run_key} 下，重启时
+                    # 一并清除，否则续采可能恢复旧任务的过期分期数据。
+                    conn.execute(
+                        "DELETE FROM collection_cache WHERE cache_key = ?", (f"partial:{run_key}",)
                     )
                     conn.execute(
                         "UPDATE collection_runs SET kind = ?, params_json = ?, stage = 'running', "
@@ -2475,6 +2559,15 @@ class ScholarDatabase:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA query_only = ON")
+            # FTS5 虚表在新连接上首次访问时，xConnect 会触发一次对 sqlite_master
+            # 的 SQLITE_UPDATE；authorizer 会拒绝它，导致所有 FTS5 查询直接失败。
+            # 在注册 authorizer 之前预热三张虚表，让 xConnect 先行完成。
+            for fts_table in _FTS_COLUMNS:
+                try:
+                    conn.execute(f"SELECT 1 FROM {fts_table} LIMIT 0")
+                except sqlite3.Error:
+                    # FTS5 扩展不可用或虚表尚未创建：与主连接的 _fts_enabled 语义一致。
+                    pass
             # 语句级正则只是第一道闸；authorizer 在编译期逐条裁决，任何
             # 非白名单 PRAGMA / pragma_ 表值函数都会被拒（SQLITE_DENY）。
             conn.set_authorizer(_readonly_authorizer)

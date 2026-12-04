@@ -201,6 +201,7 @@ class ForumHistoryCollector:
         follow_forum_pages: int = 5,
         resume_from: int = 0,
         existing_cohorts: list[CohortData] | None = None,
+        retry_cohorts: frozenset[int] | set[int] | None = None,
         bounds: list[tuple[int, int]] | None = None,
         on_bounds: Callable[[list[tuple[int, int]], int, int], None] | None = None,
         on_cohort: Callable[[CohortData, int], None] | None = None,
@@ -259,10 +260,11 @@ class ForumHistoryCollector:
         if on_bounds is not None:
             on_bounds(bounds, total_listed, failed)
 
+        retry_set = set(retry_cohorts or ())
         total_tasks = sum(
             min(per_cohort, max(0, min(end, len(ordered)) - start))
             for k, (start, end) in enumerate(bounds)
-            if k >= resume_from
+            if k >= resume_from or k in retry_set
         )
         done = 0
 
@@ -279,6 +281,12 @@ class ForumHistoryCollector:
             try:
                 enriched = await self.user_collector.resolve_profile(ident)
                 if enriched.portrait or enriched.user_id:
+                    # A partial enrichment may come back without a portrait;
+                    # replacing the profile wholesale then downgraded the
+                    # canonical key and detached the sample from its user row.
+                    for name in ("portrait", "user_id", "user_name", "nick_name"):
+                        if not getattr(enriched, name) and getattr(profile, name):
+                            setattr(enriched, name, getattr(profile, name))
                     profile = enriched
             except Exception as exc:  # noqa: BLE001
                 logger.debug("history profile resolve failed for %s: %s", ident, exc)
@@ -312,7 +320,7 @@ class ForumHistoryCollector:
         # interruption cannot lose all cohorts (previous code buffered every
         # cohort until the entire run finished).
         for k, (start, end) in enumerate(bounds):
-            if k < resume_from:
+            if k < resume_from and k not in retry_set:
                 continue
             chunk = ordered[start:min(end, len(ordered))]
             label = f"第{k + 1}批"
@@ -329,7 +337,11 @@ class ForumHistoryCollector:
                     label=label, member_count=end - start, samples=[],
                     start_rank=start, end_rank=end, sampled=0,
                 )
-                dataset.cohorts.append(cohort)
+                if k in retry_set and k < len(dataset.cohorts):
+                    # 断点续采重跑的批次：原位替换旧数据，保持批次顺序稳定。
+                    dataset.cohorts[k] = cohort
+                else:
+                    dataset.cohorts.append(cohort)
                 if on_cohort is not None:
                     on_cohort(cohort, 0)
                 continue
@@ -351,7 +363,11 @@ class ForumHistoryCollector:
                 end_rank=end,
                 sampled=len(samples),
             )
-            dataset.cohorts.append(cohort)
+            if k in retry_set and k < len(dataset.cohorts):
+                # 断点续采重跑的失败批次：原位替换旧数据，保持批次顺序稳定。
+                dataset.cohorts[k] = cohort
+            else:
+                dataset.cohorts.append(cohort)
             if on_cohort is not None:
                 on_cohort(cohort, len(chosen) - len(samples))
 

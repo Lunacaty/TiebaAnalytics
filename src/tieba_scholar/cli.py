@@ -137,7 +137,11 @@ def _print_forum_table(report: Any, top_n: int = 15) -> None:
 @click.pass_context
 def main(ctx: click.Context, db: str | None) -> None:
     """TiebaScholar: 基于 aiotieba 的贴吧数据分析与 AI 画像工具。"""
-    cfg = AppConfig.from_env()
+    try:
+        cfg = AppConfig.from_env()
+    except ValueError as exc:
+        # 非法环境变量（如未知 LLM_PROVIDER）不应向用户倾倒原始 traceback。
+        raise click.ClickException(f"配置加载失败: {exc}") from exc
     if db:
         cfg.db_path = Path(db)
     ctx.obj = cfg
@@ -200,7 +204,7 @@ def forum(
         md_path = generate_forum_markdown_report(report, target_dir / f"forum_{safe_sid}.md", ai_res)
         gexf_path = export_cooccurrence_gexf(report, target_dir / f"network_{safe_sid}.gexf")
         console.print(f"[green]快照已保存:[/green] {escape(str(meta.snapshot_id))}")
-        console.print(f"[green]报告输出:[/green] {html_path} | {md_path} | {gexf_path}")
+        console.print(f"[green]报告输出:[/green] {escape(str(html_path))} | {escape(str(md_path))} | {escape(str(gexf_path))}")
 
     _run_async(_run)
 
@@ -289,7 +293,7 @@ def user(
         console.print(f"[bold cyan]用户:[/bold cyan] {escape(str(dataset.profile.display_name))} | 关注吧: {report.followed_forum_count} | 主题帖: {report.total_collected_threads} | 回复: {report.total_collected_posts}")
         if ai_res:
             console.print(f"[bold magenta]AI 摘要:[/bold magenta] {escape(str(ai_res.get('executive_summary', '')))}")
-        console.print(f"[green]报告输出:[/green] {html_path} | {md_path}")
+        console.print(f"[green]报告输出:[/green] {escape(str(html_path))} | {escape(str(md_path))}")
 
     _run_async(_run)
 
@@ -349,9 +353,9 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
     safe_sid = _safe_name(str(snapshot_id), "snapshot")
     csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{safe_sid}_edges.csv")
     json_path = target_dir / f"{safe_sid}_stats.json"
-    json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     gexf_path = export_cooccurrence_gexf(report, target_dir / f"{safe_sid}_network.gexf")
-    console.print(f"[green]已导出:[/green] {csv_path} | {json_path} | {gexf_path}")
+    console.print(f"[green]已导出:[/green] {escape(str(csv_path))} | {escape(str(json_path))} | {escape(str(gexf_path))}")
 
 
 @main.command()
@@ -569,8 +573,8 @@ def family(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"family_{_safe_name(center_forum, 'family')}.json"
-        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        console.print(f"[green]结果已保存:[/green] {json_path}")
+        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        console.print(f"[green]结果已保存:[/green] {escape(str(json_path))}")
 
     _run_async(_run)
 
@@ -657,8 +661,8 @@ def history(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"history_{_safe_name(forum_name, 'forum')}.json"
-        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        console.print(f"[green]结果已保存:[/green] {json_path}")
+        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        console.print(f"[green]结果已保存:[/green] {escape(str(json_path))}")
 
     _run_async(_run)
 
@@ -778,8 +782,8 @@ def activity(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"activity_history_{_safe_name(forum_name, 'forum')}.json"
-        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        console.print(f"[green]结果已保存:[/green] {json_path}")
+        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        console.print(f"[green]结果已保存:[/green] {escape(str(json_path))}")
 
     _run_async(_run)
 
@@ -827,7 +831,7 @@ def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bo
 
 @db_group.command("users")
 @click.option("--keyword", "-k", default="", help="按 user_key/用户名/昵称/签名模糊搜索")
-@click.option("--gender", default="", help="male / female / unknown")
+@click.option("--gender", default="", type=click.Choice(["", "male", "female", "unknown"]), help="male / female / unknown")
 @click.option("--ip", default="", help="IP 属地模糊匹配")
 @click.option("--min-post", default=0, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True, help="最低发帖数")
 @click.option("--order", type=click.Choice(["fetched_at", "post_num", "fan_num", "age", "name"]), default="fetched_at", show_default=True)
@@ -866,8 +870,8 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
         console.print_json(data=detail)
         return
     profile = detail["profile"]
-    console.print(f"[bold]{escape(str(profile['display_name']))}[/bold]  用户ID={profile['user_id']}  user_key={profile['user_key']}")
-    console.print(f"性别={profile['gender']} 吧龄={profile['age']} IP={profile['ip_location'] or '未知'} 建档={profile['fetched_at']}")
+    console.print(f"[bold]{escape(str(profile['display_name']))}[/bold]  用户ID={profile['user_id']}  user_key={escape(str(profile['user_key']))}")
+    console.print(f"性别={escape(str(profile['gender']))} 吧龄={profile['age']} IP={escape(str(profile['ip_location'] or '未知'))} 建档={escape(str(profile['fetched_at']))}")
     console.print(f"统计: {detail['counts']}")
     _print_rows(detail["top_followed_forums"], [("fname", "关注吧"), ("level", "等级"), ("exp", "经验")], "Top 关注吧")
     _print_rows(detail["recent_threads"], [("tid", "tid"), ("fname", "吧"), ("title", "标题"), ("reply_num", "回复")], "最近主题帖")
@@ -947,7 +951,7 @@ def db_snapshot(cfg: AppConfig, snapshot_id: str, as_json: bool) -> None:
         console.print_json(data=detail)
         return
     snap = detail["snapshot"]
-    console.print(f"[bold]{escape(str(snap['forum_name']))}吧[/bold] 快照 {snap['snapshot_id']} 策略={snap['sampling_strategy']} 时间={snap['created_at']}")
+    console.print(f"[bold]{escape(str(snap['forum_name']))}吧[/bold] 快照 {escape(str(snap['snapshot_id']))} 策略={escape(str(snap['sampling_strategy']))} 时间={escape(str(snap['created_at']))}")
     console.print(f"成员 {detail['member_count']}（隐私隐藏 {detail['hidden_members']}）")
     _print_rows(detail["top_followed_forums"], [("fname", "关联吧"), ("users", "重合人数"), ("max_level", "最高等级")], "Top 关联吧")
 
@@ -1023,7 +1027,7 @@ def db_clear_run(cfg: AppConfig, run_key: str) -> None:
 
 @db_group.command("cache")
 @click.option("--kind", default="", help="forum / user / member_history")
-@click.option("--limit", default=100, show_default=True)
+@click.option("--limit", default=100, type=click.IntRange(1, 10000), show_default=True)
 @click.option("--clear", is_flag=True, help="清空（可配合 --kind）")
 @click.option("--delete", "delete_key", default="", help="删除指定 cache_key")
 @click.pass_obj
@@ -1038,7 +1042,7 @@ def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str
         return
     if clear:
         n = db.clear_cache(kind)
-        console.print(f"[green]已清空 {n} 条缓存[/green]（kind={kind or '全部'}）")
+        console.print(f"[green]已清空 {n} 条缓存[/green]（kind={escape(str(kind or '全部'))}）")
         return
     rows = db.list_cache_entries(kind=kind, limit=limit)
     _print_rows(rows, [("cache_key", "cache_key"), ("kind", "类型"), ("ref_id", "引用"), ("fetched_at", "抓取时间")], f"缓存（{len(rows)} 条）")
@@ -1046,7 +1050,7 @@ def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str
 
 @db_group.command("sql")
 @click.argument("sql")
-@click.option("--limit", default=500, show_default=True)
+@click.option("--limit", default=500, type=click.IntRange(1, 10000), show_default=True)
 @click.pass_obj
 def db_sql(cfg: AppConfig, sql: str, limit: int) -> None:
     """执行只读 SQL（SELECT / WITH / PRAGMA）。"""
@@ -1059,7 +1063,7 @@ def db_sql(cfg: AppConfig, sql: str, limit: int) -> None:
         return
     table = Table(title=f"SQL 结果（{len(rows)} 行）")
     for key in rows[0]:
-        table.add_column(str(key))
+        table.add_column(escape(str(key)))
     for row in rows:
         table.add_row(*["" if row.get(k) is None else escape(str(row.get(k))) for k in rows[0]])
     console.print(table)
@@ -1120,6 +1124,9 @@ def serve(cfg: AppConfig, host: str, port: int) -> None:
         )
     # An IPv6 literal must be bracketed in a URL: http://::1:8000 is unparseable.
     shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    # a-f 开头的地址加方括号后会被 Rich 当作样式标签吞掉（MarkupError 甚至
+    # 直接崩溃），输出前必须转义。
+    shown = escape(shown)
     console.print(f"[green]API 文档:[/green] http://{shown}:{port}/docs")
     console.print(f"[green]OpenAPI :[/green] http://{shown}:{port}/openapi.json")
     uvicorn.run(create_app(cfg), host=host, port=port)

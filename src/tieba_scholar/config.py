@@ -119,21 +119,23 @@ def _finite_int(value: Any, default: int, *, minimum: int | None = None) -> int:
 
 @dataclass(slots=True)
 class TiebaConfig:
-    bduss: str = ""
-    stoken: str = ""
+    # 凭据字段不进 repr：日志/堆栈中的 dataclass 打印曾会明文泄露凭证。
+    bduss: str = field(default="", repr=False)
+    stoken: str = field(default="", repr=False)
     max_concurrency: int = 12
     rate_limit_per_sec: float = 8.0
     request_timeout: float = 15.0
     max_retries: int = 3
     retry_base_delay: float = 0.6
-    proxy: str | None = None
+    proxy: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # Credentials read from .env routinely carry a trailing newline; an
         # unstripped token fails authentication with a confusing upstream error.
         self.bduss = str(self.bduss or "").strip()
         self.stoken = str(self.stoken or "").strip()
-        self.proxy = str(self.proxy).strip() if self.proxy else None
+        # 空白 proxy 归一化为 None（而非空串），与“未配置代理”语义一致。
+        self.proxy = (str(self.proxy).strip() if self.proxy is not None else "") or None
         # NaN/inf would hang the rate limiter or the retry backoff, so every
         # numeric field is coerced to a finite value and falls back to default.
         self.max_concurrency = _finite_int(self.max_concurrency, 12, minimum=1)
@@ -158,7 +160,7 @@ _SUPPORTED_PROVIDERS = frozenset({"openai_compatible", "gemini", "ollama", "offl
 @dataclass(slots=True)
 class LLMConfig:
     provider: str = "openai_compatible"  # "openai_compatible" | "gemini" | "ollama" | "offline"
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
     temperature: float = 0.2
@@ -225,7 +227,7 @@ class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     db_path: Path = Path("data/tieba_scholar.db")
     output_dir: Path = Path("outputs")
-    api_token: str = ""
+    api_token: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         # Callers (and tests) construct AppConfig directly with str paths; without
@@ -264,8 +266,11 @@ class AppConfig:
                 api_key=_env_str("LLM_API_KEY"),
                 base_url=base_url.rstrip("/"),
                 model=_env_str("LLM_MODEL", "gpt-4o-mini"),
-                temperature=_env_float("LLM_TEMPERATURE", 0.2, minimum=0.0),
-                timeout=_env_float("LLM_TIMEOUT", 60.0, minimum=1.0),
+                # 越界值不在入口截断：统一交由 LLMConfig.__post_init__ 校验并
+                # 回退默认值，与直接构造 LLMConfig 的语义保持一致（否则误配
+                # LLM_TIMEOUT=0 会变成 1.0 秒超时而非回退 60 秒）。
+                temperature=_env_float("LLM_TEMPERATURE", 0.2),
+                timeout=_env_float("LLM_TIMEOUT", 60.0),
             ),
             db_path=Path(_env_str("TIEBA_DB_PATH", "data/tieba_scholar.db")),
             output_dir=Path(_env_str("TIEBA_OUTPUT_DIR", "outputs")),

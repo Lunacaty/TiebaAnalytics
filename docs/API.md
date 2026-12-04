@@ -138,7 +138,7 @@ Authorization: Bearer <token>
 - `embedding_method`：`ca`（对应分析）| `mds`
 - `axes`：**任意多个**坐标轴；`dims=0` 时维度数自动取 `2 × 吧数`
 - `forums` 最多 30 个、`discover` 最多 30；成员吧并发采集上限 4；`sample_per_forum` 取值 `0..12000`，`0` 表示不限
-- `sample_per_forum` 超过 12000 一律按 12000 处理（抽样上限），CLI `--sample` 同样限制在 `0..12000`
+- `sample_per_forum` 超过 12000 会因参数校验失败返回 422（取值 `0..12000`，`0` 表示不限；不做静默截断），CLI `--sample` 同样限制在 `0..12000`
 - 少于 2 个可用吧返回 400；成员吧全部失败返回 502
 
 ### POST /api/v1/collect/history/member-order

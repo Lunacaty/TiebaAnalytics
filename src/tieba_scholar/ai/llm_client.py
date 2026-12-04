@@ -16,8 +16,9 @@ from ..config import LLMConfig
 _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
-#: A response that starts inside a reasoning block (truncated by max_tokens).
-_THINK_OPEN = re.compile(r"^<think\b", re.IGNORECASE)
+#: A reasoning-block opening tag; residuals after removing complete blocks
+#: mean the chain of thought did not close (see _extract_json_block).
+_THINK_OPEN = re.compile(r"<think\b", re.IGNORECASE)
 
 
 def _strip_outer_fence(text: str) -> str:
@@ -55,15 +56,22 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     if isinstance(whole, dict):
         return whole
 
-    if _THINK_OPEN.match(text.strip()) and "</think" not in text.lower():
-        # A reasoning model truncated by max_tokens answers with only the opening
-        # tag; scanning that text would return the schema example from inside the
-        # chain of thought as if it were the final answer.
-        raise ValueError("LLM 推理块未闭合（可能被 max_tokens 截断）")
-
     cleaned, explicit = re.subn(
         r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.DOTALL | re.IGNORECASE
     )
+    # A reasoning model truncated by max_tokens answers with an unterminated
+    # reasoning block; scanning that text would return the schema example from
+    # inside the chain of thought as if it were the final answer. After removing
+    # every complete block, a residual opening tag whose tail holds no closing
+    # tag means the chain of thought did not close (truncated tail, a nested
+    # tag, or a second truncated segment after a closed first one) — reject
+    # instead of mining draft JSON from it. The closing tag may legitimately sit
+    # inside the open tag's own [^>]* span (a deformed "</think\n>" that ends
+    # the open tag), so the check is "<think exists, no </think...> after it"
+    # rather than a plain residual-tag search.
+    for match in _THINK_OPEN.finditer(cleaned):
+        if not re.search(r"</think\s*>", cleaned[match.start():], flags=re.IGNORECASE):
+            raise ValueError("LLM 推理块未闭合（可能被 max_tokens 截断）")
     if explicit:
         # 显式思考块已整体移除；正文里残留的 "</think>" 属于内容，不能再截断。
         candidates = [cleaned]

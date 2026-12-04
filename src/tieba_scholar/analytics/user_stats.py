@@ -155,6 +155,8 @@ class UserAnalyticsReport:
 
 def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> UserAnalyticsReport:
     """Compute comprehensive quantitative user profile from collected threads, posts, and follows."""
+    # 负值会触发 Python 倒数切片，把“Top-K”变成“去掉末 K”。
+    top_k_forums = max(0, int(top_k_forums))
     sorted_forums_raw = sorted(
         dataset.followed_forums, key=lambda x: (x.effective_exp(), x.level), reverse=True
     )

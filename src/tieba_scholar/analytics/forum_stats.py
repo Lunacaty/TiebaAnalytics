@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
@@ -171,6 +172,9 @@ Note: single-forum composition statistics are intentionally **equal-weight**
 applied by the cross-forum affinity and history analyses; applying them here
 would make coverage numerators and the valid-member denominator disagree.
 """
+    # 负值会触发 Python 倒数切片，把“Top-N”变成“去掉末 N”。
+    top_k_forums = max(0, int(top_k_forums))
+    network_top_n = max(0, int(network_top_n))
     total_sampled = len(samples)
     hidden_count = sum(1 for s in samples if s.privacy_hidden)
     privacy_hidden_rate = hidden_count / total_sampled if total_sampled > 0 else 0.0
@@ -349,15 +353,17 @@ def compare_forum_snapshots(
     top_k: int = 40,
 ) -> ForumComparisonReport:
     """Statistically compare two forums' composition via chi-square + Benjamini-Hochberg FDR."""
+    top_k = max(0, int(top_k))
     if report_a.valid_user_count <= 0 or report_b.valid_user_count <= 0:
-        both_empty = report_a.valid_user_count <= 0 and report_b.valid_user_count <= 0
         return ForumComparisonReport(
             forum_a=report_a.meta.forum_name,
             forum_b=report_b.meta.forum_name,
             n_a=report_a.valid_user_count,
             n_b=report_b.valid_user_count,
             cosine_similarity=0.0,
-            jensen_shannon_divergence=0.0 if both_empty else 1.0,
+            # 双空样本与“空 vs 非空”一样报告最大散度（与 affinity._jsd、
+            # history_stats 的空分布约定统一），不再自相矛盾地表示“完全一致”。
+            jensen_shannon_divergence=1.0,
             items=[],
         )
     # Prefer the full (untruncated) counts so forums ranked outside the display
@@ -440,6 +446,11 @@ def compare_forum_snapshots(
     )
 
 
+#: XML 1.0 合法字符之外的 C0 控制字符（含 \x0b/\x0c）；ET 不会过滤它们，
+#: 含异常字符的贴吧名会产出无法解析的 .gexf。
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def export_cooccurrence_gexf(report: ForumAnalyticsReport, output_path: str | Path) -> Path:
     """Export forum co-occurrence network to Gephi-compatible GEXF 1.2 XML."""
     out = Path(output_path)
@@ -450,12 +461,18 @@ def export_cooccurrence_gexf(report: ForumAnalyticsReport, output_path: str | Pa
     edges_el = ET.SubElement(graph, "edges")
 
     for node in report.network_centrality:
-        ET.SubElement(nodes_el, "node", {"id": node["fname"], "label": node["fname"]})
+        fname = _XML_ILLEGAL.sub("", str(node["fname"]))
+        ET.SubElement(nodes_el, "node", {"id": fname, "label": fname})
     for idx, edge in enumerate(report.cooccurrence_edges):
         ET.SubElement(
             edges_el,
             "edge",
-            {"id": str(idx), "source": edge.source, "target": edge.target, "weight": str(edge.jaccard)},
+            {
+                "id": str(idx),
+                "source": _XML_ILLEGAL.sub("", str(edge.source)),
+                "target": _XML_ILLEGAL.sub("", str(edge.target)),
+                "weight": str(edge.jaccard),
+            },
         )
     ET.ElementTree(gexf).write(out, encoding="utf-8", xml_declaration=True)
     return out

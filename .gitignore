@@ -19,3 +19,4 @@ build/
 outputs/
 reports/
 .DS_Store
+.tmp_*

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -91,9 +92,11 @@ class AsyncLLMClient:
                         if resp.status_code == 429:
                             retry_after = resp.headers.get("Retry-After", "")
                             try:
-                                delay = max(delay, float(retry_after))
+                                parsed = float(retry_after)
                             except (TypeError, ValueError):
-                                pass
+                                parsed = None
+                            if parsed is not None and math.isfinite(parsed) and parsed > 0:
+                                delay = max(delay, min(parsed, 60.0, float(self.config.timeout)))
                         await asyncio.sleep(delay)
                         continue
                     resp.raise_for_status()

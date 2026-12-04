@@ -435,6 +435,7 @@ class UserCollector:
             follows, hidden = await self.fetch_follow_forums(
                 ukey, id_arg, max_pages=follow_forum_pages
             )
+            profile.follow_forums_fetched = True
             profile.follow_forums_hidden = hidden
             _emit("follows")
         if "threads" not in completed:

@@ -225,6 +225,18 @@ class PairwiseScore:
         }
 
 
+def _weighted_vectors(table: CompositionTable, weight: str) -> np.ndarray:
+    if weight == "tfidf":
+        return table.tfidf()
+    if weight == "count":
+        return table.counts
+    if weight == "proportion":
+        return table.proportions()
+    if weight == "binary":
+        return (table.counts > 0).astype(float)
+    raise ValueError(f"unsupported weight: {weight!r}")
+
+
 def pairwise_affinity(
     table: CompositionTable,
     *,
@@ -236,12 +248,7 @@ def pairwise_affinity(
     ``"tfidf"`` (recommended, down-weights ubiquitous forums), ``"proportion"``
     or ``"count"``.
     """
-    if weight == "tfidf":
-        vectors = table.tfidf()
-    elif weight == "count":
-        vectors = table.counts
-    else:
-        vectors = table.proportions()
+    vectors = _weighted_vectors(table, weight)
     props = table.proportions()
 
     scores: list[PairwiseScore] = []
@@ -269,12 +276,7 @@ def pairwise_affinity(
 
 def affinity_matrix(table: CompositionTable, *, weight: str = "tfidf") -> np.ndarray:
     """Symmetric cosine-affinity matrix (diagonal = 1)."""
-    if weight == "tfidf":
-        vectors = table.tfidf()
-    elif weight == "count":
-        vectors = table.counts
-    else:
-        vectors = table.proportions()
+    vectors = _weighted_vectors(table, weight)
     n = len(table.forums)
     mat = np.eye(n)
     for i in range(n):
@@ -628,6 +630,7 @@ def centrifugality(
             is_outlier=bool(dists[i] > threshold),
         )
         for i in range(n)
+        if active[i]
     ]
     rows.sort(key=lambda r: r.distance, reverse=True)
     return rows, float(threshold)
@@ -707,6 +710,7 @@ def analyze_affinity(
         level_to_valid=level_to_valid,
         min_component_share=min_component_share,
         min_component_count=min_component_count,
+        exclude_self=False,
         protected_forums=set(requested_axes) | targets,
     )
     if len(table.forums) < 2:

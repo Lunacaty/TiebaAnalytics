@@ -488,7 +488,8 @@ class CollectionService:
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
             )
             loaded_map = self.db.load_profiles_and_follows([entry["user_key"] for entry in entries])
-            archived = [e for e in entries if loaded_map[e["user_key"]] is not None]
+            archived = [e for e in entries if loaded_map.get(e["user_key"]) is not None]
+            missing += len(entries) - len(archived)
             if not archived:
                 # No archived profile at all: a placeholder-only cohort would be
                 # all-hidden and must not satisfy the cache reuse check.
@@ -500,7 +501,6 @@ class CollectionService:
                         sampled=0,
                     )
                 )
-                missing += len(entries)
                 continue
             pool = archived
             cap = int(max_users_per_period)

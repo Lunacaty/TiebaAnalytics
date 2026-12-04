@@ -213,6 +213,13 @@ class ForumActivityHistoryCollector:
             keys.append(f"un:{name}")
         return keys
 
+    def _resolve_identity(self, key: str) -> str:
+        seen: set[str] = set()
+        while key in self._identity and self._identity[key] != key and key not in seen:
+            seen.add(key)
+            key = self._identity[key]
+        return key
+
     def _record(
         self,
         store: dict[str, dict[str, Any]],
@@ -235,7 +242,14 @@ class ForumActivityHistoryCollector:
         # so the same person is never split into uid:/portrait/un: rows.
         portrait = entry["portrait"]
         known = next((self._identity[k] for k in keys if k in self._identity), None)
-        canonical = portrait or known or keys[0]
+        canonical = self._resolve_identity(portrait or known or keys[0])
+        old = self._identity.get(keys[0])
+        if old and old != canonical:
+            # Path compression: every alias that pointed at the old canonical
+            # key must follow the upgrade to the final portrait.
+            for alias, target in list(self._identity.items()):
+                if target == old:
+                    self._identity[alias] = canonical
         for alias in keys:
             self._identity[alias] = canonical
         # A previously-seen alias may point at another bucket: fold it in.
@@ -522,7 +536,7 @@ class ForumActivityHistoryCollector:
             if not keys:
                 continue
             known = next((self._identity[k] for k in keys if k in self._identity), None)
-            canonical = str(event.get("portrait") or "") or known or keys[0]
+            canonical = self._resolve_identity(str(event.get("portrait") or "") or known or keys[0])
             for alias in keys:
                 self._identity[alias] = canonical
             event["user_key"] = canonical
@@ -538,6 +552,8 @@ class ForumActivityHistoryCollector:
         truncated = False
         stopped_by_time = False
         cursor = resume_cursor or {}
+        truncated = bool(cursor.get("scan_truncated", False))
+        stopped_by_time = bool(cursor.get("stopped_by_time", False))
         reply_failures = int(cursor.get("reply_failures", 0) or 0)
         sample_failures = int(cursor.get("sample_failures", 0) or 0)
         reply_truncated_any = bool(cursor.get("reply_truncated_any", False))
@@ -602,12 +618,16 @@ class ForumActivityHistoryCollector:
                         "reply_failures": reply_failures,
                         "reply_truncated_any": reply_truncated_any,
                         "sample_failures": sample_failures,
+                        "scan_truncated": truncated,
+                        "stopped_by_time": stopped_by_time,
                     },
                 )
             if truncated:
                 break
             pn += 1
 
+        if done_threads >= max_threads:
+            truncated = True  # thread budget exhausted (e.g. resumed after last page)
         if not stopped_by_time and last_page < total_page:
             truncated = True  # stopped by page budget before reaching the window floor
         if reply_failures:
@@ -617,11 +637,16 @@ class ForumActivityHistoryCollector:
         dataset.truncated = truncated
         dataset.events = events
         if truncated:
-            dataset.note += f" 已达线程/页预算（线程 {max_threads}，页 {max_pages}），采样可能不完整。"
-        elif not stopped_by_time and last_page < total_page:
-            dataset.note += f" 已到页预算 {max_pages}（全吧共 {total_page} 页）。"
-        if reply_failures:
-            dataset.note += f" 有 {reply_failures} 个帖子的回复抓取失败，已跳过。"
+            reasons: list[str] = []
+            if done_threads >= max_threads:
+                reasons.append(f"线程预算 {max_threads}")
+            if not stopped_by_time and last_page < total_page:
+                reasons.append(f"页预算 {max_pages}（全吧 {total_page} 页）")
+            if reply_failures:
+                reasons.append(f"{reply_failures} 个帖子回复抓取失败")
+            if reply_truncated_any:
+                reasons.append("部分帖子回复页预算耗尽")
+            dataset.note += " 采样可能不完整（" + "；".join(reasons or ["原因未知"]) + "）。"
 
         # Build samples per period.
         total_users = sum(len(s) for s in stores)
@@ -655,6 +680,7 @@ class ForumActivityHistoryCollector:
                     profile.user_id or profile.portrait or ident,
                     max_pages=follow_forum_pages,
                 )
+                profile.follow_forums_fetched = True
             except Exception as exc:  # noqa: BLE001
                 # A transient failure must not be stored as "public, follows 0".
                 logger.warning("activity history follow fetch failed for %s: %s", ident, exc)
@@ -781,7 +807,7 @@ class ForumActivityHistoryCollector:
             }):
                 self._identity[alias] = profile.canonical_key
         for event in events:
-            event["user_key"] = self._identity.get(event["user_key"], event["user_key"])
+            event["user_key"] = self._resolve_identity(event["user_key"])
         unified_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
         for event in events:
             idx = self._period_index(periods, int(event["ts"]))

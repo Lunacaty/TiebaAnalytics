@@ -96,7 +96,7 @@ class FamilyAnalyzeRequest(BaseModel):
     sample_per_forum: int = Field(7000, ge=0, le=12000)
     level_valid: int = Field(4, ge=1, le=18)
     distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"
-    weight: Literal["tfidf", "count", "binary"] = "tfidf"
+    weight: Literal["tfidf", "count", "proportion", "binary"] = "tfidf"
     embedding_method: Literal["ca", "mds"] = "ca"
     cluster_threshold: float = Field(0.25, ge=0.0, le=1.0)
     manual_center: str = Field("", description="手动指定中心吧（留空=几何重心）")
@@ -170,6 +170,7 @@ def create_app(
     cfg = config or AppConfig.from_env()
     db = ScholarDatabase(cfg.db_path)
     profiler = AIProfiler(cfg.llm)
+    init_lock = asyncio.Lock()
 
     def _upstream_failure(exc: BaseException) -> HTTPException:
         logger.warning("upstream collection failed: %s", exc)
@@ -193,13 +194,14 @@ def create_app(
         # rate limiter must survive across HTTP requests.
         service = getattr(app.state, "service", None)
         if service is None:
-            # TestClient without a context manager may skip lifespan; create the
-            # shared instance lazily so single-flight still works.
-            gateway = TiebaGateway(cfg.tieba, client_factory=client_factory)
-            await gateway.__aenter__()
-            app.state.gateway = gateway
-            service = CollectionService(db, gateway)
-            app.state.service = service
+            async with init_lock:
+                service = getattr(app.state, "service", None)
+                if service is None:
+                    gateway = TiebaGateway(cfg.tieba, client_factory=client_factory)
+                    await gateway.__aenter__()
+                    app.state.gateway = gateway
+                    service = CollectionService(db, gateway)
+                    app.state.service = service
         yield service
 
     app = FastAPI(
@@ -365,7 +367,7 @@ def create_app(
                         pages=req.pages,
                         level_to_out=1,
                         level_to_valid=req.level_valid,
-                        max_members=req.sample_per_forum,
+                        max_members=(req.sample_per_forum or None),
                         refresh=req.refresh,
                         restart=req.restart,
                         max_age_seconds=req.max_age_hours * 3600,
@@ -402,7 +404,6 @@ def create_app(
                 collected = await asyncio.gather(
                     *(_collect(n) for n in others), return_exceptions=True
                 )
-                skipped: list[dict[str, str]] = []
                 for name, samples in zip(others, collected):
                     if isinstance(samples, BaseException):
                         logger.warning("family collect failed for %s: %s", name, samples)

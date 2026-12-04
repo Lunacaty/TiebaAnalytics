@@ -264,6 +264,7 @@ class ForumHistoryCollector:
                     profile.user_id or profile.portrait or ident,
                     max_pages=follow_forum_pages,
                 )
+                profile.follow_forums_fetched = True
             except Exception as exc:  # noqa: BLE001
                 # A transient failure must not be stored as a public empty follow list.
                 logger.warning("history follow fetch failed for %s: %s", ident, exc)

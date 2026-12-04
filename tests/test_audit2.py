@@ -46,6 +46,7 @@ class TestDatabaseAudit2(unittest.TestCase):
         p = _profile("tb.1.u7", hidden=True)
         self.db.save_profile_and_follows(p, [])
         p.follow_forums_hidden = False
+        p.follow_forums_fetched = True
         self.db.save_profile_and_follows(p, [FollowForumRecord(user_key=p.canonical_key, fname="X", level=5)])
         loaded = self.db.load_profile_and_follows(p.canonical_key)
         self.assertIsNotNone(loaded)

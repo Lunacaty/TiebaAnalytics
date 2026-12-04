@@ -132,7 +132,7 @@ Authorization: Bearer <token>
 ```
 
 - `distance_metric`：`hellinger` | `jsd` | `aitchison` | `cosine`
-- `weight`：`tfidf` | `count` | `binary`
+- `weight`：`tfidf` | `count` | `proportion` | `binary`
 - `embedding_method`：`ca`（对应分析）| `mds`
 - `axes`：**任意多个**坐标轴；`dims=0` 时维度数自动取 `2 × 吧数`
 - `forums` 最多 30 个、`discover` 最多 30；成员吧并发采集上限 4；`sample_per_forum=0` 表示不限

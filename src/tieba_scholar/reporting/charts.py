@@ -52,24 +52,26 @@ def _pick_cjk_font() -> str:
 _FONT_CACHE: dict[str, str] = {}
 
 
+_PLOT_LOCK = threading.Lock()
+
+
 def _ensure_font() -> str:
     """Re-evaluate the chart font lazily so ``.env`` loaded after import works."""
     env = (os.getenv("TIEBA_CHART_FONT") or "").strip()
-    cached = _FONT_CACHE.get(env)
-    if cached is None:
-        cached = _pick_cjk_font()
-        _FONT_CACHE[env] = cached
+    with _PLOT_LOCK:
+        cached = _FONT_CACHE.get(env)
+        if cached is None:
+            cached = _pick_cjk_font()
+            _FONT_CACHE[env] = cached
+        # Always re-apply: a cache hit after switching back must restore rcParams.
         matplotlib.rcParams["font.sans-serif"] = [cached, "DejaVu Sans"]
     return cached
 
 
-_ensure_font()
+_CJK_FONT_NAME = _ensure_font()
 matplotlib.rcParams["axes.unicode_minus"] = False
 # Forum/user names are external text; a pair of "$" must never be parsed as TeX.
 matplotlib.rcParams["text.parse_math"] = False
-
-
-_PLOT_LOCK = threading.Lock()
 
 
 def _fig_to_b64(fig: Figure) -> str:

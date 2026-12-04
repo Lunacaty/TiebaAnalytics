@@ -188,10 +188,8 @@ class ForumCollector:
                     rng = random.Random(f"{forum_name}:{strategy}:{max_members}")
                     qualified = rng.sample(qualified, remaining)
         total = len(qualified)
-        done = 0
 
         async def _process_member(prof: UserProfile, target_level: int) -> ForumMemberSample:
-            nonlocal done
             id_arg: str | int = prof.portrait or prof.user_id or prof.user_name
             if enrich_profile and (not prof.age and not prof.ip_location and prof.gender == "unknown"):
                 try:
@@ -205,10 +203,8 @@ class ForumCollector:
             follows, hidden = await self.user_collector.fetch_follow_forums(
                 prof.canonical_key, id_arg, max_pages=follow_forum_pages
             )
+            prof.follow_forums_fetched = True
             prof.follow_forums_hidden = hidden
-            done += 1
-            if progress_cb is not None:
-                progress_cb(done, total)
             return ForumMemberSample(
                 profile=prof,
                 target_forum_level=target_level,
@@ -250,7 +246,9 @@ class ForumCollector:
         valid_users = sum(
             1
             for s in all_samples
-            if not s.privacy_hidden and any(f.level >= level_to_valid for f in s.followed_forums)
+            if not s.privacy_hidden and any(
+                f.level >= level_to_valid and f.fname != forum_name for f in s.followed_forums
+            )
         )
         hidden_users = sum(1 for s in all_samples if s.privacy_hidden)
 

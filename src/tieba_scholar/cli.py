@@ -111,7 +111,7 @@ def main(ctx: click.Context, db: str | None) -> None:
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
-@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
+@click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None, help="报告输出目录")
 @click.pass_obj
 def forum(
@@ -165,7 +165,7 @@ def forum(
 @main.command()
 @click.argument("snapshot_id")
 @click.argument("sub_forum_name")
-@click.option("--level-valid", default=4, show_default=True)
+@click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True)
 @click.pass_obj
 def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid: int) -> None:
     """基于已有快照对某关联吧人群执行交叉成分二次下钻（离线零请求）。"""
@@ -191,7 +191,7 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
 @click.option("--no-ai", is_flag=True, help="禁用 AI 深度画像")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
-@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
+@click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def user(
@@ -317,7 +317,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--sample", "sample_per_forum", default=7000, type=click.IntRange(0, 12000), show_default=True, help="每个吧最多分析的成员数（0=不限；超出均匀抽样）")
 @click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
-@click.option("--weight", type=click.Choice(["tfidf", "count", "binary"]), default="tfidf", show_default=True)
+@click.option("--weight", type=click.Choice(["tfidf", "count", "proportion", "binary"]), default="tfidf", show_default=True)
 @click.option("--embedding", "embedding_method", type=click.Choice(["ca", "mds"]), default="ca", show_default=True)
 @click.option("--cluster-threshold", default=0.25, type=click.FloatRange(0.0, 1.0), show_default=True)
 @click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
@@ -328,7 +328,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--centrifugality-k", default=3.0, type=click.FloatRange(min=0.0), show_default=True, help="离心度阈值 k（median + k*1.4826*MAD）")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
-@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
+@click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def family(
@@ -379,7 +379,7 @@ def family(
                     pages=pages,
                     level_to_out=1,
                     level_to_valid=level_valid,
-                    max_members=sample_per_forum,
+                    max_members=(sample_per_forum or None),
                     refresh=refresh,
                     restart=restart,
                     max_age_seconds=max_age_hours * 3600,
@@ -395,7 +395,7 @@ def family(
                     if s.privacy_hidden:
                         continue
                     for ff in s.followed_forums:
-                        if ff.level >= level_valid and ff.fname != center_forum:
+                        if ff.level >= level_valid and ff.fname != center:
                             counter[ff.fname] += 1
                 candidates = [n for n, _ in counter.most_common()]
                 if match:
@@ -519,10 +519,10 @@ def family(
 @click.option("--cohorts", default=8, type=click.IntRange(1, 100), show_default=True, help="按成员加入顺序划分的批次数量")
 @click.option("--sample", "sample_per_cohort", default=0, type=click.IntRange(min=0), show_default=True, help="每批最多分析的成员数（0=自动：总上限 7000 按批均分）")
 @click.option("--max-pages", default=500, type=click.IntRange(1, 500), show_default=True, help="成员列表最多抓取页数（上限 500）")
-@click.option("--level-valid", default=1, show_default=True, help="关联吧准入等级")
+@click.option("--level-valid", default=1, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
-@click.option("--max-age-hours", default=168, show_default=True, help="当前数据的缓存有效期（小时）")
+@click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def history(
@@ -604,7 +604,7 @@ def history(
 @click.option("--end", required=True, help="结束日期 YYYY-MM-DD")
 @click.option("--segments", default=4, type=click.IntRange(1, 100), show_default=True, help="把时间区间等分为几段（分代数量）")
 @click.option("--max-pages", default=200, type=click.IntRange(1, 500), show_default=True, help="最多扫描线程页数")
-@click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
+@click.option("--max-threads", default=400, type=click.IntRange(1, 5000), show_default=True, help="最多扫描线程数")
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
 @click.option("--comment-limit", default=10, type=click.IntRange(1, 50), show_default=True, help="每层最多抓取楼中楼条数")
 @click.option("--reply-pages", "max_reply_pages", default=3, type=click.IntRange(1, 20), show_default=True, help="每帖最多扫描回复页数")
@@ -614,7 +614,7 @@ def history(
 @click.option("--level-valid", default=1, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
-@click.option("--max-age-hours", default=168, show_default=True, help="当前/新数据的缓存有效期（小时）")
+@click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前/新数据的缓存有效期（小时）")
 @click.option("--out-dir", default=None)
 @click.pass_obj
 def activity(

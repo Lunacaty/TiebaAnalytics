@@ -59,6 +59,7 @@ class UserProfile:
     forum_num: int = 0
     is_vip: bool = False
     follow_forums_hidden: bool = False
+    follow_forums_fetched: bool = False
     fetched_at: str = field(default_factory=utc_now_iso)
 
     @property

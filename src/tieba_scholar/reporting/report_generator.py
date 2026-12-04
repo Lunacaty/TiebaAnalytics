@@ -238,6 +238,25 @@ def _as_list(value: Any) -> list[str]:
     return []
 
 
+def _normalize_cluster_list(
+    value: Any, *, name_key: str, forums_key: str, text_keys: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        clean: dict[str, Any] = {
+            name_key: _as_text(item.get(name_key)),
+            forums_key: _as_list(item.get(forums_key)),
+        }
+        for key in text_keys:
+            clean[key] = _as_text(item.get(key))
+        result.append(clean)
+    return result
+
+
 def _normalize_forum_ai(ai: Any) -> dict[str, Any] | None:
     if not isinstance(ai, dict):
         return None
@@ -246,6 +265,13 @@ def _normalize_forum_ai(ai: Any) -> dict[str, Any] | None:
     d["structural_diversity_assessment"] = _as_text(d.get("structural_diversity_assessment"))
     d["stratification_and_geography"] = _as_text(d.get("stratification_and_geography"))
     d["methodological_caveats"] = _as_list(d.get("methodological_caveats"))
+    d["research_hypotheses"] = _as_list(d.get("research_hypotheses"))
+    d["subculture_clusters"] = _normalize_cluster_list(
+        d.get("subculture_clusters"),
+        name_key="cluster_name",
+        forums_key="representative_forums",
+        text_keys=("statistical_basis",),
+    )
     d["_meta"] = d.get("_meta") if isinstance(d.get("_meta"), dict) else {"mode": "unknown"}
     return d
 
@@ -259,6 +285,13 @@ def _normalize_user_ai(ai: Any) -> dict[str, Any] | None:
     d["temporal_behavior_insight"] = _as_text(d.get("temporal_behavior_insight"))
     d["social_capital_assessment"] = _as_text(d.get("social_capital_assessment"))
     d["methodological_limitations"] = _as_list(d.get("methodological_limitations"))
+    d["research_hypotheses"] = _as_list(d.get("research_hypotheses"))
+    d["interest_clusters"] = _normalize_cluster_list(
+        d.get("interest_clusters"),
+        name_key="cluster",
+        forums_key="evidence_forums",
+        text_keys=("intensity", "interpretation"),
+    )
     discourse = d.get("discourse_and_style")
     if not isinstance(discourse, dict):
         discourse = {}
@@ -373,7 +406,6 @@ def generate_forum_markdown_report(
 ) -> Path:
     ai_analysis = _normalize_forum_ai(ai_analysis)
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         f"# {_md_cell(report.meta.forum_name)}吧 — 多维度社区成分统计报告",
         "",
@@ -425,7 +457,6 @@ def generate_user_markdown_report(
 ) -> Path:
     ai_analysis = _normalize_user_ai(ai_analysis)
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
     peak_txt = f"{report.peak_hour_cst:02d}:00" if report.peak_hour_cst is not None else "--"
     lines = [
         f"# {_md_cell(report.profile.display_name)} — 用户行为与画像分析报告",

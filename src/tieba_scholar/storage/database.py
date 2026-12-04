@@ -526,8 +526,8 @@ class ScholarDatabase:
                 fan_num = MAX(users.fan_num, excluded.fan_num),
                 follow_num = MAX(users.follow_num, excluded.follow_num),
                 forum_num = MAX(users.forum_num, excluded.forum_num),
-                is_vip = excluded.is_vip,
-                follow_forums_hidden = excluded.follow_forums_hidden,
+                follow_forums_hidden = CASE WHEN ? THEN excluded.follow_forums_hidden ELSE users.follow_forums_hidden END,
+                is_vip = MAX(users.is_vip, excluded.is_vip),
                 fetched_at = MAX(users.fetched_at, excluded.fetched_at)
             """,
             (
@@ -549,6 +549,7 @@ class ScholarDatabase:
                 int(p.is_vip),
                 int(p.follow_forums_hidden),
                 p.fetched_at,
+                int(getattr(p, "follow_forums_fetched", False)),
             ),
         )
 

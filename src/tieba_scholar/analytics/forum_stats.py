@@ -203,6 +203,10 @@ would make coverage numerators and the valid-member denominator disagree.
     followed_counts: list[int] = []
     valid_user_count = 0
 
+    target_forums = {meta.forum_name}
+    if " ∩ " in meta.forum_name:
+        target_forums.update(part.strip() for part in meta.forum_name.split(" ∩ ") if part.strip())
+
     for s in samples:
         if s.privacy_hidden:
             continue
@@ -210,7 +214,7 @@ would make coverage numerators and the valid-member denominator disagree.
         for ff in s.followed_forums:
             if not ff.fname or ff.level < meta.level_to_valid:
                 continue
-            if exclude_target_forum and ff.fname == meta.forum_name:
+            if exclude_target_forum and ff.fname in target_forums:
                 continue
             prev = by_name.get(ff.fname)
             # Duplicate follow records: keep the highest level (and exp as tie-break).

@@ -9,8 +9,11 @@ so we neither build a million-task storm nor trip the server's rate limiting.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, TypeVar
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -24,23 +27,29 @@ async def run_bounded(
 ) -> list[R | None]:
     """Apply ``worker`` to every item with at most ``limit`` concurrent tasks.
 
-    Results keep input order. A task that raises is recorded as ``None`` so one
-    flaky page never aborts a long crawl.
+    Uses a sliding-window semaphore rather than fixed waves, so one slow task
+    cannot block the rest of its batch. Results keep input order; exceptions are
+    logged and recorded as ``None`` (cancellation still propagates).
     """
     seq = list(items)
     out: list[R | None] = [None] * len(seq)
     width = max(1, int(limit))
-    for start in range(0, len(seq), width):
-        chunk = seq[start : start + width]
-        results = await asyncio.gather(*(worker(item) for item in chunk), return_exceptions=True)
-        for offset, result in enumerate(results):
-            if isinstance(result, BaseException):
-                # Propagate cancellation / KeyboardInterrupt instead of swallowing.
-                if not isinstance(result, Exception):
-                    raise result
-                out[start + offset] = None
-            else:
-                out[start + offset] = result
+    sem = asyncio.Semaphore(width)
+
+    async def _one(index: int, item: T) -> tuple[int, R | None]:
+        async with sem:
+            try:
+                return index, await worker(item)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("bounded worker failed for item %r: %s", item, exc)
+                return index, None
+
+    if seq:
+        results = await asyncio.gather(*(_one(i, item) for i, item in enumerate(seq)))
+        for index, value in results:
+            out[index] = value
     return out
 
 
@@ -85,11 +94,20 @@ async def fetch_pages(
             pages.extend(p for p in extras if p is not None)
     elif getattr(first, "has_more", False):
         pn = 2
+        consecutive_failures = 0
         while pn <= max_pages:
             try:
                 res = await fetch_page(pn)
-            except Exception:  # noqa: BLE001 - one failed page must not abort the crawl
-                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - skip this page, keep going
+                consecutive_failures += 1
+                logger.warning("fetch_pages failed at page %d: %s", pn, exc)
+                if consecutive_failures >= 3:
+                    break
+                pn += 1
+                continue
+            consecutive_failures = 0
             if not getattr(res, "objs", []):
                 break
             pages.append(res)

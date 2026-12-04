@@ -120,7 +120,12 @@ def analyze_history(
     contexts = [table.contexts[i] for i in keep]
 
     props = table.proportions()
-    timeline = [[round(float(props[r, i]), 4) for i in keep] for r in range(len(labels))]
+    valid = np.asarray(table.valid_members, dtype=float)
+    safe_valid = np.where(valid > 0, valid, np.nan)
+    coverage = np.divide(counts, safe_valid[:, None], out=np.zeros_like(counts), where=valid[:, None] > 0)
+    # "覆盖率" must be member coverage (denominator = valid members), not the
+    # normalized follow-share used for drift/similarity.
+    timeline = [[round(float(coverage[r, i]), 4) for i in keep] for r in range(len(labels))]
 
     drift: list[float] = []
     for r in range(1, len(labels)):
@@ -128,8 +133,13 @@ def analyze_history(
 
     similarity = [round(1.0 - _jsd(props[r], overall), 4) for r in range(len(labels))]
 
-    first = props[0] if len(props) else np.zeros(len(table.contexts))
-    last = props[-1] if len(props) else np.zeros(len(table.contexts))
+    valid_idx = [i for i, v in enumerate(valid) if v > 0]
+    fi = valid_idx[0] if valid_idx else 0
+    li = valid_idx[-1] if valid_idx else max(0, len(coverage) - 1)
+    first = coverage[fi] if len(coverage) else np.zeros(len(table.contexts))
+    last = coverage[li] if len(coverage) else np.zeros(len(table.contexts))
+    first_share = props[fi] if len(props) else np.zeros(len(table.contexts))
+    last_share = props[li] if len(props) else np.zeros(len(table.contexts))
     deltas = []
     for i, name in enumerate(table.contexts):
         if overall[i] <= 0:
@@ -140,14 +150,21 @@ def analyze_history(
                 "first_coverage": round(float(first[i]), 4),
                 "last_coverage": round(float(last[i]), 4),
                 "delta": round(float(last[i] - first[i]), 4),
+                "first_share": round(float(first_share[i]), 4),
+                "last_share": round(float(last_share[i]), 4),
+                "share_delta": round(float(last_share[i] - first_share[i]), 4),
             }
         )
     rising = sorted((d for d in deltas if d["delta"] > 0), key=lambda d: d["delta"], reverse=True)[:15]
     declining = sorted((d for d in deltas if d["delta"] < 0), key=lambda d: d["delta"])[:15]
 
+    total_valid = float(valid.sum())
     overall_top = [
-        {"forum": table.contexts[i], "coverage": round(float(overall[i]), 4)}
-        for i in sorted(keep, key=lambda i: overall[i], reverse=True)[:15]
+        {
+            "forum": table.contexts[i],
+            "coverage": round(float(total[i] / total_valid), 4) if total_valid > 0 else 0.0,
+        }
+        for i in sorted(keep, key=lambda j: overall[j], reverse=True)[:15]
     ]
 
     return HistoryReport(

@@ -37,7 +37,6 @@ logger = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
 
 # ThreadSortType / PostSortType integer values (avoids importing aiotieba here)
-_THREAD_SORT_REPLY = 6
 _THREAD_SORT_CREATE = 1
 _POST_SORT_DESC = 1
 
@@ -101,13 +100,19 @@ def build_periods(start_text: str, end_text: str, segments: int) -> list[Activit
     end = parse_date_to_ts(end_text, end_of_day=True)
     if end <= start:
         raise ValueError("结束日期必须晚于开始日期")
+    span = end - start
     n = max(1, int(segments))
-    step = (end - start) / n
+    if span < n:
+        # Not enough seconds to split: one period would have start_ts > end_ts.
+        n = max(1, int(span))
+    step = span / n
     fmt = "%Y-%m-%d %H:%M" if step < 86400 else "%Y-%m-%d"
     periods: list[ActivityPeriod] = []
     for k in range(n):
         s = int(start + step * k)
         e = int(start + step * (k + 1)) - 1 if k < n - 1 else end
+        if e < s:
+            e = s
         sd = datetime.fromtimestamp(s, tz=CST).strftime(fmt)
         ed = datetime.fromtimestamp(e, tz=CST).strftime(fmt)
         periods.append(ActivityPeriod(label=f"{sd}~{ed}", start_ts=s, end_ts=e))
@@ -136,18 +141,18 @@ class ForumActivityHistoryCollector:
     def __init__(self, gateway: TiebaGateway) -> None:
         self.gateway = gateway
         self.user_collector = UserCollector(gateway)
+        # aliases (portrait / uid: / un:) -> provisional canonical key
+        self._identity: dict[str, str] = {}
 
     def _concurrency(self) -> int:
         return max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
 
     @staticmethod
-    def _thread_ts(thread: Any, sort: str) -> int:
-        if sort == "reply":
-            return int(getattr(thread, "last_time", 0) or getattr(thread, "create_time", 0) or 0)
+    def _thread_ts(thread: Any) -> int:
         return int(getattr(thread, "create_time", 0) or 0)
 
     @classmethod
-    def _valid_stamps(cls, threads: Any, sort: str) -> list[int]:
+    def _valid_stamps(cls, threads: Any) -> list[int]:
         """Timestamps of ordinary (non-pinned, positive) threads only.
 
         Pinned old announcements and zero-timestamp threads on page 1 would
@@ -157,7 +162,7 @@ class ForumActivityHistoryCollector:
         for thread in threads:
             if getattr(thread, "is_top", False):
                 continue
-            ts = cls._thread_ts(thread, sort)
+            ts = cls._thread_ts(thread)
             if ts > 0:
                 stamps.append(ts)
         return stamps
@@ -194,7 +199,21 @@ class ForumActivityHistoryCollector:
         return ""
 
     @staticmethod
+    def _identity_keys(entry: dict[str, Any]) -> list[str]:
+        keys: list[str] = []
+        portrait = str(entry.get("portrait") or "")
+        if portrait:
+            keys.append(portrait)
+        uid = int(entry.get("user_id", 0) or 0)
+        if uid:
+            keys.append(f"uid:{uid}")
+        name = str(entry.get("user_name") or "")
+        if name:
+            keys.append(f"un:{name}")
+        return keys
+
     def _record(
+        self,
         store: dict[str, dict[str, Any]],
         events: list[dict[str, Any]],
         user: Any,
@@ -208,15 +227,26 @@ class ForumActivityHistoryCollector:
             "user_id": int(getattr(user, "user_id", 0) or 0),
             "user_name": str(getattr(user, "user_name", "") or ""),
         }
-        key = ForumActivityHistoryCollector._entry_key(entry)
-        if not key:
+        keys = self._identity_keys(entry)
+        if not keys:
             return
-        if key not in store:
-            store[key] = {"user_key": key, **entry}
+        # Prefer portrait as canonical; union every observed alias so the same
+        # person is never split into uid:/portrait/un: rows.
+        portrait = entry["portrait"]
+        canonical = portrait or self._identity.get(keys[0], keys[0])
+        for alias in keys:
+            self._identity[alias] = canonical
+        existing = store.get(canonical)
+        if existing is None:
+            store[canonical] = {"user_key": canonical, **entry}
+        else:
+            for field in ("portrait", "user_id", "user_name"):
+                if entry[field]:
+                    existing[field] = entry[field]
         if ts > 0:
             events.append(
                 {
-                    "user_key": key,
+                    "user_key": canonical,
                     "user_id": entry["user_id"],
                     "portrait": entry["portrait"],
                     "user_name": entry["user_name"],
@@ -226,7 +256,7 @@ class ForumActivityHistoryCollector:
             )
 
     async def _locate_start_page(
-        self, forum_name: str, end_ts: int, sort: str, total_page: int, max_pages: int, rn: int
+        self, forum_name: str, end_ts: int, total_page: int, max_pages: int, rn: int
     ) -> int | None:
         """Binary-search the first page whose oldest thread is at/older than ``end_ts``.
 
@@ -235,7 +265,7 @@ class ForumActivityHistoryCollector:
         window.
         """
         client = self.gateway.client
-        thread_sort = _THREAD_SORT_REPLY if sort == "reply" else _THREAD_SORT_CREATE
+        thread_sort = _THREAD_SORT_CREATE
         upper = min(total_page, max_pages)
         if upper <= 0:
             return None
@@ -254,7 +284,7 @@ class ForumActivityHistoryCollector:
             if not objs:
                 hi = mid - 1
                 continue
-            stamps = self._valid_stamps(objs, sort)
+            stamps = self._valid_stamps(objs)
             if not stamps:
                 # Page contains only pinned / zero-timestamp threads: no usable
                 # ordering signal, so move toward older pages.
@@ -267,6 +297,44 @@ class ForumActivityHistoryCollector:
                 lo = mid + 1
         return start_page
 
+    async def _locate_post_page(
+        self, tid: int, end_ts: int, total_page: int, rn: int, max_reply_pages: int
+    ) -> int:
+        """Find the first reply page whose oldest floor is at/older than ``end_ts``.
+
+        Replies are newest-first; without this, a thread bumped by hundreds of
+        post-window replies would exhaust the page budget on newer pages and
+        miss every in-window floor.
+        """
+        if total_page <= max_reply_pages:
+            return 1
+        client = self.gateway.client
+        lo, hi = 1, total_page
+        best = total_page
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            res = await self.gateway.call(
+                client.get_posts,
+                tid,
+                pn=mid,
+                rn=rn,
+                sort=_POST_SORT_DESC,
+                with_comments=False,
+                comment_rn=1,
+            )
+            posts = list(getattr(res, "objs", []) or [])
+            stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
+            stamps = [ts for ts in stamps if ts > 0]
+            if not stamps:
+                hi = mid - 1
+                continue
+            if min(stamps) <= end_ts:
+                best = mid
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        return best
+
     async def _collect_thread_replies(
         self,
         thread: Any,
@@ -278,15 +346,31 @@ class ForumActivityHistoryCollector:
         comment_limit: int,
         max_reply_pages: int,
         rn: int,
-    ) -> int:
+    ) -> tuple[int, bool]:
         client = self.gateway.client
         tid = int(getattr(thread, "tid", 0) or 0)
         if not tid or int(getattr(thread, "reply_num", 0) or 0) <= 0:
-            return 0
+            return 0, False
         min_start = periods[0].start_ts
+        end_ts = periods[-1].end_ts
+        thread_last = int(getattr(thread, "last_time", 0) or 0)
+        first = await self.gateway.call(
+            client.get_posts,
+            tid,
+            pn=1,
+            rn=rn,
+            sort=_POST_SORT_DESC,
+            with_comments=False,
+            comment_rn=1,
+        )
+        total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
+        start_page = await self._locate_post_page(tid, end_ts, total_page, rn, max_reply_pages)
+
         counted = 0
-        pn = 1
-        while pn <= max_reply_pages:
+        pn = start_page
+        scanned = 0
+        truncated = False
+        while pn <= total_page and scanned < max_reply_pages:
             res = await self.gateway.call(
                 client.get_posts,
                 tid,
@@ -299,8 +383,8 @@ class ForumActivityHistoryCollector:
             posts = list(getattr(res, "objs", []) or [])
             if not posts:
                 break
+            scanned += 1
             stamps = [int(getattr(p, "create_time", 0) or 0) for p in posts]
-            thread_last = int(getattr(thread, "last_time", 0) or 0)
             if max(stamps) < min_start and (
                 not with_comments or thread_last < min_start
             ):
@@ -322,7 +406,9 @@ class ForumActivityHistoryCollector:
             if not getattr(res, "has_more", False):
                 break
             pn += 1
-        return counted
+        if pn <= total_page and scanned >= max_reply_pages:
+            truncated = True  # budget exhausted while older floors may remain
+        return counted, truncated
 
     async def collect_forum_activity_history(
         self,
@@ -348,6 +434,9 @@ class ForumActivityHistoryCollector:
     ) -> ActivityHistoryDataset:
         if not periods:
             raise ValueError("至少需要一个时间段")
+        if sort != "create":
+            raise ValueError("activity 仅支持按发布时间（sort=create）采集，reply 模式已移除")
+        self._identity = {}
         periods = sorted(periods, key=lambda p: p.start_ts)
         min_start = periods[0].start_ts
         max_end = periods[-1].end_ts
@@ -358,11 +447,11 @@ class ForumActivityHistoryCollector:
         max_reply_pages = max(1, int(max_reply_pages))
 
         client = self.gateway.client
-        thread_sort = _THREAD_SORT_REPLY if sort == "reply" else _THREAD_SORT_CREATE
+        thread_sort = _THREAD_SORT_CREATE
 
         first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
         total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
-        start_page = await self._locate_start_page(forum_name, max_end, sort, total_page, max_pages, rn)
+        start_page = await self._locate_start_page(forum_name, max_end, total_page, max_pages, rn)
 
         notes = [
             "本模式按真实发帖时间（线程/回复/楼中楼 create_time）划分时间段，时间精度高于按成员顺序的近似模式；"
@@ -397,6 +486,14 @@ class ForumActivityHistoryCollector:
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
         events: list[dict[str, Any]] = list(prior_events or [])
         for event in events:
+            keys = self._identity_keys(event)
+            if not keys:
+                continue
+            canonical = str(event.get("portrait") or "") or self._identity.get(keys[0], keys[0])
+            for alias in keys:
+                self._identity[alias] = canonical
+            event["user_key"] = canonical
+        for event in events:
             idx = self._period_index(periods, int(event["ts"]))
             if idx is not None:
                 stores[idx].setdefault(event["user_key"], {
@@ -408,6 +505,7 @@ class ForumActivityHistoryCollector:
         truncated = False
         stopped_by_time = False
         reply_failures = 0
+        reply_truncated_any = False
         last_page = min(total_page, max_pages)
         cursor = resume_cursor or {}
         pn = max(start_page, int(cursor.get("last_page_done", 0) or 0) + 1)
@@ -419,7 +517,7 @@ class ForumActivityHistoryCollector:
             if not threads:
                 stopped_by_time = True
                 break
-            stamps = self._valid_stamps(threads, sort)
+            stamps = self._valid_stamps(threads)
             if not stamps:
                 pn += 1
                 continue
@@ -441,7 +539,7 @@ class ForumActivityHistoryCollector:
                     self._record(stores[idx], events, getattr(thread, "user", None), created, "thread")
                 if self._overlaps(periods, created, last):
                     try:
-                        dataset.posts_scanned += await self._collect_thread_replies(
+                        counted, reply_truncated = await self._collect_thread_replies(
                             thread,
                             periods,
                             stores,
@@ -451,12 +549,15 @@ class ForumActivityHistoryCollector:
                             max_reply_pages=max_reply_pages,
                             rn=rn,
                         )
+                        dataset.posts_scanned += counted
+                        if reply_truncated:
+                            reply_truncated_any = True
                     except Exception as exc:  # noqa: BLE001
                         reply_failures += 1
                         logger.warning("thread %s replies failed: %s", getattr(thread, "tid", "?"), exc)
                 if progress_cb is not None:
                     progress_cb(done_threads, max_threads)
-            if on_page is not None and len(events) > page_events_start:
+            if on_page is not None:
                 on_page(
                     events[page_events_start:],
                     {
@@ -473,6 +574,8 @@ class ForumActivityHistoryCollector:
         if not stopped_by_time and last_page < total_page:
             truncated = True  # stopped by page budget before reaching the window floor
         if reply_failures:
+            truncated = True
+        if reply_truncated_any:
             truncated = True
         dataset.truncated = truncated
         dataset.events = events
@@ -542,7 +645,14 @@ class ForumActivityHistoryCollector:
             existing_samples = list(
                 (existing_samples_by_period[i] if existing_samples_by_period and i < len(existing_samples_by_period) else [])
             )
-            existing_keys = {s.profile.canonical_key for s in existing_samples}
+            existing_keys: set[str] = set()
+            for s in existing_samples:
+                existing_keys.update(self._identity_keys({
+                    "portrait": s.profile.portrait,
+                    "user_id": s.profile.user_id,
+                    "user_name": s.profile.user_name,
+                }))
+                existing_keys.add(s.profile.canonical_key)
             entries = sorted(
                 (e for e in stores[i].values() if e["user_key"] not in existing_keys),
                 key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
@@ -595,6 +705,32 @@ class ForumActivityHistoryCollector:
                 }
                 for old, profile in remap.items()
             }
+        # Normalize once more (profile resolution may have upgraded uid: to a
+        # portrait), then recompute weights/member_count on the unified keys.
+        for old, profile in remap.items():
+            self._identity[old] = profile.canonical_key
+            for alias in self._identity_keys({
+                "portrait": profile.portrait,
+                "user_id": profile.user_id,
+                "user_name": profile.user_name,
+            }):
+                self._identity[alias] = profile.canonical_key
+        for event in events:
+            event["user_key"] = self._identity.get(event["user_key"], event["user_key"])
+        unified_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
+        for event in events:
+            idx = self._period_index(periods, int(event["ts"]))
+            if idx is not None:
+                unified_ts[idx].setdefault(event["user_key"], []).append(int(event["ts"]))
+        for i, cohort in enumerate(dataset.cohorts):
+            if i < len(unified_ts):
+                cohort.member_count = len(unified_ts[i])
+            for sample in cohort.samples:
+                key = sample.profile.canonical_key
+                sample.weight = temporal_activity_weight(
+                    unified_ts[i].get(key, []) if i < len(unified_ts) else [],
+                    activity_window_hours,
+                )
         if progress_cb is not None:
             progress_cb(1, 1)  # signal completion (thread-phase progress is monotonic)
         return dataset

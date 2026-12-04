@@ -18,12 +18,12 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     """Robustly parse the first valid JSON object from an LLM response."""
     if not isinstance(text, str):
         raise ValueError("LLM 返回内容不是文本")
-    # Try every fenced block plus the raw text, so a malformed first fence does
-    # not prevent fallback scanning of the rest.
-    candidates = re.findall(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL)
-    candidates.append(text)
     decoder = json.JSONDecoder()
-    for candidate in candidates:
+    best: dict[str, Any] | None = None
+    best_len = -1
+
+    def _consider(candidate: str) -> None:
+        nonlocal best, best_len
         cleaned = candidate.strip()
         index = cleaned.find("{")
         while index != -1:
@@ -33,8 +33,25 @@ def _extract_json_block(text: str) -> dict[str, Any]:
                 index = cleaned.find("{", index + 1)
                 continue
             if isinstance(obj, dict):
-                return obj
+                size = len(json.dumps(obj, ensure_ascii=False))
+                if size > best_len:
+                    best, best_len = obj, size
             index = cleaned.find("{", index + 1)
+
+    # Whole payload first (no fences / pure JSON).
+    _consider(text)
+    # Outer fence only: avoid truncating a JSON string that itself contains ```.
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, count=1)
+    if stripped.endswith("```"):
+        stripped = stripped[:-3]
+    _consider(stripped)
+    # Every fenced block as a fallback.
+    for block in re.findall(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL):
+        _consider(block)
+    if best is not None:
+        return best
     raise ValueError("LLM 未返回合法 JSON 对象")
 
 
@@ -87,10 +104,9 @@ class AsyncLLMClient:
         self, system_prompt: str, user_prompt: str
     ) -> dict[str, Any]:
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.config.api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
         payload = {
             "model": self.config.model,
             "temperature": self.config.temperature,
@@ -100,7 +116,16 @@ class AsyncLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        data = await self._post_with_retry(url, headers=headers, payload=payload)
+        try:
+            data = await self._post_with_retry(url, headers=headers, payload=payload)
+        except httpx.HTTPStatusError as exc:
+            # Some Ollama / inference gateways reject response_format with 400/422.
+            if exc.response.status_code in (400, 422) and "response_format" in payload:
+                fallback = dict(payload)
+                fallback.pop("response_format", None)
+                data = await self._post_with_retry(url, headers=headers, payload=fallback)
+            else:
+                raise
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
             raise ValueError("LLM 响应缺少 choices")
@@ -115,7 +140,7 @@ class AsyncLLMClient:
         if "openai.com" in base:
             # Mislabelled default: never send a Gemini key to OpenAI.
             base = _DEFAULT_GEMINI_BASE
-        url = f"{base}/models/{self.config.model}:generateContent"
+        url = f"{base}/models/{self.config.model.removeprefix('models/')}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.config.api_key,
@@ -137,7 +162,9 @@ class AsyncLLMClient:
         if not isinstance(parts, list) or not parts:
             raise ValueError("Gemini 响应缺少 parts.text")
         text = "".join(
-            part.get("text", "") for part in parts if isinstance(part, dict) and part.get("text")
+            part.get("text", "")
+            for part in parts
+            if isinstance(part, dict) and part.get("text") and not part.get("thought")
         )
         if not text.strip():
             raise ValueError("Gemini 响应 parts.text 为空")

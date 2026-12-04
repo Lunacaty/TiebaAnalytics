@@ -66,7 +66,7 @@ class TestArchiveApi(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertGreaterEqual(res.json()["total"], 1)
         self.assertEqual(
-            self.client.get("/api/v1/archive/search", params={"kind": "bad", "q": "x"}).status_code, 400
+            self.client.get("/api/v1/archive/search", params={"kind": "bad", "q": "x"}).status_code, 422
         )
 
     def test_events(self) -> None:

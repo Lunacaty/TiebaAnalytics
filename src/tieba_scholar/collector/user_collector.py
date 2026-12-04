@@ -78,7 +78,9 @@ class UserCollector:
         if not profile.portrait and not profile.user_id:
             try:
                 uinfo = await self.gateway.call(client.get_user_info, identifier)
-                profile = _extract_profile(uinfo, identifier)
+                candidate = _extract_profile(uinfo, identifier)
+                if candidate.portrait or candidate.user_id:
+                    profile = candidate
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_info failed for %s: %s", identifier, exc)
 
@@ -90,7 +92,9 @@ class UserCollector:
         if not profile.portrait and not profile.user_id and is_numeric:
             try:
                 uinfo = await self.gateway.call(client.tieba_uid2user_info, int(identifier))
-                profile = _extract_profile(uinfo, identifier)
+                candidate = _extract_profile(uinfo, identifier)
+                if candidate.portrait or candidate.user_id:
+                    profile = candidate
             except Exception as exc:  # noqa: BLE001
                 logger.debug("tieba_uid2user_info failed for %s: %s", identifier, exc)
         return profile
@@ -109,6 +113,7 @@ class UserCollector:
         client = self.gateway.client
         records: dict[str, FollowForumRecord] = {}
         privacy_hidden = False
+        network_error: Exception | None = None
 
         for pn in range(1, max_pages + 1):
             try:
@@ -141,6 +146,7 @@ class UserCollector:
             except Exception as exc:  # noqa: BLE001
                 # A transient network/timeout error must NOT be recorded as privacy-hidden.
                 logger.debug("get_follow_forums failed for %s pn=%d: %s", id_arg, pn, exc)
+                network_error = exc
                 break
 
         # Fallback to PC endpoint if app endpoint returned empty/hidden
@@ -170,7 +176,10 @@ class UserCollector:
                         break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
+                network_error = network_error or exc
 
+        if not records and network_error is not None:
+            raise RuntimeError(f"关注吧抓取失败（瞬态网络错误）: {id_arg}") from network_error
         return list(records.values()), (privacy_hidden and len(records) == 0)
 
     async def fetch_user_threads(
@@ -218,7 +227,7 @@ class UserCollector:
                     break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_threads failed for %s pn=%d: %s", id_arg, pn, exc)
-                break
+                raise RuntimeError(f"主题帖抓取失败（瞬态网络错误）: {id_arg}") from exc
         return sorted(threads.values(), key=lambda x: x.create_time, reverse=True)
 
     async def fetch_user_posts(
@@ -255,10 +264,13 @@ class UserCollector:
                         fname = str(getattr(p, "fname", "") or "")
                         if not fname and fid and fid not in fid_name_cache and hasattr(client, "get_fname"):
                             try:
-                                fname = str(await self.gateway.call(client.get_fname, fid) or "")
+                                resolved = str(await self.gateway.call(client.get_fname, fid) or "")
                             except Exception:  # noqa: BLE001
-                                fname = ""
-                            fid_name_cache[fid] = fname
+                                resolved = ""
+                            if resolved:
+                                # Never negative-cache a transient failure.
+                                fname = resolved
+                                fid_name_cache[fid] = resolved
                         elif not fname and fid in fid_name_cache:
                             fname = fid_name_cache[fid]
 
@@ -286,7 +298,7 @@ class UserCollector:
                     break
             except Exception as exc:  # noqa: BLE001
                 logger.debug("get_user_posts failed for %s pn=%d: %s", id_arg, pn, exc)
-                break
+                raise RuntimeError(f"回复抓取失败（瞬态网络错误）: {id_arg}") from exc
         return sorted(posts.values(), key=lambda x: x.create_time, reverse=True)
 
     async def fetch_social_relations(
@@ -345,7 +357,7 @@ class UserCollector:
                         break
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("%s failed for %s pn=%d: %s", method_name, id_arg, pn, exc)
-                    break
+                    raise RuntimeError(f"{method_name} 抓取失败（瞬态网络错误）: {id_arg}") from exc
 
         return followings, followers
 

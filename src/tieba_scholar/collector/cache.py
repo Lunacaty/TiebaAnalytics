@@ -17,6 +17,8 @@ Reuse rule ("如果统计要求的时间不是新的就复用旧数据"):
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
 import logging
 import random
@@ -44,10 +46,36 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
+def _serialized(method):
+    """Serialize concurrent identical collection calls (single-flight per key)."""
+
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        loop_key = id(asyncio.get_running_loop())
+        key = (loop_key, method.__name__, repr(args), repr(sorted(kwargs.items())))
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        async with lock:
+            return await method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class CollectionService:
     def __init__(self, db: ScholarDatabase, gateway: TiebaGateway) -> None:
         self.db = db
         self.gateway = gateway
+        self._locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+
+    def _mark_interrupted(self, run_key: str, exc: BaseException) -> None:
+        if isinstance(exc, (ValueError, TypeError)):
+            self.db.update_run(run_key, stage="failed", status="failed")
+        elif isinstance(exc, asyncio.CancelledError):
+            self.db.update_run(run_key, stage="cancelled", status="running")
+        else:
+            self.db.update_run(run_key, stage="interrupted", status="running")
 
     # ------------------------------------------------------------------ #
     # Cache helpers
@@ -81,6 +109,7 @@ class CollectionService:
     # ------------------------------------------------------------------ #
     # Forum composition
     # ------------------------------------------------------------------ #
+    @_serialized
     async def forum_composition(
         self,
         forum_name: str,
@@ -126,8 +155,8 @@ class CollectionService:
                 existing_samples=existing,
                 on_sample=lambda sample: self.db.add_partial_samples(run_key, [sample]),
             )
-        except Exception:
-            self.db.update_run(run_key, stage="interrupted", status="running")
+        except BaseException as exc:
+            self._mark_interrupted(run_key, exc)
             raise
         self.db.save_forum_snapshot(meta, samples)
         self.db.put_cache(
@@ -144,6 +173,7 @@ class CollectionService:
     # ------------------------------------------------------------------ #
     # User dataset
     # ------------------------------------------------------------------ #
+    @_serialized
     async def user_dataset(
         self,
         identifier: str | int,
@@ -183,6 +213,8 @@ class CollectionService:
                     base_dataset = self.db.load_user_dataset(user_key)
                 except KeyError:
                     base_dataset = None
+                if base_dataset is None:
+                    completed = []  # never skip resources without their data
         self.db.start_run(run_key, "user_dataset", {
             "identifier": identifier, "thread_pages": thread_pages,
             "post_pages": post_pages, "follow_forum_pages": follow_forum_pages,
@@ -208,8 +240,8 @@ class CollectionService:
                 base_dataset=base_dataset,
                 on_update=_on_update,
             )
-        except Exception:
-            self.db.update_run(run_key, stage="interrupted", status="running")
+        except BaseException as exc:
+            self._mark_interrupted(run_key, exc)
             raise
         self.db.save_user_dataset(dataset)
         self.db.put_cache(
@@ -226,6 +258,7 @@ class CollectionService:
     # ------------------------------------------------------------------ #
     # Member-order history
     # ------------------------------------------------------------------ #
+    @_serialized
     async def member_history(
         self,
         forum_name: str,
@@ -254,19 +287,46 @@ class CollectionService:
                     pass
 
         existing_cohorts: list[CohortData] = []
+        saved_cursor: dict[str, Any] = {}
+        bounds: list[tuple[int, int]] | None = None
         if run is not None and run.get("status") == "running" and not restart:
+            try:
+                saved_cursor = json.loads(run.get("cursor_json") or "{}")
+            except ValueError:
+                saved_cursor = {}
             partial = self.db.get_cache(partial_key)
             if partial and partial.get("payload_json"):
                 try:
                     existing_cohorts = ForumHistoryDataset.from_payload(json.loads(partial["payload_json"])).cohorts
                 except (ValueError, KeyError, TypeError):
                     existing_cohorts = []
+            raw_bounds = saved_cursor.get("bounds")
+            if isinstance(raw_bounds, list) and raw_bounds:
+                try:
+                    bounds = [(int(s), int(e)) for s, e in raw_bounds]
+                except (TypeError, ValueError):
+                    bounds = None
         self.db.start_run(run_key, "member_history", {
             "forum": forum_name, "cohorts": cohorts, "sample": sample_per_cohort,
             "max_pages": max_pages, "follow_forum_pages": follow_forum_pages,
-        }, cursor={"done_cohorts": len(existing_cohorts)})
+        }, cursor={"done_cohorts": len(existing_cohorts), "bounds": bounds or []})
 
         collected: list[CohortData] = []
+        current_bounds: list[tuple[int, int]] = list(bounds or [])
+        current_total: int = int(saved_cursor.get("total", 0) or 0)
+
+        def _on_bounds(new_bounds: list[tuple[int, int]], total: int) -> None:
+            nonlocal current_bounds, current_total
+            current_bounds = list(new_bounds)
+            current_total = int(total)
+            self.db.update_run(
+                run_key, stage="cohort",
+                cursor={
+                    "done_cohorts": len(existing_cohorts) + len(collected),
+                    "bounds": [[s, e] for s, e in current_bounds],
+                    "total": current_total,
+                },
+            )
 
         def _on_cohort(cohort: CohortData) -> None:
             collected.append(cohort)
@@ -278,7 +338,14 @@ class CollectionService:
                 partial_key, "member_history_partial", {"run": run_key},
                 payload=partial_ds.to_payload(), coverage_end_ts=int(time.time()),
             )
-            self.db.update_run(run_key, stage="cohort", cursor={"done_cohorts": len(existing_cohorts) + len(collected)})
+            self.db.update_run(
+                run_key, stage="cohort",
+                cursor={
+                    "done_cohorts": len(existing_cohorts) + len(collected),
+                    "bounds": [[s, e] for s, e in current_bounds],
+                    "total": current_total,
+                },
+            )
             self.db.save_profiles_and_follows_batch(
                 [(s.profile, s.followed_forums) for s in cohort.samples]
             )
@@ -292,10 +359,12 @@ class CollectionService:
                 follow_forum_pages=follow_forum_pages,
                 resume_from=len(existing_cohorts),
                 existing_cohorts=existing_cohorts,
+                bounds=bounds,
+                on_bounds=_on_bounds,
                 on_cohort=_on_cohort,
             )
-        except Exception:
-            self.db.update_run(run_key, stage="interrupted", status="running")
+        except BaseException as exc:
+            self._mark_interrupted(run_key, exc)
             raise
         self.db.save_profiles_and_follows_batch(
             [
@@ -304,16 +373,19 @@ class CollectionService:
                 for sample in cohort.samples
             ]
         )
-        self.db.put_cache(
-            key,
-            "member_history",
-            {"forum": forum_name, "cohorts": cohorts, "sample": sample_per_cohort,
-             "max_pages": max_pages, "follow_forum_pages": follow_forum_pages},
-            payload=dataset.to_payload(),
-            coverage_end_ts=int(time.time()),
-        )
+        if not dataset.truncated:
+            self.db.put_cache(
+                key,
+                "member_history",
+                {"forum": forum_name, "cohorts": cohorts, "sample": sample_per_cohort,
+                 "max_pages": max_pages, "follow_forum_pages": follow_forum_pages},
+                payload=dataset.to_payload(),
+                coverage_end_ts=int(time.time()),
+            )
         self.db.finish_run(run_key)
         self.db.delete_cache_entry(partial_key)
+        if dataset.truncated:
+            dataset.note += " 成员列表不完整，未写入长期缓存（下次将重新采集）。"
         return dataset
 
     # ------------------------------------------------------------------ #
@@ -333,8 +405,11 @@ class CollectionService:
         sort: str,
         max_users_per_period: int,
         activity_window_hours: float = 8.0,
+        with_comments: bool = True,
     ) -> ActivityHistoryDataset:
         events = self.db.get_activity_events(forum_name, periods[0].start_ts, periods[-1].end_ts)
+        if not with_comments:
+            events = [ev for ev in events if str(ev.get("kind") or "") != "comment"]
         period_ts: list[dict[str, list[int]]] = [dict() for _ in periods]
         stores: list[dict[str, dict[str, Any]]] = [dict() for _ in periods]
         for ev in events:
@@ -412,6 +487,7 @@ class CollectionService:
             cohorts=cohorts,
         )
 
+    @_serialized
     async def activity_history(
         self,
         forum_name: str,
@@ -445,7 +521,7 @@ class CollectionService:
         run_key = (
             f"run:activity:{forum_name}|{sort}|{period_sig}|m{max_pages}|t{max_threads}"
             f"|c{int(with_comments)}|cl{comment_limit}|rp{max_reply_pages}|w{activity_window_hours}"
-            f"|u{max_users_per_period}|f{follow_forum_pages}"
+            f"|u{max_users_per_period}|f{follow_forum_pages}|rn{rn}"
         )
         if restart:
             self.db.clear_run(run_key)
@@ -463,24 +539,44 @@ class CollectionService:
                 and abs(float(row.get("weight_window", 0) or 0) - float(activity_window_hours)) < 1e-6
             )
 
+        def _end_ok(row: dict[str, Any]) -> bool:
+            end = int(row["end_ts"])
+            if end >= effective_end:
+                return True
+            # A "current" request can reuse slightly older coverage within TTL,
+            # instead of missing forever because effective_end increases each second.
+            return end_ts >= now - 3600 and end >= now - max_age_seconds
+
+        def _fresh(row: dict[str, Any]) -> bool:
+            if int(row["end_ts"]) >= now - 3600:
+                return self._age_seconds(row.get("fetched_at", "")) <= max_age_seconds
+            return True  # historical windows are immutable
+
         covering = next(
             (
                 r for r in ranges
                 if _depth_ok(r)
                 and int(r["start_ts"]) <= start_ts
-                and int(r["end_ts"]) >= effective_end
+                and _end_ok(r)
+                and _fresh(r)
             ),
             None,
         )
         covered = covering is not None
-        # A window whose coverage reaches the present is only valid while fresh;
-        # historical windows can be reused indefinitely.
-        if covered and int(covering["end_ts"]) >= now - 3600:
-            covered = self._age_seconds(covering.get("fetched_at", "")) <= max_age_seconds
         if covered and not refresh and not restart and not has_resume:
-            return self._dataset_from_events(
-                forum_name, periods, sort, max_users_per_period, activity_window_hours
+            cached = self._dataset_from_events(
+                forum_name, periods, sort, max_users_per_period, activity_window_hours,
+                with_comments=with_comments,
             )
+            target_met = all(
+                cohort.sampled >= min(cohort.member_count, max_users_per_period)
+                for cohort in cached.cohorts
+            )
+            if target_met:
+                return cached
+            # A coarser earlier window may have archived only a fraction of the
+            # users needed for this finer split; fall through and collect. Do not
+            # silently return a biased/under-sampled dataset.
 
         cursor: dict[str, Any] = {}
         prior_events: list[dict[str, Any]] = []
@@ -527,8 +623,8 @@ class CollectionService:
                 existing_samples_by_period=existing_by_period,
                 on_sample_period=_on_sample_period,
             )
-        except Exception:
-            self.db.update_run(run_key, stage="interrupted", status="running")
+        except BaseException as exc:
+            self._mark_interrupted(run_key, exc)
             raise
         self.db.add_activity_events(forum_name, dataset.events)
         if dataset.event_remap:

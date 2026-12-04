@@ -23,7 +23,7 @@ def _pick_cjk_font() -> str:
     for name in (
         "Microsoft YaHei", "SimHei", "PingFang SC", "Noto Sans CJK SC",
         "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei",
-        "Noto Serif CJK SC", "DejaVu Sans",
+        "Noto Serif CJK SC",
     ):
         if name in available:
             return name
@@ -42,10 +42,12 @@ matplotlib.rcParams["axes.unicode_minus"] = False
 def _fig_to_b64(fig: Figure) -> str:
     buf = io.BytesIO()
     try:
-        FigureCanvasAgg(fig).print_png(buf)
+        FigureCanvasAgg(fig)
+        fig.savefig(buf, format="png", bbox_inches="tight")
         return base64.b64encode(buf.getvalue()).decode("ascii")
     finally:
         buf.close()
+        fig.clear()
 
 
 def plot_forum_composition_ci(report: ForumAnalyticsReport, top_n: int = 15) -> str:
@@ -99,8 +101,10 @@ def plot_forum_level_distribution(report: ForumAnalyticsReport) -> str:
 def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
     """7x24 temporal activity heatmap (CST)."""
     mat = np.asarray(report.heatmap_7x24, dtype=float)
-    if mat.shape != (7, 24) or not np.isfinite(mat).any() or float(np.nansum(mat)) == 0.0:
+    if mat.shape != (7, 24) or float(np.nansum(mat)) == 0.0:
         return ""
+    if not np.isfinite(mat).all():
+        mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
     fig = Figure(figsize=(9.2, 3.2))
     ax = fig.subplots()
     im = ax.imshow(mat, aspect="auto", cmap="YlGnBu")
@@ -109,8 +113,9 @@ def plot_user_activity_heatmap(report: UserAnalyticsReport) -> str:
     ax.set_xticks(range(0, 24, 2))
     ax.set_xticklabels([f"{h:02d}h" for h in range(0, 24, 2)], fontsize=8.5)
     ax.set_xlabel("Hour of Day (UTC+8 / CST)", fontsize=9.5)
+    peak_txt = f"{report.peak_hour_cst:02d}:00" if report.peak_hour_cst is not None else "--"
     ax.set_title(
-        f"Temporal Activity Heatmap (Peak={report.peak_hour_cst:02d}:00, Burstiness B={report.burstiness:.2f})",
+        f"Temporal Activity Heatmap (Peak={peak_txt}, Burstiness B={report.burstiness:.2f})",
         fontsize=10.5,
         fontweight="bold",
     )

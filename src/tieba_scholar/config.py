@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 # Sampling caps (statistics must never silently drop the tail; exceed -> uniform sample).
 DEFAULT_SAMPLE_CAP = 7000
@@ -72,6 +74,8 @@ def _env_float(name: str, default: float, *, minimum: float | None = None) -> fl
         value = float(raw)
     except (TypeError, ValueError):
         value = default
+    if not math.isfinite(value):
+        value = default
     if minimum is not None:
         value = max(minimum, value)
     return value
@@ -105,6 +109,9 @@ class LLMConfig:
     temperature: float = 0.2
     timeout: float = 60.0
 
+    def __post_init__(self) -> None:
+        self.provider = (self.provider or "").strip().lower()
+
     @property
     def is_configured(self) -> bool:
         if self.provider == "offline":
@@ -114,8 +121,11 @@ class LLMConfig:
         # Local providers (Ollama / loopback OpenAI-compatible) need no key.
         if self.provider == "ollama":
             return True
-        lowered = self.base_url.lower()
-        return any(host in lowered for host in ("localhost", "127.0.0.1", "0.0.0.0"))
+        try:
+            host = (urlparse(self.base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
 
 @dataclass(slots=True)
@@ -131,7 +141,7 @@ class AppConfig:
         load_dotenv(dotenv_path)
         bduss = _env_str("TIEBA_BDUSS") or _env_str("BDUSS")
         stoken = _env_str("TIEBA_STOKEN") or _env_str("STOKEN")
-        provider = _env_str("LLM_PROVIDER", "openai_compatible")
+        provider = _env_str("LLM_PROVIDER", "openai_compatible").strip().lower()
         base_url = _env_str("LLM_BASE_URL", "")
         if not base_url:
             if provider == "gemini":

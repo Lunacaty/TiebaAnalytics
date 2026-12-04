@@ -103,6 +103,7 @@ def build_composition_table(
     exclude_forums: set[str] | None = None,
     min_component_share: float = 0.0,
     min_component_count: int = 0,
+    protected_forums: set[str] | None = None,
 ) -> CompositionTable:
     """Aggregate per-forum member samples into a forum x context-forum count table.
 
@@ -120,8 +121,9 @@ def build_composition_table(
         for sample in samples_by_forum[forum]:
             if getattr(sample, "privacy_hidden", False):
                 continue
-            weight = float(getattr(sample, "weight", 1.0) or 1.0)
-            if weight <= 0:
+            raw_weight = getattr(sample, "weight", 1.0)
+            weight = 1.0 if raw_weight is None else float(raw_weight)
+            if not math.isfinite(weight) or weight <= 0:
                 continue
             qualified = [f for f in sample.followed_forums if f.level >= level_to_valid]
             usable = [
@@ -133,7 +135,11 @@ def build_composition_table(
             if not usable:
                 continue
             valid_weight += weight
+            seen: set[str] = set()
             for ff in usable:
+                if ff.fname in seen:
+                    continue
+                seen.add(ff.fname)
                 counter[ff.fname] += weight
         counters[forum] = counter
         valid_members.append(valid_weight)
@@ -150,7 +156,10 @@ def build_composition_table(
         for i in range(len(forums)):
             threshold = max(float(min_component_count), float(min_component_share) * valid_members[i])
             for j in range(len(contexts)):
-                if counts[i, j] >= threshold:
+                if (
+                    contexts[j] in (protected_forums or set())
+                    or counts[i, j] >= threshold
+                ):
                     filtered[i, j] = counts[i, j]
         keep = [j for j in range(len(contexts)) if filtered[:, j].sum() > 0]
         contexts = [contexts[j] for j in keep]
@@ -246,7 +255,12 @@ def pairwise_affinity(
         for j in range(i + 1, n):
             cos = _cosine(vectors[i], vectors[j])
             jsd = _jsd(props[i], props[j])
-            bha = float(np.sum(np.sqrt(props[i] * props[j])))
+            if float(props[i].sum()) <= 0 and float(props[j].sum()) <= 0:
+                bha = 1.0  # two identical empty distributions are maximally similar
+            elif float(props[i].sum()) <= 0 or float(props[j].sum()) <= 0:
+                bha = 0.0
+            else:
+                bha = max(0.0, min(1.0, float(np.sum(np.sqrt(props[i] * props[j])))))
             scores.append(
                 PairwiseScore(
                     a=table.forums[i],
@@ -557,7 +571,9 @@ def centrifugality(
     if n == 0:
         return [], 0.0
     props = table.proportions()
-    if metric == "hellinger":
+    if props.shape[1] == 0:
+        dists = np.zeros(n, dtype=float)
+    elif metric == "hellinger":
         x = np.sqrt(props)
         centroid = x.mean(axis=0)
         dists = np.linalg.norm(x - centroid, axis=1) / math.sqrt(2.0)
@@ -567,8 +583,8 @@ def centrifugality(
     elif metric == "cosine":
         centroid = props.mean(axis=0)
         dists = np.array([1.0 - max(0.0, _cosine(props[i], centroid)) for i in range(n)])
-    else:  # aitchison
-        x = _clr_rows(props)
+    else:  # aitchison (same CLR geometry as distance_matrix: counts + delta=0.5)
+        x = _clr_rows(table.counts, delta=0.5)
         centroid = x.mean(axis=0)
         dists = np.linalg.norm(x - centroid, axis=1)
 
@@ -648,18 +664,19 @@ def analyze_affinity(
     centrifugality_k: float = 3.0,
 ) -> AffinityReport:
     """Full affinity + distance + family-structure + axis + centrifugality analysis."""
+    requested_axes = list(axes) if axes else []
     table = build_composition_table(
         samples_by_forum,
         level_to_valid=level_to_valid,
         min_component_share=min_component_share,
         min_component_count=min_component_count,
+        protected_forums=set(requested_axes) | set(samples_by_forum.keys()),
     )
     if len(table.forums) < 2:
         raise ValueError("至少需要两个贴吧才能计算亲和度")
     # Default dimension count scales with circle size (2x forums, capped by data).
     if top_k_components is None or int(top_k_components) <= 0:
         top_k_components = max(2, min(len(table.contexts), 2 * len(table.forums)))
-    requested_axes = list(axes) if axes else []
     table = filter_top_components(
         table, int(top_k_components), priority_forums=table.forums, must_keep=requested_axes
     )

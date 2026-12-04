@@ -85,7 +85,7 @@ class UserAnalyticsReport:
     weekday_activity: list[int]
     heatmap_7x24: list[list[int]]
     nocturnal_ratio: float
-    peak_hour_cst: int
+    peak_hour_cst: int | None
     burstiness: float
     active_span_days: float
     text_length_stats: dict[str, float]
@@ -153,9 +153,14 @@ class UserAnalyticsReport:
 
 def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> UserAnalyticsReport:
     """Compute comprehensive quantitative user profile from collected threads, posts, and follows."""
-    sorted_forums = sorted(
+    sorted_forums_raw = sorted(
         dataset.followed_forums, key=lambda x: (x.effective_exp(), x.level), reverse=True
     )
+    seen_forums: set[str] = set()
+    sorted_forums = [
+        f for f in sorted_forums_raw
+        if f.fname and not (f.fname in seen_forums or seen_forums.add(f.fname))
+    ]
     forum_exps = [f.effective_exp() for f in sorted_forums]
     top_forums = [
         {"fname": f.fname, "level": f.level, "exp": f.effective_exp()}
@@ -174,15 +179,25 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
         if p.create_time > 0:
             timestamps.append(p.create_time)
 
+    normalized_ts: list[int] = []
     for ts in timestamps:
-        dt = datetime.fromtimestamp(ts, tz=CST)
+        if ts > 100_000_000_000:  # milliseconds
+            ts //= 1000
+        try:
+            dt = datetime.fromtimestamp(ts, tz=CST)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if dt.year < 2000 or dt.year > 2100:
+            continue
+        normalized_ts.append(ts)
         hourly[dt.hour] += 1
         weekday[dt.weekday()] += 1
         heatmap[dt.weekday()][dt.hour] += 1
+    timestamps = normalized_ts
 
     total_events = len(timestamps)
     nocturnal = sum(hourly[0:6]) / total_events if total_events > 0 else 0.0
-    peak_hour = int(max(range(24), key=lambda h: hourly[h])) if total_events > 0 else 0
+    peak_hour = int(max(range(24), key=lambda h: hourly[h])) if total_events > 0 else None
     span_days = (max(timestamps) - min(timestamps)) / 86400.0 if len(timestamps) >= 2 else 0.0
 
     all_texts: list[str] = []
@@ -223,19 +238,25 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
     avg_replies = sum(t.reply_num for t in dataset.threads) / n_th if n_th else 0.0
     avg_agree = sum(t.agree for t in dataset.threads) / n_th if n_th else 0.0
 
-    following_keys = {
-        key for r in dataset.followings
-        if (key := (str(r.target_portrait or "") or (f"uid:{int(r.target_user_id)}" if int(r.target_user_id or 0) else "")))
-    }
-    follower_keys = {
-        key for r in dataset.followers
-        if (key := (str(r.target_portrait or "") or (f"uid:{int(r.target_user_id)}" if int(r.target_user_id or 0) else "")))
-    }
-    mutual_cnt = len(following_keys & follower_keys)
+    def _relation_ids(r: Any) -> set[str]:
+        portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0]
+        uid = int(getattr(r, "target_user_id", 0) or 0)
+        keys = {portrait} if portrait else set()
+        if uid:
+            keys.add(f"uid:{uid}")
+        return keys
+
+    following_sets = [ids for r in dataset.followings if (ids := _relation_ids(r))]
+    follower_union: set[str] = set()
+    for r in dataset.followers:
+        follower_union.update(_relation_ids(r))
+    mutual_cnt = sum(1 for ids in following_sets if ids & follower_union)
+    following_keys = set().union(*following_sets) if following_sets else set()
+    follower_keys = follower_union
     f_out = max(dataset.profile.follow_num, len(following_keys))
     f_in = max(dataset.profile.fan_num, len(follower_keys))
     ff_ratio = f_in / f_out if f_out > 0 else 0.0
-    reciprocity = mutual_cnt / len(following_keys) if following_keys else 0.0
+    reciprocity = mutual_cnt / len(following_sets) if following_sets else 0.0
 
     return UserAnalyticsReport(
         profile=dataset.profile,

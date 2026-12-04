@@ -176,6 +176,8 @@ class ForumHistoryCollector:
         follow_forum_pages: int = 5,
         resume_from: int = 0,
         existing_cohorts: list[CohortData] | None = None,
+        bounds: list[tuple[int, int]] | None = None,
+        on_bounds: Callable[[list[tuple[int, int]], int], None] | None = None,
         on_cohort: Callable[[CohortData], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ForumHistoryDataset:
@@ -208,35 +210,33 @@ class ForumHistoryCollector:
         if total_listed == 0:
             return dataset
 
-        n_cohorts = max(1, min(cohorts, total_listed))
+        if bounds is not None and len(bounds) > 0:
+            # Freeze the cohort frame across resumes: membership changes between
+            # attempts must not shift already-finished cohort boundaries.
+            bounds = [(int(s), int(e)) for s, e in bounds]
+            n_cohorts = len(bounds)
+            total_listed = max(total_listed, bounds[-1][1])
+            dataset.total_members_listed = total_listed
+        else:
+            n_cohorts = max(1, min(cohorts, total_listed))
+            bounds = []
+            for k in range(n_cohorts):
+                start = (total_listed * k) // n_cohorts
+                end = (total_listed * (k + 1)) // n_cohorts
+                bounds.append((start, end))
         per_cohort = (
             int(sample_per_cohort)
             if sample_per_cohort is not None and int(sample_per_cohort) > 0
-            else max(1, DEFAULT_SAMPLE_CAP // n_cohorts)
+            else max(1, DEFAULT_SAMPLE_CAP // max(1, n_cohorts))
         )
-        bounds: list[tuple[int, int]] = []
-        for k in range(n_cohorts):
-            start = (total_listed * k) // n_cohorts
-            end = (total_listed * (k + 1)) // n_cohorts
-            bounds.append((start, end))
+        if on_bounds is not None:
+            on_bounds(bounds, total_listed)
 
-        # Sample members per cohort (deterministic per forum+cohort).
-        sampled: list[tuple[int, Any]] = []
-        cohort_objs: list[list[Any]] = []
-        for k, (start, end) in enumerate(bounds):
-            if k < resume_from:
-                cohort_objs.append([])  # already archived; skip fetching
-                continue
-            chunk = ordered[start:end]
-            cohort_objs.append(chunk)
-            if not chunk:
-                continue
-            take = min(per_cohort, len(chunk))
-            rng = random.Random(f"{forum_name}:{k}")
-            chosen = rng.sample(chunk, take) if take < len(chunk) else list(chunk)
-            sampled.extend((k, member) for member in chosen)
-
-        total_tasks = len(sampled)
+        total_tasks = sum(
+            min(per_cohort, max(0, min(end, len(ordered)) - start))
+            for k, (start, end) in enumerate(bounds)
+            if k >= resume_from
+        )
         done = 0
 
         async def _build(item: tuple[int, Any]) -> tuple[int, ForumMemberSample] | None:
@@ -271,7 +271,7 @@ class ForumHistoryCollector:
 
             done += 1
             if progress_cb is not None:
-                progress_cb(done, total_tasks)
+                progress_cb(done, max(1, total_tasks))
             return cohort_index, ForumMemberSample(
                 profile=profile,
                 target_forum_level=level,
@@ -279,17 +279,22 @@ class ForumHistoryCollector:
                 privacy_hidden=hidden,
             )
 
-        built = await run_bounded(sampled, _build, limit=self._concurrency())
-        per_cohort: list[list[ForumMemberSample]] = [[] for _ in range(n_cohorts)]
-        for item in built:
-            if item is None:
-                continue
-            cohort_index, sample = item
-            per_cohort[cohort_index].append(sample)
-
+        # One cohort at a time: persist each finished cohort immediately so an
+        # interruption cannot lose all cohorts (previous code buffered every
+        # cohort until the entire run finished).
         for k, (start, end) in enumerate(bounds):
             if k < resume_from:
                 continue
+            chunk = ordered[start:min(end, len(ordered))]
+            if not chunk:
+                continue
+            take = min(per_cohort, len(chunk))
+            rng = random.Random(f"{forum_name}:{k}")
+            chosen = rng.sample(chunk, take) if take < len(chunk) else list(chunk)
+            built = await run_bounded(
+                [(k, member) for member in chosen], _build, limit=self._concurrency()
+            )
+            samples = [item[1] for item in built if item is not None]
             label = f"第{k + 1}批"
             if k == 0:
                 label += "(最早)"
@@ -298,10 +303,10 @@ class ForumHistoryCollector:
             cohort = CohortData(
                 label=label,
                 member_count=end - start,
-                samples=per_cohort[k],
+                samples=samples,
                 start_rank=start,
                 end_rank=end,
-                sampled=len(per_cohort[k]),
+                sampled=len(samples),
             )
             dataset.cohorts.append(cohort)
             if on_cohort is not None:

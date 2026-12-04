@@ -19,7 +19,7 @@ TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具�
   - **离心度（centrifugality）**：到组质心距离（对应生态学 PERMDISP/betadisper 的 beta dispersion），用 `median + k·1.4826·MAD` 稳健阈值判定某吧是否可能不属于该圈子（`--centrifugality-k`）。
     注：稀有成分剔除**无统一学术阈值**；微生物/群落生态常用相对丰度 0.1%–1%（个别 5%），本工具默认 2% 可调；统计上也可用卡方期望频数 ≥5 作为替代准则。
 - **成分发展历史（两种时序）**：
-  - `activity` 模式（**推荐，时间精确**）：按线程/回复/楼中楼的真实 `create_time` 划分日历时间段，只纳入在该时段内发过言的用户——时间保证最可靠，但纯潜水成员不可见；同一用户的多条发帖/评论按**时间窗口对数加权**（`--activity-window-hours`，默认 8h：`1+log2(每条窗口内条数)`），避免短时刷屏/对骂扭曲成分。
+  - `activity` 模式（**推荐，时间精确**）：按线程/回复/楼中楼的真实 `create_time` 划分日历时间段，只纳入在该时段内发过言的用户——时间保证最可靠，但纯潜水成员不可见；同一用户的多条发帖/评论按**时间窗口对数加权**（`--activity-window-hours`，默认 8h：`1+log2(每条窗口内条数)`），避免短时刷屏/对骂扭曲成分。线程按发布时间倒序扫描并二分定位起始页；长帖的回复页也会二分定位，避免「窗口后又被顶几百楼」导致窗口内回复全被跳过。
   - `history` 模式（近似）：按成员列表加入顺序（新→旧）分代，覆盖面更全，但时间是「序数分代」而非日历时间。
 - **用户分析**：历史主题帖与回复/楼中楼、关注贴吧、关注/粉丝关系；24×7 作息热力图、Burstiness、TTR 词汇丰富度、关键词、互动与社交资本指标。
 - **AI 辅助（可选）**：兼容 OpenAI / DeepSeek / Qwen / Ollama 等 OpenAI 兼容接口及 Gemini；未配置密钥时自动回退为规则化统计结论。
@@ -65,8 +65,10 @@ cp .env.example .env
 |---|---|
 | `TIEBA_BDUSS` / `TIEBA_STOKEN` | 贴吧账号凭证（可选） |
 | `TIEBA_MAX_CONCURRENCY` / `TIEBA_RATE_LIMIT_PER_SEC` | 并发上限与令牌桶限速 |
+| `TIEBA_MAX_RETRIES` / `TIEBA_RETRY_BASE_DELAY` | 失败重试次数与指数退避基数 |
+| `TIEBA_SCHOLAR_API_TOKEN` | Web API 鉴权令牌（留空=不鉴权） |
 | `TIEBA_DB_PATH` / `TIEBA_OUTPUT_DIR` | 数据库与报告输出目录 |
-| `LLM_PROVIDER` / `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | AI 服务配置；未配置则使用离线统计基线 |
+| `LLM_PROVIDER` / `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | AI 服务配置；`LLM_BASE_URL` 留空时按 provider 自动选择；未配置则使用离线统计基线 |
 
 ## 四、命令行用法
 

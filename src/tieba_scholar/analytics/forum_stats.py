@@ -118,7 +118,7 @@ class ForumComparisonItem:
     rate_b: float
     diff_pp: float  # percentage points (A - B) * 100
     log2_odds_ratio: float
-    chi2_stat: float
+    chi2_stat: float | None
     p_value: float
     q_value_fdr: float
     significant: bool
@@ -193,22 +193,25 @@ def analyze_forum_snapshot(
     for s in samples:
         if s.privacy_hidden:
             continue
-        qualified_ff = [f for f in s.followed_forums if f.level >= meta.level_to_valid]
-        if not qualified_ff:
-            continue
-        valid_user_count += 1
-        followed_counts.append(len(qualified_ff))
-        fset: set[str] = set()
-        for ff in qualified_ff:
-            if not ff.fname:
+        by_name: dict[str, Any] = {}
+        for ff in s.followed_forums:
+            if not ff.fname or ff.level < meta.level_to_valid:
                 continue
             if exclude_target_forum and ff.fname == meta.forum_name:
                 continue
-            if ff.fname in fset:
-                continue  # de-duplicate within a single user
-            fset.add(ff.fname)
-            forum_levels[ff.fname].append(ff.level)
-            forum_exps[ff.fname].append(ff.effective_exp())
+            prev = by_name.get(ff.fname)
+            # Duplicate follow records: keep the highest level (and exp as tie-break).
+            if prev is None or (ff.level, ff.effective_exp()) > (prev.level, prev.effective_exp()):
+                by_name[ff.fname] = ff
+        if not by_name:
+            continue
+        valid_user_count += 1
+        followed_counts.append(len(by_name))
+        fset: set[str] = set()
+        for fname, ff in by_name.items():
+            fset.add(fname)
+            forum_levels[fname].append(ff.level)
+            forum_exps[fname].append(ff.effective_exp())
         user_forum_sets.append(fset)
 
     total_cross_exp = sum(sum(v) for v in forum_exps.values()) or 1
@@ -250,12 +253,22 @@ def analyze_forum_snapshot(
     edges: list[CooccurrenceEdge] = []
     weighted_deg: dict[str, float] = defaultdict(float)
     degree_cnt: dict[str, int] = defaultdict(int)
-    for (a, b), co_cnt in pair_counts.most_common(120):
+    edge_rows: list[tuple[str, str, int, float]] = []
+    for (a, b), co_cnt in pair_counts.items():
         if co_cnt < 2:
             continue
         ca, cb = count_map[a], count_map[b]
         union = ca + cb - co_cnt
         jaccard = co_cnt / union if union > 0 else 0.0
+        weighted_deg[a] += jaccard
+        weighted_deg[b] += jaccard
+        degree_cnt[a] += 1
+        degree_cnt[b] += 1
+        edge_rows.append((a, b, co_cnt, jaccard))
+
+    edges: list[CooccurrenceEdge] = []
+    for a, b, co_cnt, jaccard in sorted(edge_rows, key=lambda x: x[2], reverse=True)[:120]:
+        ca, cb = count_map[a], count_map[b]
         pmi, lift = pmi_and_lift(co_cnt, ca, cb, valid_user_count)
         edges.append(
             CooccurrenceEdge(
@@ -267,10 +280,6 @@ def analyze_forum_snapshot(
                 lift=lift,
             )
         )
-        weighted_deg[a] += jaccard
-        weighted_deg[b] += jaccard
-        degree_cnt[a] += 1
-        degree_cnt[b] += 1
 
     centrality = sorted(
         [
@@ -332,7 +341,8 @@ def compare_forum_snapshots(
     # top-50 are not silently treated as zero.
     map_a = dict(report_a.all_forum_counts) or {r.fname: r.user_count for r in report_a.related_forums}
     map_b = dict(report_b.all_forum_counts) or {r.fname: r.user_count for r in report_b.related_forums}
-    vocab = sorted(set(map_a) | set(map_b))
+    targets = {report_a.meta.forum_name, report_b.meta.forum_name}
+    vocab = sorted((set(map_a) | set(map_b)) - targets)
 
     n_a = report_a.valid_user_count
     n_b = report_b.valid_user_count
@@ -343,15 +353,22 @@ def compare_forum_snapshots(
     norm_b = float(np.linalg.norm(vec_b))
     cos_sim = float(np.dot(vec_a, vec_b) / (norm_a * norm_b)) if norm_a > 0 and norm_b > 0 else 0.0
 
-    p_dist = vec_a / vec_a.sum() if vec_a.sum() > 0 else np.zeros_like(vec_a)
-    q_dist = vec_b / vec_b.sum() if vec_b.sum() > 0 else np.zeros_like(vec_b)
-    m_dist = 0.5 * (p_dist + q_dist)
-    jsd = 0.0
-    for p_i, q_i, m_i in zip(p_dist, q_dist, m_dist):
-        if p_i > 0 and m_i > 0:
-            jsd += 0.5 * p_i * math.log2(p_i / m_i)
-        if q_i > 0 and m_i > 0:
-            jsd += 0.5 * q_i * math.log2(q_i / m_i)
+    p_sum, q_sum = float(vec_a.sum()), float(vec_b.sum())
+    if p_sum <= 0 and q_sum <= 0:
+        jsd = 0.0
+    elif p_sum <= 0 or q_sum <= 0:
+        jsd = 1.0  # one side empty -> maximal divergence (consistent with _jsd)
+    else:
+        p_dist = vec_a / p_sum
+        q_dist = vec_b / q_sum
+        m_dist = 0.5 * (p_dist + q_dist)
+        jsd = 0.0
+        for p_i, q_i, m_i in zip(p_dist, q_dist, m_dist):
+            if p_i > 0 and m_i > 0:
+                jsd += 0.5 * p_i * math.log2(p_i / m_i)
+            if q_i > 0 and m_i > 0:
+                jsd += 0.5 * q_i * math.log2(q_i / m_i)
+        jsd = min(1.0, max(0.0, jsd))
 
     raw_rows: list[tuple[str, int, float, int, float, float, float, float]] = []
     p_vals: list[float] = []

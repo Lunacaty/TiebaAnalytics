@@ -16,7 +16,8 @@ def wilson_ci(successes: int, total: int, confidence: float = 0.95) -> tuple[flo
     """
     if total <= 0:
         return (0.0, 0.0, 0.0)
-    k = max(0, min(successes, total))
+    confidence = min(0.999999, max(0.000001, float(confidence)))
+    k = max(0, min(int(successes), int(total)))
     p = k / total
     z = float(stats.norm.ppf(1.0 - (1.0 - confidence) / 2.0))
     z2 = z * z
@@ -28,7 +29,9 @@ def wilson_ci(successes: int, total: int, confidence: float = 0.95) -> tuple[flo
 
 def shannon_entropy(counts: Sequence[float], base: float = 2.0) -> float:
     """Compute Shannon entropy H = -sum(p_i * log_base(p_i))."""
-    arr = np.asarray([c for c in counts if c > 0], dtype=float)
+    if base <= 1.0:
+        raise ValueError("entropy base 必须 > 1")
+    arr = np.asarray([c for c in counts if math.isfinite(float(c)) and c > 0], dtype=float)
     if arr.size == 0:
         return 0.0
     probs = arr / arr.sum()
@@ -127,7 +130,7 @@ def pmi_and_lift(
     return (round(pmi, 4), round(lift, 4))
 
 
-def chi2_two_proportions(k1: int, n1: int, k2: int, n2: int) -> tuple[float, float]:
+def chi2_two_proportions(k1: int, n1: int, k2: int, n2: int) -> tuple[float | None, float]:
     """Two-sample proportion test using chi-squared (with Yates continuity) or Fisher's exact test."""
     if n1 <= 0 or n2 <= 0:
         return (0.0, 1.0)
@@ -139,19 +142,23 @@ def chi2_two_proportions(k1: int, n1: int, k2: int, n2: int) -> tuple[float, flo
     expected = stats.contingency.expected_freq(table)
     if np.min(expected) < 5:
         _, p_val = stats.fisher_exact(table)
-        chi2_stat = 0.0
+        chi2_stat = None  # chi-square is not defined for Fisher's exact test
     else:
         chi2_stat, p_val, _, _ = stats.chi2_contingency(table, correction=True)
-    return (round(float(chi2_stat), 4), float(p_val))
+    return (None if chi2_stat is None else round(float(chi2_stat), 4), float(p_val))
 
 
 def benjamini_hochberg_fdr(p_values: Sequence[float]) -> list[float]:
-    """Benjamini-Hochberg FDR adjusted q-values for multiple hypothesis testing."""
-    m = len(p_values)
-    if m == 0:
+    """Benjamini-Hochberg FDR adjusted q-values (NaN inputs stay NaN)."""
+    m_total = len(p_values)
+    if m_total == 0:
         return []
-    indexed = sorted(enumerate(p_values), key=lambda x: x[1])
-    q_values = [1.0] * m
+    valid = [(i, float(p)) for i, p in enumerate(p_values) if not math.isnan(float(p))]
+    m = len(valid)
+    q_values = [float("nan")] * m_total
+    if m == 0:
+        return q_values
+    indexed = sorted(valid, key=lambda x: x[1])
     prev_q = 1.0
     for rank_rev, (orig_idx, p) in enumerate(reversed(indexed)):
         rank = m - rank_rev

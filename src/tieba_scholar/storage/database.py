@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -68,6 +70,7 @@ CREATE TABLE IF NOT EXISTS snapshot_members (
     user_key TEXT NOT NULL,
     target_forum_level INTEGER DEFAULT 1,
     privacy_hidden INTEGER DEFAULT 0,
+    weight REAL DEFAULT 1.0,
     PRIMARY KEY (snapshot_id, user_key),
     FOREIGN KEY (snapshot_id) REFERENCES forum_snapshots(snapshot_id) ON DELETE CASCADE,
     FOREIGN KEY (user_key) REFERENCES users(user_key) ON DELETE CASCADE
@@ -163,6 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_users_ip ON users(ip_location);
 CREATE INDEX IF NOT EXISTS idx_users_gender ON users(gender);
 CREATE INDEX IF NOT EXISTS idx_users_fetched ON users(fetched_at);
 CREATE INDEX IF NOT EXISTS idx_snapshots_forum ON forum_snapshots(forum_name);
+CREATE INDEX IF NOT EXISTS idx_snapshot_members_user ON snapshot_members(user_key);
 
 -- Generic "already collected" cache: forum compositions, user datasets, history payloads
 CREATE TABLE IF NOT EXISTS collection_cache (
@@ -285,7 +289,7 @@ class ScholarDatabase:
             offset_i = int(offset)
         except (TypeError, ValueError):
             offset_i = 0
-        return max(0, min(limit_i, 10000)), max(0, offset_i)
+        return max(1, min(limit_i, 10000)), max(0, offset_i)
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -333,6 +337,9 @@ class ScholarDatabase:
             snap_cols = {row["name"] for row in conn.execute("PRAGMA table_info(forum_snapshots)").fetchall()}
             if "scoped_follows" not in snap_cols:
                 conn.execute("ALTER TABLE forum_snapshots ADD COLUMN scoped_follows INTEGER DEFAULT 0")
+            sm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(snapshot_members)").fetchall()}
+            if "weight" not in sm_cols:
+                conn.execute("ALTER TABLE snapshot_members ADD COLUMN weight REAL DEFAULT 1.0")
             try:
                 conn.executescript(FTS_SCHEMA_SQL)
                 self._fts_enabled = True
@@ -411,17 +418,18 @@ class ScholarDatabase:
     def _fts_refresh_user(self, conn: sqlite3.Connection, user_key: str) -> None:
         if not self._fts_enabled:
             return
-        conn.execute("DELETE FROM users_fts WHERE user_key = ?", (user_key,))
         row = conn.execute(
             "SELECT rowid, nick_name, user_name, sign FROM users WHERE user_key = ?", (user_key,)
         ).fetchone()
         if row is not None:
-            # A reused base rowid could collide with a stale FTS row.
+            # Delete by rowid (user_key is UNINDEXED and would scan the FTS table).
             conn.execute("DELETE FROM users_fts WHERE rowid = ?", (row["rowid"],))
             conn.execute(
                 "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
                 (row["rowid"], user_key, row["nick_name"], row["user_name"], row["sign"]),
             )
+        else:
+            conn.execute("DELETE FROM users_fts WHERE user_key = ?", (user_key,))
 
     def _fts_refresh_users(self, conn: sqlite3.Connection, user_keys: list[str]) -> None:
         """Batch refresh for many users (used by snapshot writes)."""
@@ -431,7 +439,6 @@ class ScholarDatabase:
         for start in range(0, len(keys), 500):
             chunk = keys[start : start + 500]
             placeholders = ",".join("?" * len(chunk))
-            conn.execute(f"DELETE FROM users_fts WHERE user_key IN ({placeholders})", chunk)
             rows = conn.execute(
                 f"SELECT rowid, user_key, nick_name, user_name, sign FROM users "
                 f"WHERE user_key IN ({placeholders})",
@@ -559,10 +566,10 @@ class ScholarDatabase:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO snapshot_members (
-                        snapshot_id, user_key, target_forum_level, privacy_hidden
-                    ) VALUES (?, ?, ?, ?)
+                        snapshot_id, user_key, target_forum_level, privacy_hidden, weight
+                    ) VALUES (?, ?, ?, ?, ?)
                     """,
-                    (meta.snapshot_id, ukey, sample.target_forum_level, int(sample.privacy_hidden)),
+                    (meta.snapshot_id, ukey, sample.target_forum_level, int(sample.privacy_hidden), float(sample.weight)),
                 )
                 for ff in sample.followed_forums:
                     conn.execute(
@@ -614,7 +621,7 @@ class ScholarDatabase:
             )
             member_rows = conn.execute(
                 """
-                SELECT u.*, sm.target_forum_level, sm.privacy_hidden
+                SELECT u.*, sm.target_forum_level, sm.privacy_hidden, sm.weight
                 FROM snapshot_members sm
                 JOIN users u ON u.user_key = sm.user_key
                 WHERE sm.snapshot_id = ?
@@ -661,14 +668,17 @@ class ScholarDatabase:
                         target_forum_level=m["target_forum_level"],
                         followed_forums=follows_by_user.get(m["user_key"], []),
                         privacy_hidden=bool(m["privacy_hidden"]),
+                        weight=float(m["weight"] if "weight" in m.keys() else 1.0),
                     )
                 )
             return meta, samples
 
-    def list_snapshots(self, limit: int = 50) -> list[ForumSnapshotMeta]:
+    def list_snapshots(self, limit: int = 50, offset: int = 0) -> list[ForumSnapshotMeta]:
+        limit, offset = self._page(limit, offset)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM forum_snapshots ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM forum_snapshots ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (limit, offset),
             ).fetchall()
             return [
                 ForumSnapshotMeta(
@@ -893,8 +903,9 @@ class ScholarDatabase:
     @staticmethod
     def _csv_safe(value: Any) -> Any:
         """Neutralize spreadsheet formula injection in text cells."""
-        if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@"):
-            return "'" + value
+        if isinstance(value, str) and value:
+            if value.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@"):
+                return "'" + value
         return value
 
     def export_snapshot_csv(self, snapshot_id: str, output_csv: str | Path) -> Path:
@@ -902,11 +913,14 @@ class ScholarDatabase:
         _, samples = self.load_forum_snapshot(snapshot_id)
         out = Path(output_csv)
         out.parent.mkdir(parents=True, exist_ok=True)
+        if not out.resolve().is_relative_to(out.parent.resolve()):  # pragma: no cover - defensive
+            raise ValueError(f"输出路径越界: {output_csv}")
+        out.parent.mkdir(parents=True, exist_ok=True)
         with out.open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(
                 [
-                    "user_key",
+                    "canonical_key",
                     "display_name",
                     "target_forum_level",
                     "gender",
@@ -922,7 +936,7 @@ class ScholarDatabase:
                 if not s.followed_forums:
                     writer.writerow(
                         [
-                            s.profile.canonical_key,
+                            self._csv_safe(s.profile.canonical_key),
                             self._csv_safe(s.profile.display_name),
                             s.target_forum_level,
                             s.profile.gender,
@@ -937,7 +951,7 @@ class ScholarDatabase:
                 for ff in s.followed_forums:
                     writer.writerow(
                         [
-                            s.profile.canonical_key,
+                            self._csv_safe(s.profile.canonical_key),
                             self._csv_safe(s.profile.display_name),
                             s.target_forum_level,
                             s.profile.gender,
@@ -1227,19 +1241,36 @@ class ScholarDatabase:
                     (forum_name, sort),
                 ).fetchall()
             ]
-            merged: list[dict[str, Any]] = []
+            # Merge within each crawl-depth group first; otherwise an interval of
+            # another depth sitting between two same-depth intervals prevents the
+            # merge (and forces endless cache misses).
+            target_depth = (
+                int(max_users or 0), int(with_comments or 0), int(comment_limit or 0),
+                int(max_reply_pages or 0), int(follow_forum_pages or 0),
+                round(float(weight_window or 0), 6),
+            )
+            groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
             for row in rows:
-                # Merge overlapping or adjacent (within 1 second) intervals that
-                # share identical crawl depth; different depth stays separate.
-                if (
-                    merged
-                    and self._coverage_depth(merged[-1]) == self._coverage_depth(row)
-                    and int(row["start_ts"]) <= int(merged[-1]["end_ts"]) + 1
-                ):
-                    merged[-1]["end_ts"] = max(int(merged[-1]["end_ts"]), int(row["end_ts"]))
-                    merged[-1]["fetched_at"] = row["fetched_at"]
-                else:
-                    merged.append(dict(row))
+                groups.setdefault(self._coverage_depth(row), []).append(row)
+            merged: list[dict[str, Any]] = []
+            for items in groups.values():
+                items.sort(key=lambda r: int(r["start_ts"]))
+                group_merged: list[dict[str, Any]] = []
+                for row in items:
+                    if (
+                        group_merged
+                        and int(row["start_ts"]) <= int(group_merged[-1]["end_ts"]) + 1
+                    ):
+                        group_merged[-1]["end_ts"] = max(
+                            int(group_merged[-1]["end_ts"]), int(row["end_ts"])
+                        )
+                        group_merged[-1]["fetched_at"] = max(
+                            str(group_merged[-1]["fetched_at"]), str(row["fetched_at"])
+                        )
+                    else:
+                        group_merged.append(dict(row))
+                merged.extend(group_merged)
+            merged.sort(key=lambda r: int(r["start_ts"]))
             conn.execute(
                 "DELETE FROM activity_coverage_ranges WHERE forum_name = ? AND sort = ?",
                 (forum_name, sort),
@@ -1259,10 +1290,14 @@ class ScholarDatabase:
                     ),
                 )
             # Keep the legacy single-row table as a convenience envelope for the
-            # interval that contains the newly written window.
+            # interval that contains the newly written window (same depth only).
             chosen = next(
-                (r for r in merged if r["start_ts"] <= start_ts and r["end_ts"] >= end_ts),
-                merged[0] if merged else None,
+                (
+                    r for r in merged
+                    if self._coverage_depth(r) == target_depth
+                    and r["start_ts"] <= start_ts and r["end_ts"] >= end_ts
+                ),
+                None,
             )
             if chosen is not None:
                 conn.execute(
@@ -1331,15 +1366,30 @@ class ScholarDatabase:
                     SELECT forum_name AS name FROM forum_snapshots
                     UNION SELECT fname AS name FROM user_follow_forums
                     UNION SELECT forum_name AS name FROM activity_events
+                ),
+                snap AS (
+                    SELECT forum_name AS name, COUNT(*) AS snapshots, MAX(created_at) AS last_snapshot
+                    FROM forum_snapshots GROUP BY forum_name
+                ),
+                follow AS (
+                    SELECT fname AS name, COUNT(DISTINCT user_key) AS followed_by
+                    FROM user_follow_forums GROUP BY fname
+                ),
+                ev AS (
+                    SELECT forum_name AS name, COUNT(*) AS activity_events
+                    FROM activity_events GROUP BY forum_name
                 )
                 SELECT n.name AS name,
-                    (SELECT COUNT(*) FROM forum_snapshots s WHERE s.forum_name = n.name) AS snapshots,
-                    (SELECT COUNT(DISTINCT f.user_key) FROM user_follow_forums f WHERE f.fname = n.name) AS followed_by,
-                    (SELECT COUNT(*) FROM activity_events e WHERE e.forum_name = n.name) AS activity_events,
-                    (SELECT MAX(s.created_at) FROM forum_snapshots s WHERE s.forum_name = n.name) AS last_snapshot
+                    COALESCE(snap.snapshots, 0) AS snapshots,
+                    COALESCE(follow.followed_by, 0) AS followed_by,
+                    COALESCE(ev.activity_events, 0) AS activity_events,
+                    snap.last_snapshot AS last_snapshot
                 FROM names n
+                LEFT JOIN snap ON snap.name = n.name
+                LEFT JOIN follow ON follow.name = n.name
+                LEFT JOIN ev ON ev.name = n.name
                 WHERE (:kw = '' OR n.name LIKE :like ESCAPE '!')
-                ORDER BY (snapshots * 10 + followed_by) DESC, n.name
+                ORDER BY (COALESCE(snap.snapshots, 0) * 10 + COALESCE(follow.followed_by, 0)) DESC, n.name
                 LIMIT :limit OFFSET :offset
                 """,
                 {"kw": keyword, "like": like, "limit": int(limit), "offset": int(offset)},
@@ -1435,7 +1485,8 @@ class ScholarDatabase:
             if kind == "users":
                 rows = conn.execute(
                     "SELECT user_key, nick_name, user_name, sign FROM users "
-                    "WHERE nick_name LIKE ? ESCAPE '!' OR user_name LIKE ? ESCAPE '!' OR sign LIKE ? ESCAPE '!' LIMIT ? OFFSET ?",
+                    "WHERE nick_name LIKE ? ESCAPE '!' OR user_name LIKE ? ESCAPE '!' OR sign LIKE ? ESCAPE '!' "
+                    "ORDER BY user_key LIMIT ? OFFSET ?",
                     (like, like, like, int(limit), int(offset)),
                 ).fetchall()
             elif kind == "threads":
@@ -1761,10 +1812,14 @@ class ScholarDatabase:
     # ------------------------------------------------------------------ #
     def start_run(self, run_key: str, kind: str, params: dict[str, Any], cursor: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM collection_runs WHERE run_key = ?", (run_key,)).fetchone()
             if row is not None:
                 if row["status"] != "running":
                     now = utc_now_iso()
+                    conn.execute(
+                        "DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,)
+                    )
                     conn.execute(
                         "UPDATE collection_runs SET kind = ?, params_json = ?, stage = 'running', "
                         "cursor_json = ?, status = 'running', updated_at = ? WHERE run_key = ?",
@@ -1818,15 +1873,22 @@ class ScholarDatabase:
             conn.execute(f"UPDATE collection_runs SET {', '.join(sets)} WHERE run_key = ?", params)
 
     def finish_run(self, run_key: str) -> None:
-        self.update_run(run_key, stage="done", status="done")
-        self.delete_partial_samples(run_key)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE collection_runs SET stage = 'done', status = 'done', updated_at = ? WHERE run_key = ?",
+                (utc_now_iso(), run_key),
+            )
+            conn.execute("DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,))
 
     def clear_run(self, run_key: str) -> None:
-        self.delete_partial_samples(run_key)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM collection_partial_samples WHERE run_key = ?", (run_key,))
             conn.execute("DELETE FROM collection_runs WHERE run_key = ?", (run_key,))
 
     def list_runs(self, kind: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        limit, _ = self._page(limit, 0)
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT run_key, kind, stage, status, created_at, updated_at FROM collection_runs "
@@ -1908,6 +1970,8 @@ class ScholarDatabase:
                 for table in ("users_fts", "user_threads_fts", "user_posts_fts"):
                     conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM activity_events WHERE user_key = ?", (user_key,))
+            conn.execute("DELETE FROM snapshot_member_follows WHERE user_key = ?", (user_key,))
+            conn.execute("DELETE FROM collection_partial_samples WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM ai_analyses WHERE target_type = 'user' AND target_key = ?", (user_key,))
             conn.execute("DELETE FROM collection_cache WHERE kind = 'user' AND ref_id = ?", (user_key,))
             cur = conn.execute("DELETE FROM users WHERE user_key = ?", (user_key,))
@@ -1928,7 +1992,26 @@ class ScholarDatabase:
             events = conn.execute("DELETE FROM activity_events WHERE forum_name = ?", (forum_name,)).rowcount
             conn.execute("DELETE FROM activity_coverage WHERE forum_name = ?", (forum_name,))
             conn.execute(
+                "DELETE FROM activity_coverage_ranges WHERE forum_name = ?", (forum_name,)
+            )
+            conn.execute(
                 "DELETE FROM collection_cache WHERE json_extract(params_json, '$.forum') = ?", (forum_name,)
+            )
+            # Drop resumable checkpoints belonging to this forum (their partial
+            # payload cache entries are keyed by the run_key).
+            conn.execute(
+                "DELETE FROM collection_cache WHERE json_extract(params_json, '$.run') IN ("
+                "SELECT run_key FROM collection_runs WHERE json_extract(params_json, '$.forum') = ?)",
+                (forum_name,),
+            )
+            conn.execute(
+                "DELETE FROM collection_partial_samples WHERE run_key IN ("
+                "SELECT run_key FROM collection_runs WHERE json_extract(params_json, '$.forum') = ?)",
+                (forum_name,),
+            )
+            conn.execute(
+                "DELETE FROM collection_runs WHERE json_extract(params_json, '$.forum') = ?",
+                (forum_name,),
             )
             return {"snapshots": len(snap_ids), "activity_events": int(events or 0)}
 
@@ -1942,22 +2025,16 @@ class ScholarDatabase:
             limit_i = 500
         if limit_i < 1:
             raise ValueError("limit 必须 >= 1")
+        limit_i = min(limit_i, 10000)
         lowered = text.lower().lstrip()
         if not (lowered.startswith("select") or lowered.startswith("with") or lowered.startswith("pragma")):
             raise ValueError("只允许 SELECT / WITH / PRAGMA 只读查询")
         if lowered.startswith("pragma"):
-            allowed = (
-                "pragma table_info",
-                "pragma table_xinfo",
-                "pragma index_info",
-                "pragma index_list",
-                "pragma database_list",
-                "pragma page_count",
-                "pragma page_size",
-                "pragma user_version",
-                "pragma schema_version",
+            pattern = (
+                r"^pragma\s+(table_info|table_xinfo|index_info|index_list|database_list|"
+                r"page_count|page_size|user_version|schema_version)\s*(\([^)]*\))?\s*;?$"
             )
-            if "=" in text or not any(lowered.startswith(prefix) for prefix in allowed):
+            if not re.match(pattern, lowered):
                 raise ValueError("仅允许只读 PRAGMA（table_info / index_list / database_list 等）")
 
         # A真正只读的连接：URI mode=ro + query_only，配合 fetchmany 限制行数，
@@ -1969,6 +2046,12 @@ class ScholarDatabase:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA query_only = ON")
+            deadline = time.monotonic() + 5.0
+
+            def _timeout() -> int:
+                return 1 if time.monotonic() > deadline else 0
+
+            conn.set_progress_handler(_timeout, 1000)
             cursor = conn.execute(text, params or {})
             rows = cursor.fetchmany(limit_i)
             return [dict(r) for r in rows]

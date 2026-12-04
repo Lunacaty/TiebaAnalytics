@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from typing import Any, Callable, Coroutine, TypeVar
 
@@ -67,7 +68,11 @@ class TiebaGateway:
             self._client = aiotieba.Client(**kwargs)
 
         if hasattr(self._client, "__aenter__"):
-            await self._client.__aenter__()
+            try:
+                await self._client.__aenter__()
+            except BaseException:
+                self._client = None
+                raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -103,14 +108,20 @@ class TiebaGateway:
                         err_text = str(err).lower()
                         if any(k in err_text for k in ("privacy", "hidden", "隐藏", "不存在", "权限")):
                             return res
+                        if not isinstance(err, BaseException):
+                            raise RuntimeError(f"aiotieba 返回错误对象: {err!r}")
                         raise err
                     return res
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
             # Backoff OUTSIDE the semaphore so a retrying request never starves
             # healthy requests of concurrency slots.
             if attempt < attempts:
-                delay = self.config.retry_base_delay * (2 ** (attempt - 1))
+                # Full jitter avoids synchronized retry storms across coroutines.
+                base = self.config.retry_base_delay * (2 ** (attempt - 1))
+                delay = random.uniform(base * 0.5, base * 1.5)
                 logger.debug("Retry %d/%d after error: %s", attempt, attempts, last_exc)
                 await asyncio.sleep(delay)
         assert last_exc is not None

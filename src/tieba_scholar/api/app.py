@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..ai.profiler import AIProfiler
 from ..analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
@@ -21,6 +21,8 @@ from ..storage.database import ScholarDatabase
 
 
 class ForumAnalyzeRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     forum_name: str = Field(..., min_length=1)
     strategy: Literal["member_list", "rank_list", "active_threads"] = Field("member_list")
     pages: int = Field(5, ge=1, le=500)
@@ -30,6 +32,8 @@ class ForumAnalyzeRequest(BaseModel):
 
 
 class UserAnalyzeRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     identifier: str = Field(..., min_length=1, description="user_id, portrait, or user_name")
     thread_pages: int = Field(3, ge=1, le=20)
     post_pages: int = Field(3, ge=1, le=20)
@@ -144,8 +148,11 @@ def create_app(
             if request.url.path in _PUBLIC_PATHS:
                 return await call_next(request)
             header = request.headers.get("authorization", "")
-            expected = f"Bearer {cfg.api_token}"
-            if not secrets.compare_digest(header, expected):
+            scheme, _, credential = header.partition(" ")
+            # RFC 7235: the auth scheme name is case-insensitive.
+            if scheme.lower() != "bearer" or not secrets.compare_digest(
+                credential.strip(), cfg.api_token
+            ):
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return await call_next(request)
 
@@ -158,8 +165,10 @@ def create_app(
         return {"status": "ok", "version": "2.0.0"}
 
     @app.get("/api/v1/snapshots")
-    def list_snapshots() -> list[dict[str, Any]]:
-        return [s.to_dict() for s in db.list_snapshots()]
+    def list_snapshots(
+        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+    ) -> list[dict[str, Any]]:
+        return [s.to_dict() for s in db.list_snapshots(limit=limit, offset=offset)]
 
     @app.post("/api/v1/forums/analyze")
     async def analyze_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
@@ -186,11 +195,14 @@ def create_app(
 
     @app.post("/api/v1/users/analyze")
     async def analyze_user(req: UserAnalyzeRequest) -> dict[str, Any]:
-        ident: str | int = (
-            int(req.identifier)
-            if req.identifier.isascii() and req.identifier.isdigit()
-            else req.identifier
-        )
+        raw = req.identifier
+        ident: str | int = raw
+        if raw.isascii() and raw.isdigit():
+            if len(raw) > 19:
+                raise HTTPException(status_code=400, detail="user_id 超出 64 位整数范围")
+            ident = int(raw)
+            if ident <= 0:
+                raise HTTPException(status_code=400, detail="user_id 必须为正整数")
         async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
             collector = UserCollector(gw)
             try:
@@ -202,6 +214,8 @@ def create_app(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
         await asyncio.to_thread(db.save_user_dataset, dataset)
         report = await asyncio.to_thread(analyze_user_dataset, dataset)
         ai_res = await profiler.analyze_user(dataset, report) if req.with_ai else None
@@ -239,10 +253,10 @@ def create_app(
     @app.get("/api/v1/archive/users")
     def archive_users(
         keyword: str = "",
-        gender: str = "",
         ip: str = "",
         min_post: int = Query(0, ge=0),
-        order: str = "fetched_at",
+        order: Literal["fetched_at", "post_num", "fan_num", "follow_num", "level", "age"] = Query("fetched_at"),
+        gender: Literal["", "m", "f", "unknown"] = Query(""),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
@@ -279,18 +293,20 @@ def create_app(
     def archive_events(
         forum: str = "",
         user_key: str = "",
-        start_ts: int = 0,
-        end_ts: int = 0,
+        start_ts: int = Query(0, ge=0),
+        end_ts: int = Query(0, ge=0),
         limit: int = Query(200, ge=1, le=2000),
         offset: int = Query(0, ge=0),
     ) -> list[dict[str, Any]]:
+        if start_ts and end_ts and end_ts < start_ts:
+            raise HTTPException(status_code=400, detail="end_ts 不能早于 start_ts")
         return db.query_activity_events(
             forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts, limit=limit, offset=offset
         )
 
     @app.get("/api/v1/archive/search")
     def archive_search(
-        kind: str = "posts", q: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+        kind: Literal["users", "threads", "posts"] = "posts", q: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
     ) -> dict[str, Any]:
         if kind not in ("users", "threads", "posts"):
             raise HTTPException(status_code=400, detail="kind must be users/threads/posts")

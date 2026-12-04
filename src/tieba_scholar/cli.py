@@ -37,11 +37,23 @@ from .storage.database import ScholarDatabase
 console = Console()
 
 
+def _run_async(fn) -> None:
+    try:
+        asyncio.run(fn())
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 def _safe_name(value: Any, default: str = "unknown") -> str:
-    """Make an arbitrary forum/user string safe as a single file-name component."""
+    """Make an arbitrary forum/user string safe as a single file-name component.
+
+    Strips path separators and traversal segments so a tampered ``snapshot_id``
+    (e.g. ``../../etc/passwd``) can never escape the target directory.
+    """
     text = str(value or default).strip()
     cleaned = "".join(ch if (ch.isalnum() or ch in "-_.() ") else "_" for ch in text)
     cleaned = cleaned.replace(" ", "_").strip("._")
+    cleaned = cleaned.replace("..", "_")
     return cleaned[:80] or default
 
 
@@ -140,13 +152,14 @@ def forum(
 
         _print_forum_table(report)
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
-        html_path = generate_forum_html_report(report, target_dir / f"forum_{meta.snapshot_id}.html", ai_res)
-        md_path = generate_forum_markdown_report(report, target_dir / f"forum_{meta.snapshot_id}.md", ai_res)
-        gexf_path = export_cooccurrence_gexf(report, target_dir / f"network_{meta.snapshot_id}.gexf")
-        console.print(f"[green]快照已保存:[/green] {meta.snapshot_id}")
+        safe_sid = _safe_name(str(meta.snapshot_id), "snapshot")
+        html_path = generate_forum_html_report(report, target_dir / f"forum_{safe_sid}.html", ai_res)
+        md_path = generate_forum_markdown_report(report, target_dir / f"forum_{safe_sid}.md", ai_res)
+        gexf_path = export_cooccurrence_gexf(report, target_dir / f"network_{safe_sid}.gexf")
+        console.print(f"[green]快照已保存:[/green] {escape(str(meta.snapshot_id))}")
         console.print(f"[green]报告输出:[/green] {html_path} | {md_path} | {gexf_path}")
 
-    asyncio.run(_run())
+    _run_async(_run)
 
 
 @main.command()
@@ -167,7 +180,7 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
     db.save_forum_snapshot(meta, samples)
     report = analyze_forum_snapshot(meta, samples)
     _print_forum_table(report)
-    console.print(f"[green]下钻快照已保存:[/green] {meta.snapshot_id} (样本 N={report.valid_user_count})")
+    console.print(f"[green]下钻快照已保存:[/green] {escape(str(meta.snapshot_id))} (样本 N={report.valid_user_count})")
 
 
 @main.command()
@@ -217,15 +230,17 @@ def user(
             db.save_ai_analysis("user", dataset.profile.canonical_key, ai_res["_meta"]["model"], ai_res)
 
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
-        slug = _safe_name(dataset.profile.user_id or dataset.profile.canonical_key, "user")[:24]
+        # Keep the full identity in the slug so two users sharing a 24-char
+        # prefix cannot overwrite each other's reports.
+        slug = _safe_name(dataset.profile.canonical_key or dataset.profile.user_id, "user")
         html_path = generate_user_html_report(report, target_dir / f"user_{slug}.html", ai_res)
         md_path = generate_user_markdown_report(report, target_dir / f"user_{slug}.md", ai_res)
         console.print(f"[bold cyan]用户:[/bold cyan] {escape(str(dataset.profile.display_name))} | 关注吧: {report.followed_forum_count} | 主题帖: {report.total_collected_threads} | 回复: {report.total_collected_posts}")
         if ai_res:
-            console.print(f"[bold magenta]AI 摘要:[/bold magenta] {ai_res.get('executive_summary', '')}")
+            console.print(f"[bold magenta]AI 摘要:[/bold magenta] {escape(str(ai_res.get('executive_summary', '')))}")
         console.print(f"[green]报告输出:[/green] {html_path} | {md_path}")
 
-    asyncio.run(_run())
+    _run_async(_run)
 
 
 @main.command()
@@ -279,10 +294,12 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
         raise click.ClickException(f"快照不存在: {snapshot_id}") from exc
     report = analyze_forum_snapshot(meta, samples)
     target_dir = Path(out_dir) if out_dir else cfg.output_dir
-    csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{snapshot_id}_edges.csv")
-    json_path = target_dir / f"{snapshot_id}_stats.json"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_sid = _safe_name(str(snapshot_id), "snapshot")
+    csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{safe_sid}_edges.csv")
+    json_path = target_dir / f"{safe_sid}_stats.json"
     json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    gexf_path = export_cooccurrence_gexf(report, target_dir / f"{snapshot_id}_network.gexf")
+    gexf_path = export_cooccurrence_gexf(report, target_dir / f"{safe_sid}_network.gexf")
     console.print(f"[green]已导出:[/green] {csv_path} | {json_path} | {gexf_path}")
 
 
@@ -331,9 +348,14 @@ def family(
     from collections import Counter
 
     async def _run() -> None:
-        raw_names = [center_forum] + [x.strip() for x in forums.split(",") if x.strip()]
+        center = center_forum.strip()
+        if not center:
+            raise click.ClickException("中心吧不能为空")
+        raw_names = [center] + [x.strip() for x in forums.split(",") if x.strip()]
         seen_names: set[str] = set()
         names = [n for n in raw_names if not (n in seen_names or seen_names.add(n))]
+        if len(names) < 1:
+            raise click.ClickException("至少需要 1 个贴吧")
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(ScholarDatabase(cfg.db_path), gw)
 
@@ -351,8 +373,8 @@ def family(
                 )
                 return samples
 
-            center_samples = await _collect(center_forum)
-            samples_by_forum = {center_forum: center_samples}
+            center_samples = await _collect(center)
+            samples_by_forum = {center: center_samples}
 
             if discover_n:
                 counter: Counter[str] = Counter()
@@ -369,9 +391,16 @@ def family(
                 names += extra[:discover_n]
 
             others = names[1:]
-            if others:
-                collected = await asyncio.gather(*(_collect(n) for n in others))
+            if len(others) > 0:
+                collected = await asyncio.gather(
+                    *(_collect(n) for n in others), return_exceptions=True
+                )
                 for name, samples in zip(others, collected):
+                    if isinstance(samples, BaseException):
+                        console.print(
+                            f"[yellow]跳过 {escape(str(name))}：{escape(str(samples))}[/yellow]"
+                        )
+                        continue
                     samples_by_forum[name] = samples
 
         if len(samples_by_forum) < 2:
@@ -385,7 +414,7 @@ def family(
             samples_by_forum,
             level_to_valid=level_valid,
             distance_metric=distance_metric,
-            center_forum=manual_center or None,
+            center_forum=manual_center.strip() or None,
             axes=axis_list,
             top_k_components=(dims if dims > 0 else None),
             min_component_share=max(0.0, float(min_share)),
@@ -393,7 +422,7 @@ def family(
             centrifugality_k=float(centrifugality_k),
         )
 
-        console.print(f"[bold]家族成员:[/bold] {', '.join(report.forums)}")
+        console.print(f"[bold]家族成员:[/bold] {', '.join(escape(str(x)) for x in report.forums)}")
         method = "手动指定" if report.center_method == "manual" else "距离空间重心最近"
         console.print(f"[bold]中心吧（{method}）:[/bold] [cyan]{escape(report.center)}[/cyan]")
 
@@ -401,8 +430,8 @@ def family(
             axis_table = Table(title="指定坐标轴投影（各吧覆盖率；Δ = 相对中心）")
             axis_table.add_column("吧")
             for ax in report.axes:
-                axis_table.add_column(f"{ax} 覆盖", justify="right")
-                axis_table.add_column(f"Δ{ax}", justify="right")
+                axis_table.add_column(f"{escape(str(ax))} 覆盖", justify="right")
+                axis_table.add_column(f"Δ{escape(str(ax))}", justify="right")
             for forum in report.forums:
                 vals = report.axis_coordinates.get(forum, [])
                 row = [escape(forum)]
@@ -433,7 +462,7 @@ def family(
         pair_table.add_column("JSD 相似", justify="right")
         pair_table.add_column("Bhattacharyya", justify="right")
         for p in report.pairwise[:20]:
-            pair_table.add_row(p.a, p.b, f"{p.cosine:.3f}", f"{p.jsd_similarity:.3f}", f"{p.bhattacharyya:.3f}")
+            pair_table.add_row(escape(str(p.a)), escape(str(p.b)), f"{p.cosine:.3f}", f"{p.jsd_similarity:.3f}", f"{p.bhattacharyya:.3f}")
         console.print(pair_table)
 
         dist_table = Table(title=f"成分距离矩阵（{report.distance_metric}）")
@@ -443,7 +472,7 @@ def family(
         matrix = report.distances.get(report.distance_metric) or report.distances.get("hellinger") or []
         for i, f in enumerate(report.forums):
             row = matrix[i] if i < len(matrix) else []
-            dist_table.add_row(f, *[f"{row[j]:.2f}" for j in range(min(len(row), len(report.forums)))])
+            dist_table.add_row(escape(str(f)), *[f"{row[j]:.2f}" for j in range(min(len(row), len(report.forums)))])
         console.print(dist_table)
 
         cluster_table = Table(title="族群聚类与中心性")
@@ -453,7 +482,7 @@ def family(
         cluster_table.add_column("特征向量中心性", justify="right")
         for row in report.centrality:
             cluster_table.add_row(
-                row.forum,
+                escape(str(row.forum)),
                 str(report.clusters.get(row.forum, "-")),
                 f"{row.weighted_degree:.3f}",
                 f"{row.eigenvector:.3f}",
@@ -466,7 +495,7 @@ def family(
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 
-    asyncio.run(_run())
+    _run_async(_run)
 
 
 @main.command()
@@ -500,7 +529,7 @@ def history(
             dataset = await service.member_history(
                 forum_name,
                 cohorts=cohorts,
-                sample_per_cohort=sample_per_cohort,
+                sample_per_cohort=(sample_per_cohort or None),
                 max_pages=max_pages,
                 refresh=refresh,
                 restart=restart,
@@ -514,7 +543,7 @@ def history(
         )
 
         console.print(f"[bold]{escape(str(forum_name))}吧[/bold] 成员页数={dataset.total_pages} 列表成员≈{dataset.total_members_listed} 截断={dataset.truncated}")
-        console.print(f"[yellow]说明:[/yellow] {dataset.note}")
+        console.print(f"[yellow]说明:[/yellow] {escape(str(dataset.note))}")
 
         table = Table(title="成分发展历史（各批次 Top 关联吧覆盖率）")
         table.add_column("批次")
@@ -550,7 +579,7 @@ def history(
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 
-    asyncio.run(_run())
+    _run_async(_run)
 
 
 @main.command()
@@ -558,7 +587,6 @@ def history(
 @click.option("--start", required=True, help="开始日期 YYYY-MM-DD")
 @click.option("--end", required=True, help="结束日期 YYYY-MM-DD")
 @click.option("--segments", default=4, show_default=True, help="把时间区间等分为几段（分代数量）")
-@click.option("--sort", type=click.Choice(["create", "reply"]), default="create", show_default=True, help="线程排序：create=按发布时间(默认，严格按发布日期) / reply=按最后回复时间(能覆盖老帖新回复)")
 @click.option("--max-pages", default=200, show_default=True, help="最多扫描线程页数")
 @click.option("--max-threads", default=400, show_default=True, help="最多扫描线程数")
 @click.option("--with-comments/--no-comments", default=True, show_default=True, help="是否抓取楼中楼")
@@ -577,7 +605,6 @@ def activity(
     start: str,
     end: str,
     segments: int,
-    sort: str,
     max_pages: int,
     max_threads: int,
     with_comments: bool,
@@ -603,7 +630,6 @@ def activity(
             dataset = await service.activity_history(
                 forum_name,
                 periods,
-                sort=sort,
                 max_pages=max_pages,
                 max_threads=max_threads,
                 with_comments=with_comments,
@@ -625,7 +651,7 @@ def activity(
             f"[bold]{escape(str(forum_name))}吧[/bold] 时间段={len(dataset.periods)} 扫描线程={dataset.threads_scanned} "
             f"扫描楼层={dataset.posts_scanned} 截断={dataset.truncated} 排序={dataset.sort}"
         )
-        console.print(f"[yellow]说明:[/yellow] {dataset.note}")
+        console.print(f"[yellow]说明:[/yellow] {escape(str(dataset.note))}")
 
         table = Table(title="成分发展历史（真实时间段 · 各段 Top 关联吧覆盖率）")
         table.add_column("时间段")
@@ -666,7 +692,7 @@ def activity(
         json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         console.print(f"[green]结果已保存:[/green] {json_path}")
 
-    asyncio.run(_run())
+    _run_async(_run)
 
 
 @main.group(name="db")
@@ -851,9 +877,10 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
     def _ts(text: str, end_of_day: bool) -> int:
         if not text:
             return 0
-        if text.isdigit():
-            return int(text)
-        return parse_date_to_ts(text, end_of_day=end_of_day)
+        clean = text.strip()
+        if clean.isascii() and clean.isdigit():
+            return int(clean)
+        return parse_date_to_ts(clean, end_of_day=end_of_day)
 
     try:
         start_ts = _ts(start, False)
@@ -893,8 +920,11 @@ def db_runs(cfg: AppConfig, kind: str) -> None:
 @click.pass_obj
 def db_clear_run(cfg: AppConfig, run_key: str) -> None:
     """清除一个采集断点（下次将从零开始）。"""
-    ScholarDatabase(cfg.db_path).clear_run(run_key)
-    console.print(f"[green]已清除断点[/green] {run_key}")
+    db = ScholarDatabase(cfg.db_path)
+    if db.get_run(run_key) is None:
+        raise click.ClickException(f"未找到断点: {run_key}（可用 `db runs` 查看）")
+    db.clear_run(run_key)
+    console.print(f"[green]已清除断点[/green] {escape(str(run_key))}")
 
 
 @db_group.command("cache")

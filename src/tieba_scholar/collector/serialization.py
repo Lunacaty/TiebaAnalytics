@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+import math
 from typing import Any
 
 from ..models import FollowForumRecord, ForumMemberSample, UserProfile
@@ -29,6 +30,16 @@ def follow_from_dict(data: dict[str, Any]) -> FollowForumRecord:
     return FollowForumRecord(**_filter_kwargs(FollowForumRecord, data))
 
 
+def _safe_weight(value: Any) -> float:
+    try:
+        weight = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(weight) or weight <= 0:
+        return 0.0  # preserve explicit zero/invalid-zero semantics
+    return weight
+
+
 def sample_to_dict(sample: ForumMemberSample) -> dict[str, Any]:
     return {
         "profile": profile_to_dict(sample.profile),
@@ -43,7 +54,7 @@ def sample_from_dict(data: dict[str, Any]) -> ForumMemberSample:
     return ForumMemberSample(
         profile=profile_from_dict(data["profile"]),
         target_forum_level=int(data.get("target_forum_level", 0) or 0),
-        followed_forums=[follow_from_dict(f) for f in data.get("followed_forums", [])],
+        followed_forums=[follow_from_dict(f) for f in (data.get("followed_forums") or [])],
         privacy_hidden=bool(data.get("privacy_hidden", False)),
-        weight=float(data.get("weight", 1.0) or 1.0),
+        weight=_safe_weight(data.get("weight", 1.0)),
     )

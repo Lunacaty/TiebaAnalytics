@@ -177,7 +177,7 @@ USER_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
   <h2>AI 深度画像分析 ({{ ai_analysis.get('_meta', {}).get('mode', 'ai') }})</h2>
   <div class="ai-box">
     <p><strong>核心画像：</strong>{{ ai_analysis.executive_summary }}</p>
-    <p><strong>社区角色定位：</strong>{{ ai_analysis.community_role }}（置信度 {{ ai_analysis.confidence_score }}）</p>
+    <p><strong>社区角色定位：</strong>{{ ai_analysis.community_role }}（置信度 {{ ai_analysis.confidence_score if ai_analysis.confidence_score is not none else '--' }}）</p>
     <p><strong>时间行为动力学：</strong>{{ ai_analysis.temporal_behavior_insight }}</p>
     <p><strong>语言风格与互动：</strong>{{ ai_analysis.discourse_and_style.tone_profile }} {{ ai_analysis.discourse_and_style.interaction_pattern }}</p>
     <p><strong>社交资本评估：</strong>{{ ai_analysis.social_capital_assessment }}</p>
@@ -254,11 +254,19 @@ def _normalize_user_ai(ai: Any) -> dict[str, Any] | None:
         "interaction_pattern": _as_text(discourse.get("interaction_pattern")),
     }
     d["_meta"] = d.get("_meta") if isinstance(d.get("_meta"), dict) else {"mode": "unknown"}
+    try:
+        score = float(d.get("confidence_score"))
+        d["confidence_score"] = score if score == score and abs(score) != float("inf") else None
+    except (TypeError, ValueError):
+        d["confidence_score"] = None
     return d
 
 
 def _md_cell(value: Any) -> str:
-    return _as_text(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    text = _as_text(value)
+    text = text.replace("\\", "\\\\").replace("`", "\\`")
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def generate_forum_html_report(
@@ -344,12 +352,13 @@ def generate_user_markdown_report(
     ai_analysis = _normalize_user_ai(ai_analysis)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    peak_txt = f"{report.peak_hour_cst:02d}:00" if report.peak_hour_cst is not None else "--"
     lines = [
         f"# {_md_cell(report.profile.display_name)} — 用户行为与画像分析报告",
         "",
         f"- 基础属性: UID `{report.profile.user_id}` · 吧龄 `{report.profile.age:.1f} 年` · 性别 `{report.profile.gender}` · IP `{_md_cell(report.profile.ip_location or '未知')}`",
         f"- 关注结构: 关注 `{report.followed_forum_count}` 个吧（兴趣熵 `{report.forum_interest_entropy:.3f} bits`，经验 Gini `{report.forum_exp_gini:.3f}`）",
-        f"- 时间动力学: 主题帖 `{report.total_collected_threads}` · 回复 `{report.total_collected_posts}` · 峰值 `{report.peak_hour_cst:02d}:00` · 熬夜率 `{report.nocturnal_ratio:.1%}` · Burstiness `{report.burstiness:.3f}`",
+        f"- 时间动力学: 主题帖 `{report.total_collected_threads}` · 回复 `{report.total_collected_posts}` · 峰值 `{peak_txt}` · 熬夜率 `{report.nocturnal_ratio:.1%}` · Burstiness `{report.burstiness:.3f}`",
         f"- 社交资本: 粉丝 `{report.follower_count}` / 关注 `{report.following_count}`（粉关比 `{report.follower_following_ratio:.2f}`，互关率 `{report.reciprocity_rate:.1%}`）",
         "",
     ]
@@ -357,7 +366,7 @@ def generate_user_markdown_report(
         lines += [
             "## AI 用户画像结论",
             "",
-            f"- **角色定位**: {_md_cell(ai_analysis.get('community_role', ''))}（置信度 {ai_analysis.get('confidence_score', '')}）",
+            f"- **角色定位**: {_md_cell(ai_analysis.get('community_role', ''))}（置信度 {ai_analysis.get('confidence_score') if ai_analysis.get('confidence_score') is not None else '--'}）",
             f"- **摘要**: {_md_cell(ai_analysis.get('executive_summary', ''))}",
             f"- **时间行为**: {_md_cell(ai_analysis.get('temporal_behavior_insight', ''))}",
             "",

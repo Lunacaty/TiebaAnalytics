@@ -151,8 +151,27 @@ class ForumCollector:
             forum_name, strategy=strategy, pages=pages, level_to_out=level_to_out
         )
         existing = list(existing_samples or [])
-        existing_keys = {s.profile.canonical_key for s in existing}
-        qualified = [item for item in qualified if item[0].canonical_key not in existing_keys]
+        dedup_existing: dict[str, ForumMemberSample] = {}
+        for sample in existing:
+            dedup_existing.setdefault(sample.profile.canonical_key, sample)
+        existing = list(dedup_existing.values())
+
+        def _profile_keys(prof: UserProfile) -> set[str]:
+            keys = {prof.canonical_key}
+            if prof.portrait:
+                keys.add(prof.portrait)
+            if prof.user_id:
+                keys.add(f"uid:{prof.user_id}")
+            if prof.user_name:
+                keys.add(f"un:{prof.user_name}")
+            return keys
+
+        existing_keys: set[str] = set()
+        for sample in existing:
+            existing_keys.update(_profile_keys(sample.profile))
+        qualified = [
+            item for item in qualified if not (_profile_keys(item[0]) & existing_keys)
+        ]
         if max_members is not None:
             max_members = int(max_members)
             if max_members > 0:
@@ -208,7 +227,10 @@ class ForumCollector:
                 for sample in new_samples:
                     on_sample(sample)
             samples.extend(new_samples)
-        all_samples = existing + samples
+        all_samples_map: dict[str, ForumMemberSample] = {}
+        for sample in existing + samples:
+            all_samples_map.setdefault(sample.profile.canonical_key, sample)
+        all_samples = list(all_samples_map.values())
         valid_users = sum(
             1
             for s in all_samples
@@ -258,6 +280,7 @@ class ForumCollector:
                         target_forum_level=sub_match.level,
                         followed_forums=s.followed_forums,
                         privacy_hidden=False,
+                        weight=s.weight,
                     )
                 )
 

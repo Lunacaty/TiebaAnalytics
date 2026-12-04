@@ -24,7 +24,7 @@ class TestIdentityAndPaging(unittest.TestCase):
             _ = UserProfile().canonical_key
 
     def test_page_clamp(self) -> None:
-        self.assertEqual(ScholarDatabase._page(-5, -2), (0, 0))
+        self.assertEqual(ScholarDatabase._page(-5, -2), (1, 0))
         self.assertEqual(ScholarDatabase._page(10**9, 3), (10000, 3))
         self.assertEqual(ScholarDatabase._page("x", "y"), (50, 0))
 

@@ -2,7 +2,7 @@
 
 TiebaScholar 是一个基于 Python 的百度贴吧数据采集与分析工具，底层使用 [`lumina37/aiotieba`](https://github.com/lumina37/aiotieba) 异步客户端。它可以按多种策略采集某个贴吧的成员及其关注贴吧，统计跨吧人员成分与共现网络；也可以采集单个用户的历史主题帖、回复、关注贴吧与关注/粉丝关系，生成行为与文本统计；并可选用大语言模型（LLM）生成画像与社区综述（未配置密钥时回退到规则化统计结论）。
 
-采集与分析结果写入本地 SQLite，可导出为自包含 HTML 报告、Markdown、CSV 边表与 Gephi `.gexf` 网络文件，并提供 FastAPI REST 服务与内置网页控制台。
+采集与分析结果写入本地 SQLite，可导出为自包含 HTML 报告、Markdown、CSV 边表与 Gephi `.gexf` 网络文件，并提供 FastAPI REST 服务（JSON API，交互文档见 `/docs`，本项目不含网页前端）。
 
 ## 一、功能概览
 
@@ -101,7 +101,7 @@ tieba-scholar activity bangdream --start 2023-01-01 --end 2024-06-30 --segments 
 # 7b. 成分发展历史 · history 模式（按成员加入顺序的序数近似，覆盖更全，需 STOKEN）
 tieba-scholar history bangdream --cohorts 8 --sample 60
 
-# 8. 启动 FastAPI 服务与网页控制台（http://127.0.0.1:8000）
+# 8. 启动 FastAPI 服务（JSON API；交互文档 http://127.0.0.1:8000/docs）
 tieba-scholar serve --port 8000
 ```
 
@@ -127,25 +127,37 @@ tieba-scholar db delete-user tb.1.xxxxxxxx --yes
 tieba-scholar db vacuum
 ```
 
-## 五、REST API 与网页控制台
+## 五、REST API
 
-启动服务后访问 `http://127.0.0.1:8000` 使用内置控制台，访问 `/docs` 查看 OpenAPI 文档。
+```bash
+tieba-scholar serve --host 127.0.0.1 --port 8000
+```
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/health` | 健康检查 |
-| GET | `/api/v1/snapshots` | 已保存快照列表 |
-| POST | `/api/v1/forums/analyze` | 采集并分析单个贴吧 |
-| POST | `/api/v1/users/analyze` | 采集并分析单个用户 |
-| GET | `/api/v1/compare/{snapshot_a}/{snapshot_b}` | 对比两个快照 |
-| GET | `/api/v1/archive/stats` | 归档统计 |
-| GET | `/api/v1/archive/forums?keyword=` | 检索贴吧档案 |
-| GET | `/api/v1/archive/users?keyword=&gender=&ip=&min_post=` | 检索用户档案（含总数） |
-| GET | `/api/v1/archive/users/{user_key}` | 用户档案详情 |
-| GET | `/api/v1/archive/snapshots?forum=` | 检索快照 |
-| GET | `/api/v1/archive/snapshots/{snapshot_id}` | 快照详情 |
-| GET | `/api/v1/archive/events?forum=&user_key=&start_ts=&end_ts=` | 检索活动事件 |
-| GET | `/api/v1/archive/search?kind=posts&q=` | 全文检索（users/threads/posts） |
+- **交互式文档（Swagger UI）**：<http://127.0.0.1:8000/docs>
+- **ReDoc**：<http://127.0.0.1:8000/redoc>
+- **OpenAPI 规范**：<http://127.0.0.1:8000/openapi.json>
+- 根路径 `/` 返回 JSON 接口索引，**不提供网页控制台**。
+
+**每个 CLI 能力都有对应接口**，完整参数、请求体与错误码见 [`docs/API.md`](docs/API.md)。
+
+| CLI | REST |
+|---|---|
+| `forum` | `POST /api/v1/collect/forum` |
+| `user` | `POST /api/v1/collect/user` |
+| `family` | `POST /api/v1/collect/family` |
+| `history` | `POST /api/v1/collect/history/member-order` |
+| `activity` | `POST /api/v1/collect/history/activity` |
+| `drilldown` | `POST /api/v1/snapshots/{snapshot_id}/drilldown` |
+| `compare` | `GET /api/v1/snapshots/{a}/compare/{b}` |
+| `export` | `GET /api/v1/snapshots/{snapshot_id}/export?format=json\|csv\|gexf` |
+| `db stats/forums/users/user/snapshots/snapshot/events/search` | `GET /api/v1/archive/...` |
+| `db runs/clear-run/cache/rebuild-fts/sql/delete-*/vacuum` | `/api/v1/maintenance/...` |
+
+鉴权：设置 `TIEBA_SCHOLAR_API_TOKEN` 后，除 `/`、`/health`、`/docs`、`/openapi.json`、`/redoc` 外均需
+`Authorization: Bearer <token>`（方案名大小写不敏感）。
+
+所有采集接口都支持 `refresh`（忽略缓存但仍断点续采）与 `restart`（清断点从头）两个开关，
+以及 `max_age_hours`（当前数据缓存有效期，默认 168）。
 
 ## 六、项目结构
 
@@ -180,7 +192,7 @@ tieba-scholar/
 │   ├── reporting/
 │   │   ├── charts.py                # Matplotlib 统计图表
 │   │   └── report_generator.py      # 自包含 HTML 与 Markdown 报告生成器
-│   ├── api/app.py                   # FastAPI REST API + 内置控制台
+│   ├── api/app.py                   # FastAPI REST API（仅 JSON，无前端页面）
 │   └── cli.py                       # Click + Rich CLI 入口
 └── tests/                           # 离线自动化测试套件（含 aiotieba Mock）
 ```

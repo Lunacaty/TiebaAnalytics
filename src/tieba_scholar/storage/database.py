@@ -900,6 +900,28 @@ class ScholarDatabase:
             )
             return int(cur.lastrowid or 0)
 
+    def load_ai_analysis(self, target_type: str, target_key: str) -> dict[str, Any] | None:
+        """Return the most recent stored AI analysis for a target, or ``None``."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT model_name, result_json, created_at FROM ai_analyses "
+                "WHERE target_type = ? AND target_key = ? ORDER BY analysis_id DESC LIMIT 1",
+                (target_type, target_key),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                payload = json.loads(row["result_json"])
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(payload, dict):
+                return None
+            payload.setdefault(
+                "_meta",
+                {"mode": "stored", "model": row["model_name"], "created_at": row["created_at"]},
+            )
+            return payload
+
     @staticmethod
     def _csv_safe(value: Any) -> Any:
         """Neutralize spreadsheet formula injection in text cells."""

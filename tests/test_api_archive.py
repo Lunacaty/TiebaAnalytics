@@ -38,7 +38,9 @@ class TestArchiveApi(unittest.TestCase):
 
         res = self.client.get("/api/v1/archive/forums", params={"keyword": "显卡"})
         self.assertEqual(res.status_code, 200)
-        self.assertTrue(any(r["name"] == "显卡" for r in res.json()))
+        body = res.json()
+        self.assertGreaterEqual(body["total"], 1)
+        self.assertTrue(any(r["name"] == "显卡" for r in body["items"]))
 
     def test_users_and_detail(self) -> None:
         res = self.client.get("/api/v1/archive/users", params={"keyword": "甲"})
@@ -56,7 +58,7 @@ class TestArchiveApi(unittest.TestCase):
     def test_snapshots_and_search(self) -> None:
         res = self.client.get("/api/v1/archive/snapshots", params={"forum": "显卡"})
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(len(res.json()), 1)
+        self.assertEqual(len(res.json()["items"]), 1)
 
         res = self.client.get("/api/v1/archive/snapshots/snap_test")
         self.assertEqual(res.status_code, 200)
@@ -72,7 +74,9 @@ class TestArchiveApi(unittest.TestCase):
     def test_events(self) -> None:
         res = self.client.get("/api/v1/archive/events", params={"forum": "显卡"})
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(len(res.json()), 1)
+        body = res.json()
+        self.assertEqual(len(body["items"]), 1)
+        self.assertEqual(body["total"], 1)
 
 
 if __name__ == "__main__":

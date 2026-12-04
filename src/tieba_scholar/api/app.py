@@ -1,131 +1,159 @@
-"""FastAPI async service and lightweight web console for TiebaScholar."""
+"""FastAPI REST service for TiebaScholar.
+
+Every CLI capability is exposed here; the only web surface is the OpenAPI
+documentation at ``/docs`` (Swagger UI) and ``/redoc``. There is deliberately no
+bundled HTML console — clients call the JSON API directly.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
+import time
 from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..ai.profiler import AIProfiler
-from ..analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
+from ..analytics.affinity import analyze_affinity
+from ..analytics.forum_stats import (
+    analyze_forum_snapshot,
+    compare_forum_snapshots,
+    export_cooccurrence_gexf,
+)
+from ..analytics.history_stats import analyze_history
 from ..analytics.user_stats import analyze_user_dataset
+from ..collector.activity_history import build_periods
+from ..collector.cache import CollectionService
 from ..collector.forum_collector import ForumCollector
 from ..collector.gateway import TiebaGateway
 from ..collector.user_collector import UserCollector
 from ..config import AppConfig
 from ..storage.database import ScholarDatabase
 
+TAGS = [
+    {"name": "meta", "description": "健康检查与服务信息"},
+    {"name": "collect", "description": "联网采集：吧成分 / 用户 / 家族 / 两种时序历史"},
+    {"name": "snapshots", "description": "快照报告、下钻、对比与导出"},
+    {"name": "archive", "description": "归档检索与管理（吧 / 用户 / 快照 / 事件 / 全文检索）"},
+    {"name": "maintenance", "description": "断点、缓存、FTS、只读 SQL、删除与压缩"},
+]
 
+
+# --------------------------------------------------------------------------- #
+# Request models
+# --------------------------------------------------------------------------- #
 class ForumAnalyzeRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    forum_name: str = Field(..., min_length=1)
-    strategy: Literal["member_list", "rank_list", "active_threads"] = Field("member_list")
-    pages: int = Field(5, ge=1, le=500)
-    level_to_out: int = Field(4, ge=1, le=18)
-    level_to_valid: int = Field(4, ge=1, le=18)
+    forum_name: str = Field(..., min_length=1, description="目标吧名")
+    strategy: Literal["member_list", "rank_list", "active_threads"] = Field(
+        "member_list", description="采样策略"
+    )
+    pages: int = Field(10, ge=1, le=500, description="成员/列表页数")
+    level_to_out: int = Field(4, ge=1, le=18, description="目标吧准出等级")
+    level_to_valid: int = Field(4, ge=1, le=18, description="关联吧准入等级")
+    max_members: int = Field(7000, ge=0, description="成员采样上限，0=不限（仍受 12000 硬上限）")
     with_ai: bool = True
+    refresh: bool = Field(False, description="忽略缓存重新采集（仍可断点续采）")
+    restart: bool = Field(False, description="忽略断点从头采集")
+    max_age_hours: int = Field(168, ge=0, description="缓存有效期（小时）")
 
 
 class UserAnalyzeRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    identifier: str = Field(..., min_length=1, description="user_id, portrait, or user_name")
-    thread_pages: int = Field(3, ge=1, le=20)
-    post_pages: int = Field(3, ge=1, le=20)
-    follow_forum_pages: int = Field(5, ge=1, le=20)
+    identifier: str = Field(..., min_length=1, description="user_id / portrait / user_name")
+    thread_pages: int = Field(5, ge=1, le=20)
+    post_pages: int = Field(5, ge=1, le=20)
+    follow_forum_pages: int = Field(10, ge=1, le=20)
     with_ai: bool = True
+    refresh: bool = False
+    restart: bool = False
+    max_age_hours: int = Field(168, ge=0)
 
 
-INDEX_HTML = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<title>TiebaScholar — 贴吧数据分析台</title>
-<style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Noto Sans SC", sans-serif; background: #0F172A; color: #E2E8F0; margin: 0; padding: 32px; }
-  .wrap { max-width: 920px; margin: 0 auto; }
-  h1 { color: #F8FAFC; margin-bottom: 6px; }
-  .card { background: #1E293B; border: 1px solid #334155; border-radius: 12px; padding: 20px 24px; margin-top: 18px; }
-  input, select, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #475569; background: #0F172A; color: #F8FAFC; margin-right: 8px; }
-  button { background: #2563EB; border-color: #2563EB; cursor: pointer; font-weight: 600; }
-  pre { background: #020617; padding: 14px; border-radius: 8px; overflow: auto; max-height: 420px; font-size: 12.5px; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>TiebaScholar v2.0</h1>
-  <p>基于 <code>lumina37/aiotieba</code> 的贴吧多维成分统计、用户历史行为采集与 AI 画像平台。完整 API 文档见 <a href="/docs" style="color:#60A5FA">/docs</a>。</p>
-  <div class="card">
-    <h3>API Token（可选：服务端启用 TIEBA_SCHOLAR_API_TOKEN 时填写）</h3>
-    <input id="token" placeholder="Bearer Token" style="width:320px" />
-  </div>
-  <div class="card">
-    <h3>1. 单吧人员成分多维分析</h3>
-    <input id="fname" placeholder="输入吧名（如 显卡）" />
-    <select id="strategy"><option value="member_list">会员列表</option><option value="rank_list">等级排行</option><option value="active_threads">活跃发帖</option></select>
-    <input id="pages" type="number" value="3" min="1" max="500" style="width:72px" />
-    <button onclick="runForum()">开始分析</button>
-  </div>
-  <div class="card">
-    <h3>2. 用户历史发帖/评论/关注与 AI 画像</h3>
-    <input id="uid" placeholder="输入 user_id / portrait / 用户名" style="width:260px" />
-    <button onclick="runUser()">生成画像</button>
-  </div>
-  <div class="card">
-    <h3>分析输出 (JSON)</h3>
-    <pre id="out">等待执行...</pre>
-  </div>
-</div>
-<script>
-async function callApi(url, body) {
-  const out = document.getElementById('out');
-  const token = (document.getElementById('token') || {}).value || '';
-  const headers = {'Content-Type': 'application/json'};
-  if (token) { headers['Authorization'] = 'Bearer ' + token; }
-  try {
-    const r = await fetch(url, {
-      method: 'POST', headers: headers,
-      body: JSON.stringify(body)
-    });
-    const text = await r.text();
-    if (!r.ok) {
-      out.textContent = 'HTTP ' + r.status + '\n' + text;
-      return;
-    }
-    try {
-      out.textContent = JSON.stringify(JSON.parse(text), null, 2);
-    } catch (e) {
-      out.textContent = text;
-    }
-  } catch (e) {
-    out.textContent = '请求失败: ' + e;
-  }
-}
-async function runForum() {
-  document.getElementById('out').textContent = '采集中，请稍候...';
-  await callApi('/api/v1/forums/analyze', {
-    forum_name: document.getElementById('fname').value,
-    strategy: document.getElementById('strategy').value,
-    pages: Number(document.getElementById('pages').value)
-  });
-}
-async function runUser() {
-  document.getElementById('out').textContent = '采集用户历史与 AI 画像中...';
-  await callApi('/api/v1/users/analyze', {
-    identifier: document.getElementById('uid').value
-  });
-}
-</script>
-</body>
-</html>
-"""
+class FamilyAnalyzeRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    center_forum: str = Field(..., min_length=1, description="中心吧")
+    forums: list[str] = Field(default_factory=list, description="其它成员吧")
+    discover: int = Field(0, ge=0, description="从中心吧成分自动发现 Top N 关联吧")
+    match: str = Field("", description="discover 时只保留名字含该子串的吧")
+    pages: int = Field(3, ge=1, le=500)
+    sample_per_forum: int = Field(7000, ge=1)
+    level_valid: int = Field(4, ge=1, le=18)
+    distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"
+    weight: Literal["tfidf", "count", "binary"] = "tfidf"
+    embedding_method: Literal["ca", "mds"] = "ca"
+    cluster_threshold: float = Field(0.25, ge=0.0, le=1.0)
+    manual_center: str = Field("", description="手动指定中心吧（留空=几何重心）")
+    axes: list[str] = Field(default_factory=list, description="降维坐标轴，可任意多个")
+    dims: int = Field(0, ge=0, description="非降维维度数，0=自动 2×吧数")
+    min_share: float = Field(0.02, ge=0.0, le=1.0, description="稀有成分剔除阈值")
+    min_count: int = Field(0, ge=0)
+    centrifugality_k: float = Field(3.0, ge=0.0, description="离心度阈值 k")
+    refresh: bool = False
+    restart: bool = False
+    max_age_hours: int = Field(168, ge=0)
 
 
+class MemberHistoryRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    forum_name: str = Field(..., min_length=1)
+    cohorts: int = Field(8, ge=1, le=100)
+    sample_per_cohort: int = Field(0, ge=0, description="0=自动（总上限 7000 按批均分）")
+    max_pages: int = Field(500, ge=1, le=500)
+    follow_forum_pages: int = Field(5, ge=1, le=20)
+    level_valid: int = Field(1, ge=1, le=18)
+    refresh: bool = False
+    restart: bool = False
+    max_age_hours: int = Field(168, ge=0)
+
+
+class ActivityHistoryRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    forum_name: str = Field(..., min_length=1)
+    start: str = Field(..., description="起始日期 YYYY-MM-DD")
+    end: str = Field(..., description="结束日期 YYYY-MM-DD")
+    segments: int = Field(4, ge=1, le=100)
+    max_pages: int = Field(200, ge=1, le=500)
+    max_threads: int = Field(400, ge=1)
+    with_comments: bool = True
+    comment_limit: int = Field(10, ge=1, le=50)
+    max_reply_pages: int = Field(3, ge=1, le=20)
+    activity_window_hours: float = Field(8.0, gt=0.0, description="同人多条发言的对数加权时间窗")
+    sample_per_period: int = Field(7000, ge=1)
+    follow_forum_pages: int = Field(5, ge=1, le=20)
+    level_valid: int = Field(1, ge=1, le=18)
+    refresh: bool = False
+    restart: bool = False
+    max_age_hours: int = Field(168, ge=0)
+
+
+class DrilldownRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    sub_forum_name: str = Field(..., min_length=1, description="要下钻的关联吧")
+    level_valid: int = Field(4, ge=1, le=18)
+    save: bool = Field(True, description="是否把下钻结果保存为新快照")
+
+
+class SqlRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    sql: str = Field(..., min_length=1, description="只读 SQL（SELECT / WITH / PRAGMA）")
+    limit: int = Field(500, ge=1, le=10000)
+
+
+# --------------------------------------------------------------------------- #
+# App factory
+# --------------------------------------------------------------------------- #
 def create_app(
     config: AppConfig | None = None,
     client_factory: Callable[[], Any] | None = None,
@@ -137,11 +165,20 @@ def create_app(
     app = FastAPI(
         title="TiebaScholar Analytics API",
         version="2.0.0",
-        description="Baidu Tieba community & user analytics built on lumina37/aiotieba.",
+        description=(
+            "Baidu Tieba community & user analytics built on lumina37/aiotieba。\n\n"
+            "**能力对齐 CLI**：`forum` → `/api/v1/collect/forum`，`family` → `/api/v1/collect/family`，"
+            "`history` → `/api/v1/collect/history/member-order`，`activity` → `/api/v1/collect/history/activity`，"
+            "`user` → `/api/v1/collect/user`，`drilldown`/`compare`/`export` → `/api/v1/snapshots/...`，"
+            "`db *` → `/api/v1/archive/...` 与 `/api/v1/maintenance/...`。\n\n"
+            "鉴权：服务端设置 `TIEBA_SCHOLAR_API_TOKEN` 后，除 `/health`、`/`、`/docs`、`/openapi.json`、"
+            "`/redoc` 外所有接口需 `Authorization: Bearer <token>`。"
+        ),
+        openapi_tags=TAGS,
     )
 
     if cfg.api_token:
-        _PUBLIC_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc"}
+        _PUBLIC_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}
 
         @app.middleware("http")
         async def _require_token(request, call_next):  # type: ignore[no-untyped-def]
@@ -156,45 +193,69 @@ def create_app(
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return await call_next(request)
 
-    @app.get("/", response_class=HTMLResponse)
-    async def index() -> str:
-        return INDEX_HTML
+    # ------------------------------------------------------------------ #
+    # meta
+    # ------------------------------------------------------------------ #
+    @app.get("/", tags=["meta"], summary="服务信息（API 索引）")
+    def index() -> dict[str, Any]:
+        return {
+            "name": "TiebaScholar Analytics API",
+            "version": "2.0.0",
+            "docs": "/docs",
+            "openapi": "/openapi.json",
+            "auth": "bearer" if cfg.api_token else "none",
+            "endpoints": sorted(
+                {
+                    f"{method} {route.path}"
+                    for route in app.routes
+                    for method in getattr(route, "methods", set())
+                    if method not in {"HEAD", "OPTIONS"}
+                }
+            ),
+        }
 
-    @app.get("/health")
+    @app.get("/health", tags=["meta"], summary="健康检查")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": "2.0.0"}
 
-    @app.get("/api/v1/snapshots")
-    def list_snapshots(
-        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
-    ) -> list[dict[str, Any]]:
-        return [s.to_dict() for s in db.list_snapshots(limit=limit, offset=offset)]
-
-    @app.post("/api/v1/forums/analyze")
-    async def analyze_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
-        try:
-            async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-                collector = ForumCollector(gw)
-                meta, samples = await collector.collect_forum_composition(
+    # ------------------------------------------------------------------ #
+    # collect: forum
+    # ------------------------------------------------------------------ #
+    @app.post("/api/v1/collect/forum", tags=["collect"], summary="单吧成分采集 + 多维统计 + AI 综述")
+    async def collect_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
+        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+            service = CollectionService(db, gw)
+            try:
+                meta, samples = await service.forum_composition(
                     req.forum_name,
                     strategy=req.strategy,
                     pages=req.pages,
                     level_to_out=req.level_to_out,
                     level_to_valid=req.level_to_valid,
+                    max_members=(req.max_members or None),
+                    refresh=req.refresh,
+                    restart=req.restart,
+                    max_age_seconds=req.max_age_hours * 3600,
                 )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        await asyncio.to_thread(db.save_forum_snapshot, meta, samples)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         report = await asyncio.to_thread(analyze_forum_snapshot, meta, samples)
         ai_res = await profiler.analyze_forum(report) if req.with_ai else None
         if ai_res:
             await asyncio.to_thread(
                 db.save_ai_analysis, "forum", meta.snapshot_id, ai_res["_meta"]["model"], ai_res
             )
-        return {"report": report.to_dict(), "ai_analysis": ai_res}
+        return {
+            "snapshot_id": meta.snapshot_id,
+            "report": report.to_dict(),
+            "ai_analysis": ai_res,
+        }
 
-    @app.post("/api/v1/users/analyze")
-    async def analyze_user(req: UserAnalyzeRequest) -> dict[str, Any]:
+    # ------------------------------------------------------------------ #
+    # collect: user
+    # ------------------------------------------------------------------ #
+    @app.post("/api/v1/collect/user", tags=["collect"], summary="用户历史（主题帖/回复/关注/社交）+ AI 画像")
+    async def collect_user(req: UserAnalyzeRequest) -> dict[str, Any]:
         raw = req.identifier
         ident: str | int = raw
         if raw.isascii() and raw.isdigit():
@@ -204,19 +265,21 @@ def create_app(
             if ident <= 0:
                 raise HTTPException(status_code=400, detail="user_id 必须为正整数")
         async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
-            collector = UserCollector(gw)
+            service = CollectionService(db, gw)
             try:
-                dataset = await collector.collect_user(
+                dataset = await service.user_dataset(
                     ident,
                     thread_pages=req.thread_pages,
                     post_pages=req.post_pages,
                     follow_forum_pages=req.follow_forum_pages,
+                    refresh=req.refresh,
+                    restart=req.restart,
+                    max_age_seconds=req.max_age_hours * 3600,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except RuntimeError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
-        await asyncio.to_thread(db.save_user_dataset, dataset)
         report = await asyncio.to_thread(analyze_user_dataset, dataset)
         ai_res = await profiler.analyze_user(dataset, report) if req.with_ai else None
         if ai_res:
@@ -227,36 +290,279 @@ def create_app(
                 ai_res["_meta"]["model"],
                 ai_res,
             )
-        return {"report": report.to_dict(), "ai_analysis": ai_res}
+        return {
+            "user_key": dataset.profile.canonical_key,
+            "report": report.to_dict(),
+            "ai_analysis": ai_res,
+        }
 
-    @app.get("/api/v1/compare/{snap_a}/{snap_b}")
-    def compare_snapshots(snap_a: str, snap_b: str) -> dict[str, Any]:
+    # ------------------------------------------------------------------ #
+    # collect: family
+    # ------------------------------------------------------------------ #
+    @app.post("/api/v1/collect/family", tags=["collect"], summary="家族亲和度 / 距离 / 坐标轴 / 离心度")
+    async def collect_family(req: FamilyAnalyzeRequest) -> dict[str, Any]:
+        center = req.center_forum.strip()
+        names: list[str] = []
+        for name in [center, *(x.strip() for x in req.forums)]:
+            if name and name not in names:
+                names.append(name)
+
+        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+            service = CollectionService(db, gw)
+
+            async def _collect(name: str):
+                _, samples = await service.forum_composition(
+                    name,
+                    strategy="member_list",
+                    pages=req.pages,
+                    level_to_out=1,
+                    level_to_valid=req.level_valid,
+                    max_members=req.sample_per_forum,
+                    refresh=req.refresh,
+                    restart=req.restart,
+                    max_age_seconds=req.max_age_hours * 3600,
+                )
+                return samples
+
+            center_samples = await _collect(center)
+            samples_by_forum: dict[str, Any] = {center: center_samples}
+
+            if req.discover:
+                counter: dict[str, int] = {}
+                for s in center_samples:
+                    if s.privacy_hidden:
+                        continue
+                    for ff in s.followed_forums:
+                        if ff.level >= req.level_valid and ff.fname != center:
+                            counter[ff.fname] = counter.get(ff.fname, 0) + 1
+                candidates = [
+                    n for n, _ in sorted(counter.items(), key=lambda kv: kv[1], reverse=True)
+                ]
+                if req.match:
+                    candidates = [n for n in candidates if req.match in n]
+                names += [n for n in candidates if n not in names][: req.discover]
+
+            others = names[1:]
+            if others:
+                collected = await asyncio.gather(
+                    *(_collect(n) for n in others), return_exceptions=True
+                )
+                skipped: list[dict[str, str]] = []
+                for name, samples in zip(others, collected):
+                    if isinstance(samples, BaseException):
+                        skipped.append({"forum": name, "error": str(samples)})
+                        continue
+                    samples_by_forum[name] = samples
+                if len(samples_by_forum) < 2:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"可用贴吧不足 2 个：{skipped}",
+                    )
+
+        if len(samples_by_forum) < 2:
+            raise HTTPException(status_code=400, detail="至少需要 2 个贴吧")
         try:
-            meta_a, samples_a = db.load_forum_snapshot(snap_a)
-            meta_b, samples_b = db.load_forum_snapshot(snap_b)
+            report = analyze_affinity(
+                samples_by_forum,
+                level_to_valid=req.level_valid,
+                weight=req.weight,
+                distance_metric=req.distance_metric,
+                embedding_method=req.embedding_method,
+                cluster_threshold=req.cluster_threshold,
+                center_forum=req.manual_center.strip() or None,
+                axes=req.axes,
+                top_k_components=(req.dims or None),
+                min_component_share=req.min_share,
+                min_component_count=req.min_count,
+                centrifugality_k=req.centrifugality_k,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return report.to_dict()
+
+    # ------------------------------------------------------------------ #
+    # collect: histories
+    # ------------------------------------------------------------------ #
+    @app.post(
+        "/api/v1/collect/history/member-order",
+        tags=["collect"],
+        summary="成员加入顺序近似的成分历史",
+    )
+    async def collect_member_history(req: MemberHistoryRequest) -> dict[str, Any]:
+        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+            service = CollectionService(db, gw)
+            dataset = await service.member_history(
+                req.forum_name,
+                cohorts=req.cohorts,
+                sample_per_cohort=(req.sample_per_cohort or None),
+                max_pages=req.max_pages,
+                follow_forum_pages=req.follow_forum_pages,
+                refresh=req.refresh,
+                restart=req.restart,
+                max_age_seconds=req.max_age_hours * 3600,
+            )
+        report = analyze_history(
+            dataset.cohorts,
+            forum_name=req.forum_name,
+            level_to_valid=req.level_valid,
+            note=dataset.note,
+        )
+        return {
+            "truncated": dataset.truncated,
+            "total_pages": dataset.total_pages,
+            "total_members_listed": dataset.total_members_listed,
+            "report": report.to_dict(),
+        }
+
+    @app.post(
+        "/api/v1/collect/history/activity",
+        tags=["collect"],
+        summary="按真实发帖时间的成分历史（精确时序）",
+    )
+    async def collect_activity_history(req: ActivityHistoryRequest) -> dict[str, Any]:
+        try:
+            periods = build_periods(req.start, req.end, req.segments)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        async with TiebaGateway(cfg.tieba, client_factory=client_factory) as gw:
+            service = CollectionService(db, gw)
+            dataset = await service.activity_history(
+                req.forum_name,
+                periods,
+                max_pages=req.max_pages,
+                max_threads=req.max_threads,
+                with_comments=req.with_comments,
+                comment_limit=req.comment_limit,
+                max_reply_pages=req.max_reply_pages,
+                max_users_per_period=req.sample_per_period,
+                follow_forum_pages=req.follow_forum_pages,
+                activity_window_hours=req.activity_window_hours,
+                refresh=req.refresh,
+                restart=req.restart,
+                max_age_seconds=req.max_age_hours * 3600,
+            )
+        report = analyze_history(
+            dataset.cohorts,
+            forum_name=req.forum_name,
+            level_to_valid=req.level_valid,
+            note=dataset.note,
+        )
+        return {
+            "periods": [
+                {"label": p.label, "start_ts": p.start_ts, "end_ts": p.end_ts}
+                for p in dataset.periods
+            ],
+            "truncated": dataset.truncated,
+            "threads_scanned": dataset.threads_scanned,
+            "posts_scanned": dataset.posts_scanned,
+            "report": report.to_dict(),
+        }
+
+    # ------------------------------------------------------------------ #
+    # snapshots
+    # ------------------------------------------------------------------ #
+    @app.get("/api/v1/snapshots", tags=["snapshots"], summary="快照列表（分页）")
+    def list_snapshots(
+        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+    ) -> list[dict[str, Any]]:
+        return [s.to_dict() for s in db.list_snapshots(limit=limit, offset=offset)]
+
+    def _load(snapshot_id: str):
+        try:
+            return db.load_forum_snapshot(snapshot_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=f"快照不存在: {snapshot_id}") from exc
+
+    @app.get("/api/v1/snapshots/{snapshot_id}", tags=["snapshots"], summary="快照重新分析")
+    def snapshot_report(snapshot_id: str, with_ai: bool = False) -> dict[str, Any]:
+        meta, samples = _load(snapshot_id)
+        report = analyze_forum_snapshot(meta, samples)
+        return {"snapshot_id": snapshot_id, "report": report.to_dict()}
+
+    @app.get("/api/v1/snapshots/{snapshot_id}/ai", tags=["snapshots"], summary="读取已保存的 AI 分析")
+    def snapshot_ai(snapshot_id: str) -> dict[str, Any]:
+        analysis = db.load_ai_analysis("forum", snapshot_id)
+        if analysis is None:
+            raise HTTPException(status_code=404, detail="该快照没有 AI 分析")
+        return analysis
+
+    @app.post("/api/v1/snapshots/{snapshot_id}/drilldown", tags=["snapshots"], summary="按关联吧交叉下钻")
+    def drilldown(snapshot_id: str, req: DrilldownRequest) -> dict[str, Any]:
+        meta, samples = _load(snapshot_id)
+        new_meta, matched = ForumCollector.build_drilldown_snapshot(
+            meta, samples, req.sub_forum_name, level_to_valid=req.level_valid
+        )
+        if req.save:
+            db.save_forum_snapshot(new_meta, matched)
+        report = analyze_forum_snapshot(new_meta, matched)
+        return {
+            "snapshot_id": new_meta.snapshot_id,
+            "saved": req.save,
+            "report": report.to_dict(),
+        }
+
+    @app.get("/api/v1/snapshots/{a}/compare/{b}", tags=["snapshots"], summary="两个快照的成分差异检验")
+    def compare(a: str, b: str) -> dict[str, Any]:
+        meta_a, samples_a = _load(a)
+        meta_b, samples_b = _load(b)
         rep_a = analyze_forum_snapshot(meta_a, samples_a)
         rep_b = analyze_forum_snapshot(meta_b, samples_b)
         return compare_forum_snapshots(rep_a, rep_b).to_dict()
 
-    @app.get("/api/v1/archive/stats")
+    @app.get("/api/v1/snapshots/{snapshot_id}/export", tags=["snapshots"], summary="导出报告/边表/网络")
+    def export_snapshot(
+        snapshot_id: str,
+        format: Literal["json", "csv", "gexf"] = Query("json"),
+    ) -> Response:
+        meta, samples = _load(snapshot_id)
+        report = analyze_forum_snapshot(meta, samples)
+        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in snapshot_id) or "snapshot"
+        if format == "csv":
+            target = cfg.output_dir / f"{safe}_edges.csv"
+            path = db.export_snapshot_csv(snapshot_id, target)
+            return PlainTextResponse(
+                path.read_text(encoding="utf-8-sig"),
+                media_type="text/csv",
+                headers={"Content-Disposition": f'attachment; filename="{safe}_edges.csv"'},
+            )
+        if format == "gexf":
+            target = cfg.output_dir / f"network_{safe}.gexf"
+            path = export_cooccurrence_gexf(report, target)
+            return Response(
+                path.read_bytes(),
+                media_type="application/gexf+xml",
+                headers={"Content-Disposition": f'attachment; filename="network_{safe}.gexf"'},
+            )
+        payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+        return Response(
+            payload.encode("utf-8"),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{safe}_stats.json"'},
+        )
+
+    # ------------------------------------------------------------------ #
+    # archive: read
+    # ------------------------------------------------------------------ #
+    @app.get("/api/v1/archive/stats", tags=["archive"], summary="归档总量统计")
     def archive_stats() -> dict[str, Any]:
         return db.archive_stats()
 
-    @app.get("/api/v1/archive/forums")
+    @app.get("/api/v1/archive/forums", tags=["archive"], summary="检索贴吧档案")
     def archive_forums(
         keyword: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
-    ) -> list[dict[str, Any]]:
-        return db.search_forums(keyword, limit=limit, offset=offset)
+    ) -> dict[str, Any]:
+        return {
+            "total": db.count_forums(keyword),
+            "items": db.search_forums(keyword, limit=limit, offset=offset),
+        }
 
-    @app.get("/api/v1/archive/users")
+    @app.get("/api/v1/archive/users", tags=["archive"], summary="检索用户档案")
     def archive_users(
         keyword: str = "",
         ip: str = "",
         min_post: int = Query(0, ge=0),
-        order: Literal["fetched_at", "post_num", "fan_num", "follow_num", "level", "age"] = Query("fetched_at"),
-        gender: Literal["", "m", "f", "unknown"] = Query(""),
+        order: Literal["fetched_at", "post_num", "fan_num", "age", "name"] = Query("fetched_at"),
+        gender: Literal["", "male", "female", "unknown", "m", "f"] = Query(""),
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
@@ -266,30 +572,33 @@ def create_app(
         )
         return {"total": total, "items": items}
 
-    @app.get("/api/v1/archive/users/{user_key}")
+    @app.get("/api/v1/archive/users/{user_key}", tags=["archive"], summary="用户档案详情")
     def archive_user(user_key: str) -> dict[str, Any]:
         detail = db.get_user_detail(user_key)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"User not found: {user_key}")
         return detail
 
-    @app.get("/api/v1/archive/snapshots")
+    @app.get("/api/v1/archive/snapshots", tags=["archive"], summary="检索快照")
     def archive_snapshots(
         forum: str = "",
         strategy: str = "",
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
-    ) -> list[dict[str, Any]]:
-        return db.search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
+    ) -> dict[str, Any]:
+        return {
+            "total": db.count_snapshots(forum=forum, strategy=strategy),
+            "items": db.search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset),
+        }
 
-    @app.get("/api/v1/archive/snapshots/{snapshot_id}")
+    @app.get("/api/v1/archive/snapshots/{snapshot_id}", tags=["archive"], summary="快照档案详情")
     def archive_snapshot(snapshot_id: str) -> dict[str, Any]:
         detail = db.get_snapshot_detail(snapshot_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"Snapshot not found: {snapshot_id}")
         return detail
 
-    @app.get("/api/v1/archive/events")
+    @app.get("/api/v1/archive/events", tags=["archive"], summary="检索原始活动事件")
     def archive_events(
         forum: str = "",
         user_key: str = "",
@@ -297,23 +606,139 @@ def create_app(
         end_ts: int = Query(0, ge=0),
         limit: int = Query(200, ge=1, le=2000),
         offset: int = Query(0, ge=0),
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         if start_ts and end_ts and end_ts < start_ts:
             raise HTTPException(status_code=400, detail="end_ts 不能早于 start_ts")
-        return db.query_activity_events(
-            forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts, limit=limit, offset=offset
-        )
+        return {
+            "total": db.count_activity_events(
+                forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts
+            ),
+            "items": db.query_activity_events(
+                forum=forum,
+                user_key=user_key,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                limit=limit,
+                offset=offset,
+            ),
+        }
 
-    @app.get("/api/v1/archive/search")
+    @app.get("/api/v1/archive/search", tags=["archive"], summary="全文检索用户/主题帖/回复")
     def archive_search(
-        kind: Literal["users", "threads", "posts"] = "posts", q: str = "", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+        kind: Literal["users", "threads", "posts"] = "posts",
+        q: str = "",
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
-        if kind not in ("users", "threads", "posts"):
-            raise HTTPException(status_code=400, detail="kind must be users/threads/posts")
         return {
             "kind": kind,
             "total": db.count_content(kind, q),
             "items": db.search_content(kind, q, limit=limit, offset=offset),
         }
+
+    # ------------------------------------------------------------------ #
+    # maintenance
+    # ------------------------------------------------------------------ #
+    @app.get("/api/v1/maintenance/runs", tags=["maintenance"], summary="未完成采集断点")
+    def list_runs(
+        kind: str = "", limit: int = Query(100, ge=1, le=500)
+    ) -> dict[str, Any]:
+        return {"items": db.list_runs(kind, limit=limit)}
+
+    @app.get("/api/v1/maintenance/runs/{run_key}", tags=["maintenance"], summary="单个断点详情")
+    def get_run(run_key: str) -> dict[str, Any]:
+        run = db.get_run(run_key)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"断点不存在: {run_key}")
+        run["partial_samples"] = db.count_partial_samples(run_key)
+        return run
+
+    @app.delete("/api/v1/maintenance/runs/{run_key}", tags=["maintenance"], summary="清除断点")
+    def clear_run(run_key: str) -> dict[str, Any]:
+        if db.get_run(run_key) is None:
+            raise HTTPException(status_code=404, detail=f"断点不存在: {run_key}")
+        db.clear_run(run_key)
+        return {"deleted": run_key}
+
+    @app.get("/api/v1/maintenance/cache", tags=["maintenance"], summary="查看采集缓存")
+    def list_cache(kind: str = "", limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
+        return {"items": db.list_cache_entries(kind=kind, limit=limit)}
+
+    @app.delete("/api/v1/maintenance/cache", tags=["maintenance"], summary="清空采集缓存")
+    def clear_cache(kind: str = "") -> dict[str, Any]:
+        return {"cleared": db.clear_cache(kind)}
+
+    @app.delete("/api/v1/maintenance/cache/{cache_key}", tags=["maintenance"], summary="删除单条缓存")
+    def delete_cache(cache_key: str) -> dict[str, Any]:
+        if not db.delete_cache_entry(cache_key):
+            raise HTTPException(status_code=404, detail=f"缓存不存在: {cache_key}")
+        return {"deleted": cache_key}
+
+    @app.post("/api/v1/maintenance/fts/rebuild", tags=["maintenance"], summary="重建全文索引")
+    def rebuild_fts() -> dict[str, Any]:
+        if not getattr(db, "_fts_enabled", False):
+            raise HTTPException(
+                status_code=409, detail="当前 SQLite 不支持 FTS5/trigram，已降级为 LIKE 检索"
+            )
+        db.rebuild_fts()
+        return {"rebuilt": True}
+
+    @app.post("/api/v1/maintenance/sql", tags=["maintenance"], summary="执行只读 SQL")
+    def run_sql(req: SqlRequest) -> dict[str, Any]:
+        try:
+            rows = db.run_readonly_query(req.sql, limit=req.limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"rows": rows, "count": len(rows)}
+
+    @app.delete("/api/v1/maintenance/users/{user_key}", tags=["maintenance"], summary="删除用户档案")
+    def delete_user(user_key: str) -> dict[str, Any]:
+        if not db.delete_user(user_key):
+            raise HTTPException(status_code=404, detail=f"用户不存在: {user_key}")
+        return {"deleted": user_key}
+
+    @app.delete("/api/v1/maintenance/forums/{forum_name}", tags=["maintenance"], summary="删除贴吧归档")
+    def delete_forum(forum_name: str) -> dict[str, Any]:
+        return {"deleted": forum_name, "counts": db.delete_forum(forum_name)}
+
+    @app.post("/api/v1/maintenance/vacuum", tags=["maintenance"], summary="压缩数据库")
+    def vacuum() -> dict[str, Any]:
+        db.vacuum()
+        return {"vacuumed": True, "at": int(time.time())}
+
+    # ------------------------------------------------------------------ #
+    # Backwards-compatible aliases for the pre-2.1 endpoint names
+    # ------------------------------------------------------------------ #
+    @app.post(
+        "/api/v1/forums/analyze",
+        tags=["collect"],
+        summary="（兼容别名）单吧成分采集",
+        deprecated=True,
+        include_in_schema=False,
+    )
+    async def legacy_forum(req: ForumAnalyzeRequest) -> dict[str, Any]:
+        result = await collect_forum(req)
+        return {"report": result["report"], "ai_analysis": result["ai_analysis"]}
+
+    @app.post(
+        "/api/v1/users/analyze",
+        tags=["collect"],
+        summary="（兼容别名）用户画像",
+        deprecated=True,
+        include_in_schema=False,
+    )
+    async def legacy_user(req: UserAnalyzeRequest) -> dict[str, Any]:
+        result = await collect_user(req)
+        return {"report": result["report"], "ai_analysis": result["ai_analysis"]}
+
+    @app.get(
+        "/api/v1/compare/{a}/{b}",
+        tags=["snapshots"],
+        summary="（兼容别名）快照对比",
+        deprecated=True,
+        include_in_schema=False,
+    )
+    def legacy_compare(a: str, b: str) -> dict[str, Any]:
+        return compare(a, b)
 
     return app

@@ -1008,11 +1008,13 @@ def db_vacuum(cfg: AppConfig) -> None:
 @click.option("--port", default=8000, show_default=True)
 @click.pass_obj
 def serve(cfg: AppConfig, host: str, port: int) -> None:
-    """启动 FastAPI 异步分析服务与 Web 交互控制台。"""
+    """启动 FastAPI REST 服务（JSON API，交互文档在 /docs）。"""
     import uvicorn
 
     from .api.app import create_app
 
+    console.print(f"[green]API 文档:[/green] http://{host}:{port}/docs")
+    console.print(f"[green]OpenAPI :[/green] http://{host}:{port}/openapi.json")
     uvicorn.run(create_app(cfg), host=host, port=port)
 
 

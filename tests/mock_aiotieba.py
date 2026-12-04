@@ -145,6 +145,46 @@ class MockRelations:
     err: Exception | None = None
 
 
+@dataclass
+class MockForumThread:
+    tid: int
+    create_time: int
+    last_time: int
+    user: MockUserInfo
+    reply_num: int = 0
+    is_top: bool = False
+    title: str = ""
+
+
+@dataclass
+class MockForumThreads:
+    objs: list[MockForumThread]
+    page: MockPage = field(default_factory=MockPage)
+    has_more: bool = False
+    err: Exception | None = None
+
+
+@dataclass
+class MockForumComment:
+    create_time: int
+    user: MockUserInfo
+
+
+@dataclass
+class MockForumPost:
+    create_time: int
+    user: MockUserInfo
+    comments: list[MockForumComment] = field(default_factory=list)
+
+
+@dataclass
+class MockForumPosts:
+    objs: list[MockForumPost]
+    page: MockPage = field(default_factory=MockPage)
+    has_more: bool = False
+    err: Exception | None = None
+
+
 class MockAioTiebaClient:
     """Deterministic async mock matching aiotieba.Client method signatures."""
 
@@ -345,3 +385,68 @@ class MockAioTiebaClient:
             ],
             has_more=False,
         )
+
+    # ------------------------------------------------------------------ #
+    # Forum-level thread / post endpoints (used by activity history)
+    # ------------------------------------------------------------------ #
+    _FORUM_BASE_TS = 1_690_000_000
+
+    def _forum_threads(self) -> list[MockForumThread]:
+        base = self._FORUM_BASE_TS
+        users = list(self._users.values())
+        return [
+            MockForumThread(
+                tid=9001, create_time=base + 3600 * 10, last_time=base + 3600 * 12,
+                user=users[0], reply_num=2, title="窗口内热门帖",
+            ),
+            MockForumThread(
+                tid=9002, create_time=base + 86400 * 5, last_time=base + 86400 * 5 + 600,
+                user=users[1], reply_num=1, title="第二时段帖",
+            ),
+            MockForumThread(
+                tid=9003, create_time=base + 86400 * 20, last_time=base + 86400 * 20,
+                user=users[2], reply_num=0, title="更晚的帖",
+            ),
+        ]
+
+    async def get_threads(
+        self, fname: str, pn: int = 1, rn: int = 30, sort: int = 1, is_good: bool = False
+    ) -> MockForumThreads:
+        threads = sorted(self._forum_threads(), key=lambda t: t.create_time, reverse=True)
+        start = (pn - 1) * rn
+        chunk = threads[start : start + rn]
+        total = max(1, (len(threads) + rn - 1) // rn)
+        return MockForumThreads(
+            objs=chunk,
+            page=MockPage(current_page=pn, total_page=total, has_more=pn < total),
+            has_more=pn < total,
+        )
+
+    async def get_posts(
+        self,
+        tid: int,
+        pn: int = 1,
+        rn: int = 30,
+        sort: int = 1,
+        only_thread_author: bool = False,
+        with_comments: bool = False,
+        comment_sort_by_agree: bool = True,
+        comment_rn: int = 4,
+    ) -> MockForumPosts:
+        base = self._FORUM_BASE_TS
+        users = list(self._users.values())
+        thread = next((t for t in self._forum_threads() if t.tid == tid), None)
+        if thread is None or pn > 1:
+            return MockForumPosts(objs=[], page=MockPage(current_page=pn, total_page=1))
+        posts = [
+            MockForumPost(
+                create_time=thread.create_time + 120,
+                user=users[3],
+                comments=(
+                    [MockForumComment(create_time=thread.create_time + 180, user=users[4])]
+                    if with_comments
+                    else []
+                ),
+            )
+        ]
+        return MockForumPosts(objs=posts, page=MockPage(current_page=1, total_page=1))

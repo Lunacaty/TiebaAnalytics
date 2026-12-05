@@ -1290,6 +1290,19 @@ class AnalyticsDatabase:
                 )
             return meta, samples
 
+
+    def latest_snapshot_for_forum(self, forum_name: str) -> dict[str, Any] | None:
+        """Return the newest snapshot meta for one forum, or None."""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT * FROM forum_snapshots WHERE forum_name = ? "
+                "ORDER BY created_at DESC, snapshot_id DESC LIMIT 1",
+                (forum_name,),
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
     def list_snapshots(self, limit: int = 50, offset: int = 0) -> list[ForumSnapshotMeta]:
         limit, offset = self._page(limit, offset)
         with self._connect() as conn:
@@ -2395,8 +2408,11 @@ class AnalyticsDatabase:
             post_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT pid, fname, thread_title, substr(text, 1, 80) AS snippet, create_time FROM user_posts "
-                    "WHERE user_key = ? ORDER BY create_time DESC, pid DESC LIMIT 10",
+                    # is_comment 区分「楼中楼」与「主题帖回复」：前端要把两者合并成
+                    # 一条发言时间线，必须带上这个标记才能标注来源。
+                    "SELECT pid, tid, fname, thread_title, substr(text, 1, 200) AS snippet, "
+                    "is_comment, create_time FROM user_posts "
+                    "WHERE user_key = ? ORDER BY create_time DESC, pid DESC LIMIT 50",
                     (user_key,),
                 ).fetchall()
             ]

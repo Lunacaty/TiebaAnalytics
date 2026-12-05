@@ -60,6 +60,45 @@ class TestArchiveApi(unittest.TestCase):
 
         self.assertEqual(self.client.get("/api/v1/archive/users/nope").status_code, 404)
 
+    def test_credentials_never_echo_secret(self) -> None:
+        """凭证接口只能回布尔状态，绝不能把 BDUSS/STOKEN 明文回给前端。"""
+        res = self.client.post("/api/v1/settings/credentials", json={"bduss": "SECRET-BDUSS", "stoken": "SECRET-STOKEN"})
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.text
+        self.assertNotIn("SECRET-BDUSS", body)
+        self.assertNotIn("SECRET-STOKEN", body)
+        data = res.json()
+        self.assertTrue(data["bduss_configured"])
+        self.assertTrue(data["stoken_configured"])
+        get_res = self.client.get("/api/v1/settings/credentials")
+        self.assertEqual(get_res.status_code, 200)
+        self.assertNotIn("SECRET-BDUSS", get_res.text)
+    def test_user_prompt_markdown_export(self) -> None:
+        """未配置 LLM 时导出的提示词文档要能直接喂给外部 AI。"""
+        res = self.client.get("/api/v1/archive/users/tb.1.u1/prompt")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIn("text/markdown", res.headers["content-type"])
+        body = res.text
+        # 四段结构与安全边界都必须存在，否则粘给 AI 会缺上下文
+        for section in ("系统提示词", "数据载荷", "数据说明", "输出要求"):
+            self.assertIn(section, body)
+        self.assertIn("UNTRUSTED_DATA", body)
+        self.assertIn("executive_summary", body)
+
+    def test_user_prompt_markdown_404(self) -> None:
+        res = self.client.get("/api/v1/archive/users/nope/prompt")
+        self.assertEqual(res.status_code, 404)
+
+    def test_recent_posts_expose_is_comment_and_tid(self) -> None:
+        """发言时间线需要 is_comment 区分楼中楼与回复，需要 tid 关联主题帖。"""
+        res = self.client.get("/api/v1/archive/users/tb.1.u1")
+        self.assertEqual(res.status_code, 200, res.text)
+        posts = res.json().get("recent_posts") or []
+        if posts:
+            self.assertIn("is_comment", posts[0])
+            self.assertIn("tid", posts[0])
+
+
     def test_snapshots_and_search(self) -> None:
         res = self.client.get("/api/v1/archive/snapshots", params={"forum": "显卡"})
         self.assertEqual(res.status_code, 200)

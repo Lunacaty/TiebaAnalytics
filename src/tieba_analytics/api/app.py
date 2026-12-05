@@ -167,6 +167,14 @@ class DrilldownRequest(BaseModel):
     save: bool = Field(True, description="是否把下钻结果保存为新快照")
 
 
+class CredentialRequest(BaseModel):
+    """贴吧凭证：BDUSS 必填项可从浏览器 Cookie 取得；STOKEN 用于成员列表等接口。"""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    bduss: str = Field("", description="百度贴吧 BDUSS cookie 值")
+    stoken: str = Field("", description="百度贴吧 STOKEN cookie 值（可选）")
+
 class SqlRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -560,6 +568,53 @@ def create_app(
             ),
         }
 
+
+    # ------------------------------------------------------------------ #
+    # settings: 凭证（BDUSS / STOKEN）
+    # ------------------------------------------------------------------ #
+    @app.get("/api/v1/settings/credentials", tags=["meta"], summary="查询凭证配置状态")
+    def get_credentials() -> dict[str, Any]:
+        """只返回是否已配置，绝不回显凭证内容。"""
+        return {
+            "bduss_configured": bool(cfg.tieba.bduss),
+            "stoken_configured": bool(cfg.tieba.stoken),
+        }
+
+    @app.post("/api/v1/settings/credentials", tags=["meta"], summary="设置贴吧凭证")
+    async def set_credentials(req: CredentialRequest) -> dict[str, Any]:
+        """运行时更新凭证，无需重启；同时写入 .env 以便下次启动仍生效。"""
+        cfg.tieba.bduss = (req.bduss or "").strip()
+        cfg.tieba.stoken = (req.stoken or "").strip()
+        # 网关是懒创建的，清掉缓存让下次采集用新凭证
+        lazy["runtime"] = None
+        # 落盘到 .env 只在该文件已存在时进行：否则测试或一次性运行会凭空
+        # 造出一个 .env，污染后续进程的配置（曾导致跨测试相互影响）。
+        env_path = Path(".env")
+        if not env_path.is_file():
+            return {
+                "bduss_configured": bool(cfg.tieba.bduss),
+                "stoken_configured": bool(cfg.tieba.stoken),
+                "persisted": False,
+            }
+        try:
+            lines: list[str] = []
+            if env_path.is_file():
+                lines = [
+                    ln for ln in env_path.read_text(encoding="utf-8").splitlines()
+                    if not ln.strip().startswith(("TIEBA_BDUSS=", "TIEBA_STOKEN="))
+                ]
+            if cfg.tieba.bduss:
+                lines.append(f"TIEBA_BDUSS={cfg.tieba.bduss}")
+            if cfg.tieba.stoken:
+                lines.append(f"TIEBA_STOKEN={cfg.tieba.stoken}")
+            await asyncio.to_thread(env_path.write_text, "\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as exc:
+            logger.warning("写入 .env 失败（凭证仅在本次运行生效）: %s", exc)
+        return {
+            "bduss_configured": bool(cfg.tieba.bduss),
+            "stoken_configured": bool(cfg.tieba.stoken),
+            "persisted": env_path.is_file(),
+        }
     @app.get("/health", tags=["meta"], summary="健康检查")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
@@ -900,6 +955,61 @@ def create_app(
         rep_b = analyze_forum_snapshot(meta_b, samples_b)
         return compare_forum_snapshots(rep_a, rep_b).to_dict()
 
+
+    @app.get(
+        "/api/v1/compare/forums",
+        tags=["snapshots"],
+        summary="按吧名对比（自动取最新快照，过期则重新采集）",
+    )
+    async def compare_forums(
+        forum_a: str = Query(..., min_length=1, description="吧 A"),
+        forum_b: str = Query(..., min_length=1, description="吧 B"),
+        max_age_days: int = Query(15, ge=0, le=3650, description="快照超过该天数视为过期并重采，0=总是重采"),
+        level_to_out: int = Query(4, ge=1, le=18),
+        level_to_valid: int = Query(4, ge=1, le=18),
+        pages: int = Query(10, ge=1, le=500),
+    ) -> dict[str, Any]:
+        """Compare two forums by name; refresh a stale snapshot automatically."""
+        import datetime as _dt
+
+        async def ensure(forum_name: str) -> str:
+            meta = await asyncio.to_thread(db.latest_snapshot_for_forum, forum_name)
+            stale = True
+            if meta is not None:
+                try:
+                    created = _dt.datetime.fromisoformat(str(meta["created_at"]).replace("Z", "+00:00"))
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=_dt.timezone.utc)
+                    age_days = (_dt.datetime.now(_dt.timezone.utc) - created).total_seconds() / 86400.0
+                    stale = age_days > max_age_days
+                except (TypeError, ValueError):
+                    stale = True
+            if not stale:
+                return str(meta["snapshot_id"])
+            # 过期或从未采集：重新采集一次
+            async with _shared_service() as runtime:
+                new_meta, _samples = await runtime.call(
+                    "forum_composition",
+                    forum_name,
+                    strategy="active_threads",
+                    pages=pages,
+                    level_to_out=level_to_out,
+                    level_to_valid=level_to_valid,
+                    max_members=None,
+                    refresh=False,
+                    restart=False,
+                    max_age_seconds=max_age_days * 86400,
+                )
+            return new_meta.snapshot_id
+
+        try:
+            sid_a = await ensure(forum_a)
+            sid_b = await ensure(forum_b)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
+            raise _upstream_failure(exc) from exc
+        return compare(sid_a, sid_b)
     @app.get("/api/v1/snapshots/{snapshot_id}/export", tags=["snapshots"], summary="导出报告/边表/网络")
     async def export_snapshot(
         snapshot_id: str,
@@ -1000,12 +1110,40 @@ def create_app(
         )
         return {"total": total, "items": items}
 
+    @app.get(
+        "/api/v1/archive/users/{user_key:path}/prompt",
+        tags=["archive"],
+        summary="导出用户画像提示词（未配置 LLM 时供外部 AI 使用）",
+    )
+    async def archive_user_prompt(
+        user_key: str,
+        max_samples: int = Query(60, ge=0, le=500, description="主题帖/回复各侧抽样上限"),
+    ) -> Response:
+        try:
+            dataset = await asyncio.to_thread(db.load_user_dataset, user_key)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"User not found: {user_key}") from exc
+        report = await asyncio.to_thread(analyze_user_dataset, dataset)
+        markdown = profiler.build_user_prompt_markdown(
+            dataset, report, max_sample_texts=max_samples
+        )
+        return Response(
+            markdown.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="user-prompt.md"; '
+                    f"filename*=UTF-8''{quote(user_key + '.md')}"
+                )
+            },
+        )
     @app.get("/api/v1/archive/users/{user_key:path}", tags=["archive"], summary="用户档案详情")
     def archive_user(user_key: str) -> dict[str, Any]:
         detail = db.get_user_detail(user_key)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"User not found: {user_key}")
         return detail
+
 
     @app.get("/api/v1/archive/snapshots", tags=["archive"], summary="检索快照")
     def archive_snapshots(

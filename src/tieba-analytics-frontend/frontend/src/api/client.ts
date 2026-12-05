@@ -179,6 +179,14 @@ export class TiebaAnalyticsClient {
     });
   }
 
+  /** 按吧名对比：后端自动取最新快照，过期（默认 15 天）或从未采集则重新采集。 */
+  async compareForums(forumA: string, forumB: string, maxAgeDays = 15): Promise<ForumComparisonReport> {
+    if (this.config.demoMode) return MOCK_DATA.comparison;
+    return this.request('/api/v1/compare/forums', {}, {
+      forum_a: forumA, forum_b: forumB, max_age_days: maxAgeDays,
+    });
+  }
+
   async compareSnapshots(a: string, b: string): Promise<ForumComparisonReport> {
     if (this.config.demoMode) return MOCK_DATA.comparison;
     return this.request(`/api/v1/snapshots/${encodeURIComponent(a)}/compare/${encodeURIComponent(b)}`);
@@ -229,9 +237,34 @@ export class TiebaAnalyticsClient {
     return this.request('/api/v1/archive/users', {}, params);
   }
 
+  /** 查询凭证配置状态（后端只返回布尔值，不回显内容）。 */
+  async getCredentials(): Promise<{ bduss_configured: boolean; stoken_configured: boolean }> {
+    if (this.config.demoMode) return { bduss_configured: false, stoken_configured: false };
+    return this.request('/api/v1/settings/credentials');
+  }
+
+  /** 保存贴吧凭证：运行时生效并写入 .env。 */
+  async saveCredentials(bduss: string, stoken: string): Promise<{ bduss_configured: boolean; stoken_configured: boolean; persisted: boolean }> {
+    if (this.config.demoMode) return { bduss_configured: !!bduss, stoken_configured: !!stoken, persisted: false };
+    return this.request('/api/v1/settings/credentials', { method: 'POST', body: JSON.stringify({ bduss, stoken }) });
+  }
+
   async archiveUserDetail(userKey: string): Promise<Record<string, unknown>> {
     if (this.config.demoMode) return MOCK_DATA.userCollect.report as unknown as Record<string, unknown>;
     return this.request(`/api/v1/archive/users/${encodeURIComponent(userKey)}`);
+  }
+
+  /** 导出用户画像提示词 Markdown（未配置 LLM 时交给外部 AI 分析）。 */
+  async userPromptMarkdown(userKey: string, maxSamples = 60): Promise<string> {
+    if (this.config.demoMode) {
+      return '# 用户画像分析任务（演示模式）\n\n当前为演示模式，未连接后端。\n';
+    }
+    const res = await fetch(
+      this.url(`/api/v1/archive/users/${encodeURIComponent(userKey)}/prompt`, { max_samples: maxSamples }),
+      { headers: this.headers(false) },
+    );
+    if (!res.ok) throw new ApiError(res.status, await res.text());
+    return res.text();
   }
 
   async archiveSnapshots(forum = '', strategy = '', limit = 50, offset = 0): Promise<{ total: number; items: ForumSnapshotMeta[] }> {

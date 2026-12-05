@@ -1,35 +1,51 @@
-// Electron 主进程：启动内嵌后端、代理 /api、加载前端。
-const { app, BrowserWindow, session } = require('electron');
+// Electron 主进程：启动内嵌后端，用自定义 app:// 协议托管前端并代理 /api。
+const { app, BrowserWindow, protocol, net, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const net = require('net');
+const netMod = require('net');
 const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
 
-const BACKEND_PORT = 8765;
-const isDev = !app.isPackaged;
+const BACKEND_PORT_START = 8765;
+const SCHEME = 'app';
+const HOST = 'bundle';
 
 let backendProc = null;
 let mainWindow = null;
+let backendPort = BACKEND_PORT_START;
 
-/** 找一个空闲端口，避免与用户已有服务冲突。 */
+// 必须在 app ready 之前注册，否则 fetch/CORS 相关能力不可用。
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+]);
+
+function frontendDist() {
+  // 打包后：resources/frontend/dist；开发时：../src/.../dist
+  const packaged = path.join(process.resourcesPath, 'frontend', 'dist');
+  if (fs.existsSync(path.join(packaged, 'index.html'))) return packaged;
+  return path.join(__dirname, '..', 'src', 'tieba-analytics-frontend', 'frontend', 'dist');
+}
+
 function findFreePort(start) {
   return new Promise((resolve) => {
-    const srv = net.createServer();
+    const srv = netMod.createServer();
     srv.once('error', () => resolve(findFreePort(start + 1)));
     srv.once('listening', () => srv.close(() => resolve(start)));
     srv.listen(start, '127.0.0.1');
   });
 }
 
-/** 等待后端 /health 就绪。 */
 async function waitForBackend(port, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`);
+      const res = await net.fetch('http://127.0.0.1:' + port + '/health');
       if (res.ok) return true;
     } catch {
-      // 后端还没起来，继续等
+      // 还没起来
     }
     await new Promise((r) => setTimeout(r, 300));
   }
@@ -40,20 +56,16 @@ function resolveBackendExe() {
   const name = process.platform === 'win32'
     ? 'tieba-analytics-backend.exe'
     : 'tieba-analytics-backend';
-  // 打包后放在 resources/backend/ 下
   const packaged = path.join(process.resourcesPath, 'backend', name);
   if (fs.existsSync(packaged)) return packaged;
-  // 开发时用 PyInstaller 产物
-  const dev = path.join(__dirname, '..', 'desktop', 'dist', name);
+  const dev = path.join(__dirname, 'dist', name);
   if (fs.existsSync(dev)) return dev;
   return null;
 }
 
 async function startBackend(port) {
   const exe = resolveBackendExe();
-  if (!exe) {
-    throw new Error('找不到后端可执行文件，请先运行 desktop 构建脚本');
-  }
+  if (!exe) throw new Error('找不到后端可执行文件，请先运行 desktop/build.ps1 构建');
   backendProc = spawn(exe, [], {
     env: {
       ...process.env,
@@ -64,24 +76,55 @@ async function startBackend(port) {
     windowsHide: true,
   });
   backendProc.on('error', (err) => console.error('[backend] spawn failed:', err));
-  const ok = await waitForBackend(port);
-  if (!ok) throw new Error('后端启动超时');
+  if (!(await waitForBackend(port))) throw new Error('后端启动超时');
 }
 
-/** 把前端发往 /api 和 /health 的请求转发到本地后端。 */
-function installProxy(backendPort) {
-  const filter = { urls: ['http://127.0.0.1:*/*'] };
-  session.defaultSession.webRequest.onBeforeRequest(filter, (details, callback) => {
-    const url = new URL(details.url);
-    if (url.pathname.startsWith('/api') || url.pathname.startsWith('/health')) {
-      callback({ redirectURL: `http://127.0.0.1:${backendPort}${url.pathname}${url.search}` });
-      return;
+/**
+ * app://bundle/... 由本进程托管：
+ * - /api/* 与 /health  → 转发到内嵌后端（同源，无 CORS 问题）
+ * - 其余                → 从前端 dist 读文件
+ * 这样前端里写相对路径 /api/v1/... 即可，不会退化成 file:///E:/api/...
+ */
+function installProtocol() {
+  const dist = frontendDist();
+  protocol.handle(SCHEME, async (request) => {
+    const url = new URL(request.url);
+    const pathname = url.pathname || '/';
+
+    if (pathname.startsWith('/api/') || pathname === '/health') {
+      const target = 'http://127.0.0.1:' + backendPort + pathname + url.search;
+      try {
+        const init = { method: request.method, headers: request.headers };
+        // GET/HEAD 不能带 body，且 duplex 只对流式 body 合法；否则 net.fetch 抛错。
+        if (!['GET', 'HEAD'].includes(request.method) && request.body) {
+          init.body = request.body;
+          init.duplex = 'half';
+        }
+        const res = await net.fetch(target, init);
+        return res;
+      } catch (err) {
+        return new Response(JSON.stringify({ detail: '后端不可用: ' + String(err) }), {
+          status: 502,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        });
+      }
     }
-    callback({});
+
+    let rel = decodeURIComponent(pathname);
+    if (rel === '/' || rel === '') rel = '/index.html';
+    const filePath = path.join(dist, rel);
+    // 防目录穿越
+    if (!filePath.startsWith(dist)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      return new Response('Not Found', { status: 404 });
+    }
+    return net.fetch(pathToFileURL(filePath).toString());
   });
 }
 
-async function createWindow(backendPort) {
+async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -90,42 +133,30 @@ async function createWindow(backendPort) {
     title: 'Tieba Analytics',
     backgroundColor: '#0f1115',
     autoHideMenuBar: true,
-    webPreferences: {
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
   });
-
-  // 前端构建产物以 file:// 加载；/api 请求经 webRequest 代理到后端。
-  const indexPath = path.join(__dirname, '..', 'frontend', 'dist', 'index.html');
-  await mainWindow.loadFile(indexPath);
-
-  if (isDev) mainWindow.webContents.openDevTools({ mode: 'detach' });
+  await mainWindow.loadURL(SCHEME + '://' + HOST + '/index.html');
+  if (!app.isPackaged) mainWindow.webContents.openDevTools({ mode: 'detach' });
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
 app.whenReady().then(async () => {
   try {
-    const backendPort = await findFreePort(BACKEND_PORT);
+    backendPort = await findFreePort(BACKEND_PORT_START);
     await startBackend(backendPort);
-    installProxy(backendPort);
-    await createWindow(backendPort);
+    installProtocol();
+    await createWindow();
   } catch (err) {
-    const { dialog } = require('electron');
     dialog.showErrorBox('启动失败', String(err && err.message ? err.message : err));
     app.quit();
   }
-
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) app.quit();
   });
 });
 
-app.on('window-all-closed', () => {
+function killBackend() {
   if (backendProc && !backendProc.killed) backendProc.kill();
-  app.quit();
-});
-
-app.on('before-quit', () => {
-  if (backendProc && !backendProc.killed) backendProc.kill();
-});
+}
+app.on('window-all-closed', () => { killBackend(); app.quit(); });
+app.on('before-quit', killBackend);

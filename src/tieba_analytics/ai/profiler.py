@@ -181,6 +181,63 @@ class AIProfiler:
 
         return self._baseline_user_portrait(dataset, report)
 
+
+    def build_user_prompt_markdown(
+        self,
+        dataset: UserDataset,
+        report: UserAnalyticsReport,
+        *,
+        max_sample_texts: int = 60,
+    ) -> str:
+        """Render the exact prompt an LLM would receive, as a portable Markdown doc.
+
+        Used when no LLM is configured: the user copies/exports this document and
+        pastes it into any chat model. Sampling is bounded so the doc stays a
+        reasonable size even for very active users.
+        """
+        payload = self._build_user_prompt_payload(
+            dataset, report, max_sample_texts=max_sample_texts
+        )
+        payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
+        display = dataset.profile.display_name
+        lines = [
+            f"# 用户画像分析任务 · {display}",
+            "",
+            "> 本文件由 Tieba Analytics 生成。当前未配置 LLM，因此把完整提示词导出为 Markdown：",
+            "> 你可以直接把全文粘给任意对话式 AI，也可以保存为文件后上传。请让 AI 仅输出 JSON。",
+            "",
+            "---",
+            "",
+            "## 一、系统提示词（System Prompt）",
+            "",
+            "把下面整段作为 system 消息，或作为对话的第一条消息发送。",
+            "",
+            "```text",
+            USER_PROFILE_SYSTEM_PROMPT,
+            "```",
+            "",
+            "## 二、数据载荷（User Message）",
+            "",
+            "把下面整段作为 user 消息发送。其中的统计指标与抽样文本是分析依据。",
+            "",
+            "```text",
+            _wrap_untrusted(payload_json),
+            "```",
+            "",
+            "## 三、数据说明",
+            "",
+            f"- 主题帖抽样：{len(payload['sample_threads'])} 条",
+            f"- 回复/楼中楼抽样：{len(payload['sample_posts'])} 条",
+            f"- 全部主题帖：{len(dataset.threads)} 条；全部回复/楼中楼：{len(dataset.posts)} 条",
+            "- 抽样方式：主题帖与回复按配额取前 N 条，配额在两侧之间均分，",
+            "  回复至少保留一半配额，避免活跃回复者被主题帖挤掉。",
+            "",
+            "## 四、输出要求",
+            "",
+            "请严格按系统提示词中的 JSON Schema 输出，不要包含任何额外说明文字。",
+            "",
+        ]
+        return "\n".join(lines)
     async def analyze_forum(self, report: ForumAnalyticsReport) -> dict[str, Any]:
         payload = {
             "meta": report.meta.to_dict(),

@@ -85,8 +85,10 @@ export const App: React.FC = () => {
   const [levelOut, setLevelOut] = useState(4);
   const [levelValid, setLevelValid] = useState(4);
   const [drillSub, setDrillSub] = useState('图拉丁');
-  const [cmpA, setCmpA] = useState('snap_gpu_20261201');
-  const [cmpB, setCmpB] = useState('snap_tlda_20261202');
+  // 对比输入的是吧名而非快照 ID：快照是内部概念，用户只需要知道自己要比较哪两个吧
+  const [cmpA, setCmpA] = useState('显卡');
+  const [cmpB, setCmpB] = useState('图拉丁');
+  const [cmpMaxAge, setCmpMaxAge] = useState(15);
   const [famCenter, setFamCenter] = useState('显卡');
   const [famForums, setFamForums] = useState('图拉丁,装机,笔记本,游戏本,机械键盘');
   const [famMetric, setFamMetric] = useState<DistanceMetric>('hellinger');
@@ -103,6 +105,15 @@ export const App: React.FC = () => {
   const [userThreadPages, setUserThreadPages] = useState(5);
   const [userPostPages, setUserPostPages] = useState(5);
   const [userFollowPages, setUserFollowPages] = useState(10);
+  // 用户发言时间线（主题帖回复 + 楼中楼合并展示）
+  const [userPosts, setUserPosts] = useState<Array<Record<string, unknown>>>([]);
+  const [userThreads, setUserThreads] = useState<Array<Record<string, unknown>>>([]);
+  const [showPrompt, setShowPrompt] = useState(false);
+  const [promptText, setPromptText] = useState('');
+  // 贴吧凭证：匿名状态下关注吧/用户画像接口会被拒，需要 BDUSS
+  const [bduss, setBduss] = useState('');
+  const [stoken, setStoken] = useState('');
+  const [credStatus, setCredStatus] = useState<{ bduss: boolean; stoken: boolean }>({ bduss: false, stoken: false });
 
   const client = useMemo(() => new TiebaAnalyticsClient({ baseUrl, token, demoMode }), [baseUrl, token, demoMode]);
   const activeTheme = useMemo(() => ACTIVE_THEMES.find((t) => t.id === themeId) ?? ACTIVE_THEMES[0], [themeId]);
@@ -141,6 +152,8 @@ export const App: React.FC = () => {
         settle(client.listCache()),
         settle(client.archiveForums('')),
       ]);
+      const cred = await settle(client.getCredentials());
+      if (cred) setCredStatus({ bduss: cred.bduss_configured, stoken: cred.stoken_configured });
       if (st) setStats(st);
       if (snaps) setSnapshots(snaps);
       if (rList) setRuns(rList.items);
@@ -293,11 +306,15 @@ export const App: React.FC = () => {
           {nav === 'compare' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
               <div className="card" style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-                <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>快照 A</label><input className="input-field" value={cmpA} onChange={(e) => setCmpA(e.target.value)} /></div>
-                <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>快照 B</label><input className="input-field" value={cmpB} onChange={(e) => setCmpB(e.target.value)} /></div>
-                <button className="btn btn-primary" onClick={() => void runTask(async () => { setCompareData(await client.compareSnapshots(cmpA, cmpB)); notify('双吧卡方与 BH-FDR 检验完成'); })}><span>执行对比检验</span></button>
+                <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>吧 A</label><input className="input-field" value={cmpA} onChange={(e) => setCmpA(e.target.value)} placeholder="例如 显卡" /></div>
+                <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>吧 B</label><input className="input-field" value={cmpB} onChange={(e) => setCmpB(e.target.value)} placeholder="例如 图拉丁" /></div>
+                <div style={{ width: 150 }}><label style={{ fontSize: 12 }}>快照有效期（天）</label><input className="input-field" type="number" min={0} value={cmpMaxAge} onChange={(e) => setCmpMaxAge(Number(e.target.value))} /></div>
+                <button className="btn btn-primary" onClick={() => void runTask(async () => {
+                  setCompareData(await client.compareForums(cmpA, cmpB, cmpMaxAge));
+                  notify(`${cmpA} vs ${cmpB} 对比完成（快照超过 ${cmpMaxAge} 天会自动重采）`);
+                })}><span>执行对比检验</span></button>
               </div>
-              {!compareData && <EmptyState text="还没有对比结果。填入两个快照 ID 后点「执行对比检验」；快照 ID 可在「归档总览」查看。" />}
+              {!compareData && <EmptyState text="输入两个吧名即可对比。已有快照且在有效期内直接复用；过期或从未采集会自动去贴吧采集。" />}
               {compareData && <>
               <div className="card">
                 <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>{compareData.forum_a} vs {compareData.forum_b} · 余弦 {compareData.cosine_similarity} · JSD {compareData.jensen_shannon_divergence}</h3>
@@ -309,10 +326,14 @@ export const App: React.FC = () => {
 
           {nav === 'family' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              <div className="card" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
-                <div><label style={{ fontSize: 12 }}>中心吧</label><input className="input-field" value={famCenter} onChange={(e) => setFamCenter(e.target.value)} /></div>
-                <div><label style={{ fontSize: 12 }}>成员吧（逗号分隔）</label><input className="input-field" value={famForums} onChange={(e) => setFamForums(e.target.value)} /></div>
-                <div><label style={{ fontSize: 12 }}>自定义坐标轴</label><input className="input-field" value={famAxes} onChange={(e) => setFamAxes(e.target.value)} /></div>
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <p className="t-grad-muted" style={{ margin: 0, fontSize: 12.5, lineHeight: 1.7 }}>
+                  填入吧名即可，无需事先采集：没有归档过的吧会自动去贴吧采集；已有归档且未过期的直接复用。
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
+                <div><label style={{ fontSize: 12 }}>中心吧</label><input className="input-field" value={famCenter} onChange={(e) => setFamCenter(e.target.value)} placeholder="例如 显卡" /></div>
+                <div><label style={{ fontSize: 12 }}>成员吧（逗号分隔）</label><input className="input-field" value={famForums} onChange={(e) => setFamForums(e.target.value)} placeholder="例如 图拉丁,装机,笔记本" /></div>
+                <div><label style={{ fontSize: 12 }}>自定义坐标轴</label><input className="input-field" value={famAxes} onChange={(e) => setFamAxes(e.target.value)} placeholder="留空则不投影" /></div>
                 <div>
                   <label style={{ fontSize: 12 }}>距离 / 降维</label>
                   <div style={{ display: 'flex', gap: 6 }}>
@@ -343,6 +364,7 @@ export const App: React.FC = () => {
                     });
                     setFamilyData(res); notify('家族亲和与降维分析完成');
                   })}><span>分析家族图谱</span></button>
+                </div>
                 </div>
               </div>
               {!familyData && <EmptyState text="还没有家族分析结果。填写中心吧与成员吧后点「分析家族图谱」。" />}
@@ -435,7 +457,16 @@ export const App: React.FC = () => {
                 <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>回复页</label><input className="input-field" type="number" value={userPostPages} onChange={(e) => setUserPostPages(Number(e.target.value))} /></div>
                 <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>关注页</label><input className="input-field" type="number" value={userFollowPages} onChange={(e) => setUserFollowPages(Number(e.target.value))} /></div>
                 <button className="btn btn-primary" onClick={() => void runTask(async () => {
-                  setUserData(await client.collectUser({ identifier: userIdent, thread_pages: userThreadPages, post_pages: userPostPages, follow_forum_pages: userFollowPages, with_ai: true, refresh: false, restart: false, max_age_hours: 168 }));
+                  const res = await client.collectUser({ identifier: userIdent, thread_pages: userThreadPages, post_pages: userPostPages, follow_forum_pages: userFollowPages, with_ai: true, refresh: false, restart: false, max_age_hours: 168 });
+                  setUserData(res);
+                  // 顺带取发言明细：回复与楼中楼在库里分开存，这里合并成一条时间线
+                  try {
+                    const detail = await client.archiveUserDetail(res.user_key);
+                    setUserPosts((detail.recent_posts as Array<Record<string, unknown>>) ?? []);
+                    setUserThreads((detail.recent_threads as Array<Record<string, unknown>>) ?? []);
+                  } catch {
+                    setUserPosts([]); setUserThreads([]);
+                  }
                   notify(`已完成用户「${userIdent}」成分采集与画像`);
                 })}><span>发起用户成分查询</span></button>
               </div>
@@ -452,6 +483,67 @@ export const App: React.FC = () => {
                 <div className="card"><h3 style={{ margin: '0 0 10px', fontSize: 16 }}>7×24 作息热力图（峰值 {userData.report.temporal_dynamics.peak_hour_cst}:00 CST）</h3><ActivityHeatmap7x24 matrix={userData.report.temporal_dynamics.heatmap_7x24} palette={activeTheme.chartPalette} /></div>
               </div>
               </>}
+
+              {/* AI 分析入口：配置了 LLM 就直接分析，否则导出提示词交给外部 AI */}
+              {userData && (
+              <div className="card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0, fontSize: 16 }}>AI 深度分析</h3>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button className="btn" onClick={() => void runTask(async () => {
+                      const md = await client.userPromptMarkdown(userData.user_key);
+                      setPromptText(md); setShowPrompt(true);
+                    })}><span>生成提示词文档</span></button>
+                    <button className="btn" onClick={() => void runTask(async () => {
+                      const md = await client.userPromptMarkdown(userData.user_key);
+                      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url; a.download = `user-prompt-${userData.user_key}.md`; a.click();
+                      URL.revokeObjectURL(url);
+                      notify('提示词文档已导出');
+                    })}><span>导出 .md</span></button>
+                  </div>
+                </div>
+                <p className="t-grad-muted" style={{ margin: '10px 0 0', fontSize: 12.5, lineHeight: 1.7 }}>
+                  未配置 LLM 时，可导出包含完整提示词与抽样数据的 Markdown，直接粘给任意对话式 AI 分析。
+                  当前结果模式：{String((userData.ai_analysis as Record<string, unknown> | null)?._meta ? ((userData.ai_analysis as Record<string, unknown>)._meta as Record<string, unknown>).mode : '未知')}
+                </p>
+                {showPrompt && (
+                  <div style={{ marginTop: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                      <span className="t-grad-muted" style={{ fontSize: 12 }}>提示词预览（可全选复制）</span>
+                      <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => { void navigator.clipboard.writeText(promptText); notify('已复制到剪贴板'); }}><span>复制</span></button>
+                    </div>
+                    <textarea className="input-field" readOnly value={promptText} rows={12} style={{ fontFamily: 'monospace', fontSize: 12 }} />
+                  </div>
+                )}
+              </div>
+              )}
+
+              {/* 发言时间线：主题帖回复与楼中楼合并，按时间倒序 */}
+              {(userPosts.length > 0 || userThreads.length > 0) && (
+              <div className="card">
+                <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>近期发言（回复与楼中楼合并，按时间倒序）</h3>
+                <table className="data-table">
+                  <thead><tr><th>时间</th><th>吧</th><th>类型</th><th>所在主题帖</th><th>内容</th></tr></thead>
+                  <tbody>{userPosts.map((p, i) => {
+                    const ts = Number(p.create_time ?? 0);
+                    const when = ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN') : '—';
+                    const isComment = Number(p.is_comment ?? 0) === 1;
+                    return (
+                      <tr key={`p-${String(p.pid ?? i)}`}>
+                        <td style={{ whiteSpace: 'nowrap' }}>{when}</td>
+                        <td>{String(p.fname ?? '')}</td>
+                        <td><span className={isComment ? 't-grad-accent' : 't-grad-muted'}>{isComment ? '楼中楼' : '回复'}</span></td>
+                        <td>{String(p.thread_title ?? '')}</td>
+                        <td>{String(p.snippet ?? '')}</td>
+                      </tr>
+                    );
+                  })}</tbody>
+                </table>
+              </div>
+              )}
             </div>
           )}
 
@@ -545,16 +637,46 @@ export const App: React.FC = () => {
       {showSettings && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,16,24,0.45)', backdropFilter: 'blur(6px)', display: 'grid', placeItems: 'center', zIndex: 50 }}>
           <div className="card" style={{ width: 'min(460px, 92vw)' }}>
-            <h3 style={{ margin: '0 0 12px', fontSize: 18 }}>前后端连接设置</h3>
+            <h3 style={{ margin: '0 0 12px', fontSize: 18 }}>连接与凭证设置</h3>
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontSize: 13 }}>
               <input type="checkbox" checked={demoMode} onChange={(e) => setDemoMode(e.target.checked)} />
-              <span>启用离线演示数据模式（关闭后直连 FastAPI 后端）</span>
+              <span>启用离线演示数据模式（关闭后直连后端）</span>
             </label>
-            <div style={{ marginBottom: 10 }}><label style={{ fontSize: 12 }}>API Base URL（留空则走 Vite / Nginx 同源代理）</label><input className="input-field" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="例如 http://127.0.0.1:8000" /></div>
+            <div style={{ marginBottom: 10 }}><label style={{ fontSize: 12 }}>API Base URL（桌面版留空即可）</label><input className="input-field" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="例如 http://127.0.0.1:8000" /></div>
             <div style={{ marginBottom: 16 }}><label style={{ fontSize: 12 }}>Bearer Token（若后端配置了 TIEBA_ANALYTICS_API_TOKEN）</label><input className="input-field" type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="留空表示无鉴权" /></div>
+
+            <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '16px 0' }} />
+            <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>贴吧凭证</h4>
+            <p className="t-grad-muted" style={{ margin: '0 0 10px', fontSize: 12, lineHeight: 1.7 }}>
+              不填也能采集公开吧的成员列表，但<b>关注吧、用户画像</b>等接口在匿名状态下会被贴吧拒绝。
+              填入 BDUSS 后成功率大幅提升。获取方式：浏览器登录贴吧 → F12 → Application → Cookies → 复制 BDUSS 的值。
+            </p>
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ fontSize: 12 }}>
+                BDUSS {credStatus.bduss ? <span className="t-grad-accent">（已配置）</span> : <span className="t-grad-muted">（未配置）</span>}
+              </label>
+              <input className="input-field" type="password" value={bduss} onChange={(e) => setBduss(e.target.value)} placeholder="粘贴 BDUSS，留空则不修改" />
+            </div>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ fontSize: 12 }}>
+                STOKEN {credStatus.stoken ? <span className="t-grad-accent">（已配置）</span> : <span className="t-grad-muted">（可选）</span>}
+              </label>
+              <input className="input-field" type="password" value={stoken} onChange={(e) => setStoken(e.target.value)} placeholder="粘贴 STOKEN（成员列表需要），留空则不修改" />
+            </div>
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button className="btn" onClick={() => setShowSettings(false)}><span>关闭</span></button>
-              <button className="btn btn-primary" onClick={() => { setShowSettings(false); notify(demoMode ? '已切换至演示数据模式' : '已应用后端连接配置'); }}><span>保存并应用</span></button>
+              <button className="btn btn-primary" onClick={() => void runTask(async () => {
+                if (bduss.trim() || stoken.trim()) {
+                  const res = await client.saveCredentials(bduss.trim(), stoken.trim());
+                  setCredStatus({ bduss: res.bduss_configured, stoken: res.stoken_configured });
+                  setBduss(''); setStoken('');
+                  notify(res.persisted ? '凭证已保存并写入 .env' : '凭证已生效（本次运行）');
+                } else {
+                  notify('未填写凭证，仅保存连接配置');
+                }
+                setShowSettings(false);
+              })}><span>保存并应用</span></button>
             </div>
           </div>
         </div>

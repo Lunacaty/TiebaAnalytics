@@ -759,5 +759,91 @@ class TestUserDatasetReturnsResolvedKey(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+class _WeakProfileClient:
+    """Homepage answers without a portrait: the collected key is uid:..."""
+
+    def __init__(self, user_id: int) -> None:
+        self.user_id = user_id
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        return None
+
+    async def get_homepage(self, id_, pn=1):
+        return SimpleNamespace(user=SimpleNamespace(
+            user_id=self.user_id, portrait="", user_name="zhangsan",
+            gender="male", age=3.0, ip="x", sign="", post_num=1, thread_num=1,
+            fan_num=1, follow_num=1, forum_num=1, is_vip=False,
+        ), err=None)
+
+    async def get_user_info(self, id_, pn=1):
+        return SimpleNamespace(user=None, err=None)
+
+    async def tieba_uid2user_info(self, uid, pn=1):
+        return SimpleNamespace(user=None, err=None)
+
+    async def get_follow_forums(self, id_, pn=1, rn=50):
+        return SimpleNamespace(objs=[], has_more=False, err=None)
+
+    async def get_user_threads(self, id_, pn=1, rn=30):
+        return SimpleNamespace(objs=[], has_more=False, err=None)
+
+    async def get_user_posts(self, id_, pn=1, rn=30):
+        return SimpleNamespace(objs=[], has_more=False, err=None)
+
+    async def get_follows(self, id_, pn=1, rn=30):
+        return SimpleNamespace(objs=[], has_more=False, err=None)
+
+    async def get_fans(self, id_, pn=1, rn=30):
+        return SimpleNamespace(objs=[], has_more=False, err=None)
+
+
+class TestUserDatasetIdentityConsistency(unittest.TestCase):
+    """自审 D1：反向合并后，返回的数据集/AI 分析键必须与库内强键一致。"""
+
+    def test_dataset_profile_and_ai_key_follow_resolved_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "d1.db")
+            db.upsert_user(UserProfile(
+                user_id=1001, portrait="tb.1.strong_abc", user_name="zhangsan"
+            ))
+
+            async def _run():
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                    client_factory=lambda: _WeakProfileClient(1001),
+                ) as gw:
+                    return await CollectionService(db, gw).user_dataset(
+                        1001, thread_pages=1, post_pages=1, follow_forum_pages=1
+                    )
+
+            dataset = asyncio.run(_run())
+            # 采集侧只拿到弱身份，落库后被合并到强键行
+            self.assertEqual(dataset.profile.canonical_key, "tb.1.strong_abc")
+            self.assertEqual(dataset.profile.portrait, "tb.1.strong_abc")
+
+            # 下游按该键写 AI 分析，必须能按同一键读回
+            db.save_ai_analysis("user", dataset.profile.canonical_key, "m", {"ok": True})
+            loaded = db.load_ai_analysis("user", "tb.1.strong_abc")
+            self.assertIsNotNone(loaded)
+            # 断点游标也记录解析后的键，delete_user 才能清理到
+            run = db.list_runs(include_done=True)[0]
+            cursor = json.loads(db.get_run(run["run_key"])["cursor_json"])
+            self.assertEqual(cursor.get("user_key"), "tb.1.strong_abc")
+
+    def test_get_profile_reads_single_row(self) -> None:
+        tmp, db = _tmp_db()
+        try:
+            db.upsert_user(UserProfile(user_id=7, portrait="tb.1.p7", user_name="p7"))
+            profile = db.get_profile("tb.1.p7")
+            self.assertIsNotNone(profile)
+            self.assertEqual(profile.user_id, 7)
+            self.assertIsNone(db.get_profile("missing"))
+            self.assertIsNone(db.get_profile(""))
+        finally:
+            tmp.cleanup()
+
 if __name__ == "__main__":
     unittest.main()

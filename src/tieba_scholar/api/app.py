@@ -37,7 +37,6 @@ from ..collector.activity_history import build_periods
 from ..collector.cache import CollectionService
 from ..collector.forum_collector import ForumCollector
 from ..collector.gateway import TiebaGateway, UpstreamCollectionError
-from ..collector.user_collector import UserCollector
 from ..config import AppConfig
 from ..storage.database import ScholarDatabase
 

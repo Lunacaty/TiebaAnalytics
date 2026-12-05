@@ -1295,6 +1295,14 @@ class ScholarDatabase:
         # dataset.profile.canonical_key 不同，缓存层的 ref_id 必须跟随它。
         return ukey
 
+    def get_profile(self, user_key: str) -> UserProfile | None:
+        """Read only the users row as a UserProfile (no child tables)."""
+        if not user_key:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE user_key = ?", (user_key,)).fetchone()
+            return self._row_to_user(row) if row is not None else None
+
     def load_user_dataset(self, user_key: str) -> UserDataset:
         with self._connect() as conn:
             conn.execute("BEGIN")

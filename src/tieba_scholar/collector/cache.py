@@ -29,7 +29,7 @@ from typing import Any
 
 from ..analytics.history_stats import CohortData
 from ..config import DEFAULT_SAMPLE_CAP
-from ..models import ForumMemberSample, UserProfile
+from ..models import ForumMemberSample
 from ..storage.database import ScholarDatabase
 from .activity_history import (
     ActivityHistoryDataset,
@@ -354,6 +354,19 @@ class CollectionService:
         # 用落库后解析出的最终 user_key 作为 ref_id：反向身份冲突会把弱身份
         # 合并到库内强键行，沿用 profile.canonical_key 会让缓存与 users 表失配。
         resolved_key = self.db.save_user_dataset(dataset) or dataset.profile.canonical_key
+        if resolved_key != dataset.profile.canonical_key:
+            # 反向身份合并后库内主键是强键：返回的数据集必须与库内一致，否则
+            # 调用方会用弱键写 AI 分析（load_ai_analysis 按 target_key 精确匹配）
+            # 并在响应里回一个查不到的 user_key。
+            stored = self.db.get_profile(resolved_key)
+            if stored is not None:
+                # follow_forums_fetched 不落库，只能从本次采集结果带过来；
+                # follow_forums_hidden 以库内合并后的值为准。
+                stored.follow_forums_fetched = dataset.profile.follow_forums_fetched
+                dataset.profile = stored
+            self.db.update_run(
+                run_key, cursor={"completed": completed, "user_key": resolved_key}
+            )
         await self._off_loop(
             self.db.put_cache,
             key,

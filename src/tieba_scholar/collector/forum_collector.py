@@ -9,7 +9,6 @@ import uuid
 from typing import Any, Callable
 
 from ..models import (
-    FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,

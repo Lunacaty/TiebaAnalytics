@@ -169,11 +169,14 @@ def discover_related_candidates(
             continue
         seen: set[str] = set()
         for ff in s.followed_forums:
+            # NEW-02: 等级/中心吧过滤必须先于 seen.add——同一吧的低等级记录
+            # 在前时，不得遮蔽其后的达标记录（与 analyze/affinity 口径一致）。
             if not ff.fname or ff.fname in seen:
                 continue
+            if ff.level < level_valid or ff.fname == center:
+                continue
             seen.add(ff.fname)
-            if ff.level >= level_valid and ff.fname != center:
-                counter[ff.fname] = counter.get(ff.fname, 0) + 1
+            counter[ff.fname] = counter.get(ff.fname, 0) + 1
     return [n for n, _ in sorted(counter.items(), key=lambda kv: kv[1], reverse=True)]
 
 

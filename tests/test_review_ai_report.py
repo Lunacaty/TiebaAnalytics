@@ -127,6 +127,11 @@ class TestBug08DiscoverCandidates(unittest.TestCase):
         s.privacy_hidden = True
         self.assertEqual(discover_related_candidates([s], "A", 5), [])
 
+    def test_low_level_record_does_not_mask_high(self) -> None:
+        # NEW-02: 同一吧的低等级记录在前时，不得把其后的达标记录挡在 seen 外。
+        samples = [self._sample(1, [("B", 1), ("B", 10)])]
+        self.assertEqual(discover_related_candidates(samples, "A", 4), ["B"])
+
 
 if __name__ == "__main__":
     unittest.main()

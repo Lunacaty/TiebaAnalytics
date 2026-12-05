@@ -10,7 +10,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
 from tieba_scholar.collector.forum_collector import ForumCollector
 from tieba_scholar.models import (
     FollowForumRecord,
@@ -181,6 +183,54 @@ class TestBug01BatchSaveReturnsRemap(unittest.TestCase):
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["user_key"], "tb.1.aaa")
             self.assertEqual(int(events[0]["user_id"]), 100)  # 身份字段不丢
+        finally:
+            tmp.cleanup()
+
+    def test_migrated_event_not_downgraded_on_resume(self) -> None:
+        # NEW-01: remap 必须携带 portrait，否则续采恢复 prior_events 时按
+        # (portrait, user_id, user_name) 重新推导规范键会把事件降级回 uid:100。
+        tmp, db = _tmp_db("review_storage_remap2.db")
+        try:
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=100, user_name="a"))
+            db.add_activity_events("A", [{
+                "user_key": "uid:100", "user_id": 100, "portrait": "",
+                "user_name": "", "ts": 1500, "kind": "thread",
+            }])
+            remap = db.save_profiles_and_follows_batch(
+                [(UserProfile(user_id=100, user_name="weak"), [])]
+            )
+            self.assertEqual(remap["uid:100"]["portrait"], "tb.1.aaa")
+            db.remap_activity_user_keys("A", remap)
+            ev = db.get_activity_events("A", 0, 99999)[0]
+            col = ForumActivityHistoryCollector(SimpleNamespace(max_concurrency=2))
+            canonical, _ = col._merge_identity({
+                "portrait": ev["portrait"],
+                "user_id": int(ev["user_id"]),
+                "user_name": ev["user_name"],
+            })
+            self.assertEqual(canonical, "tb.1.aaa")  # 不再降级回 uid:100
+        finally:
+            tmp.cleanup()
+
+
+class TestNew03ChunkedFtsDelete(unittest.TestCase):
+    """NEW-03: 大用户的 FTS rowid 批删必须分块，避免超过 SQLite 变量数上限。"""
+
+    def test_large_user_delete_does_not_hit_variable_limit(self) -> None:
+        tmp, db = _tmp_db("review_storage_bigdel.db")
+        try:
+            profile = UserProfile(portrait="tb.1.big", user_name="big")
+            ukey = profile.canonical_key
+            posts = [
+                UserPostRecord(user_key=ukey, pid=i, tid=i, text="x")
+                for i in range(32800)  # > SQLITE_MAX_VARIABLE_NUMBER 默认 32766
+            ]
+            db.save_user_dataset(UserDataset(profile=profile, posts=posts))
+            self.assertTrue(db.delete_user(ukey))
+            # users 级联清理 user_posts；FTS 与基表行数一致
+            self.assertEqual(
+                db.run_readonly_query("SELECT COUNT(*) AS c FROM user_posts")[0]["c"], 0,
+            )
         finally:
             tmp.cleanup()
 

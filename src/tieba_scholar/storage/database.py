@@ -788,6 +788,16 @@ class ScholarDatabase:
             (snapshot_id, snapshot_id, int(valid), snapshot_id),
         )
 
+    @staticmethod
+    def _fts_delete_by_rowids(conn: sqlite3.Connection, fts_table: str, ids: list[int]) -> None:
+        """NEW-03: rowid IN 批删按 500 分块，避免触发 SQLITE_MAX_VARIABLE_NUMBER。"""
+        if not ids:
+            return
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM {fts_table} WHERE rowid IN ({placeholders})", chunk)
+
     def _absorb_legacy_users(
         self, conn: sqlite3.Connection, key: str, legacy_keys: list[str]
     ) -> None:
@@ -824,11 +834,7 @@ class ScholarDatabase:
                             f"SELECT rowid FROM {table} WHERE user_key = ?", (old,)
                         ).fetchall()
                     ]
-                    if ids:
-                        placeholders = ",".join("?" * len(ids))
-                        conn.execute(
-                            f"DELETE FROM {fts_table} WHERE rowid IN ({placeholders})", ids
-                        )
+                    self._fts_delete_by_rowids(conn, fts_table, ids)
             # H-04: 主键冲突时先把旧键的可合并指标并入目标行，再清理旧键残留，
             # 避免 UPDATE OR IGNORE + DELETE 永久丢弃旧键下更高的等级/经验/正文。
             conn.execute(
@@ -1688,7 +1694,6 @@ class ScholarDatabase:
             return remap
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            saved = 0
             for profile, followed_forums in items:
                 if not profile.has_identity:
                     continue
@@ -1699,12 +1704,18 @@ class ScholarDatabase:
                 # 合并（弱键从无 users 行，_legacy_user_keys 查不到），必须把
                 # 「弱键 -> 强键」的解析结果交回调用方重映射。
                 if ukey != profile.canonical_key:
+                    # NEW-01: 身份字段从合并后的 users 行取全量——若只透传弱
+                    # profile 的空 portrait，事件迁移后续采会重新降级回弱键。
+                    row = conn.execute(
+                        "SELECT portrait, user_id, user_name FROM users WHERE user_key = ?",
+                        (ukey,),
+                    ).fetchone()
                     remap[profile.canonical_key] = {
                         "user_key": ukey,
-                        "user_id": profile.user_id,
-                        "user_name": profile.user_name,
+                        "portrait": str(row["portrait"] or "") if row is not None else "",
+                        "user_id": int(row["user_id"] or 0) if row is not None else profile.user_id,
+                        "user_name": str(row["user_name"] or "") if row is not None else profile.user_name,
                     }
-                saved += 1
                 for ff in followed_forums:
                     conn.execute(
                         """
@@ -2761,11 +2772,7 @@ class ScholarDatabase:
                             f"SELECT rowid FROM {table} WHERE user_key = ?", (user_key,)
                         ).fetchall()
                     ]
-                    if ids:
-                        placeholders = ",".join("?" * len(ids))
-                        conn.execute(
-                            f"DELETE FROM {fts_table} WHERE rowid IN ({placeholders})", ids
-                        )
+                    self._fts_delete_by_rowids(conn, fts_table, ids)
             conn.execute("DELETE FROM activity_events WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM snapshot_member_follows WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM collection_partial_samples WHERE user_key = ?", (user_key,))

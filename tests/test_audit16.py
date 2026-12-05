@@ -87,7 +87,8 @@ class TestH02BatchResolvedKey(unittest.TestCase):
                     [FollowForumRecord(user_key="uid:2002", fname="Y", level=2)],
                 )
             ])
-            self.assertEqual(saved, 1)
+            # BUG-01: 返回值由保存条数改为身份重映射字典；此处无反向碰撞，应为空。
+            self.assertEqual(saved, {})
             self.assertEqual(len(db.search_content("users", "NewNickXYZ")), 1)
         finally:
             tmp.cleanup()

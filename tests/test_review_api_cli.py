@@ -59,6 +59,26 @@ class TestBug09Api(unittest.TestCase):
             self.assertIn(res.status_code, (503, 409))
 
 
+class TestBug06UserKeyPathRoute(unittest.TestCase):
+    def _client(self, tmp: Path) -> TestClient:
+        return TestClient(api_app.create_app(_cfg(Path(tmp)), client_factory=MockAioTiebaClient))
+
+    def test_slash_user_key_reaches_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._client(Path(tmp)) as client:
+                res = client.get("/api/v1/archive/users/un:a/b")
+            # 命中路由后是业务 404（User not found），而非路由缺失的 {"detail": "Not Found"}
+            self.assertEqual(res.status_code, 404)
+            self.assertIn("un:a/b", res.json()["detail"])
+
+    def test_delete_slash_user_key_reaches_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._client(Path(tmp)) as client:
+                res = client.delete("/api/v1/maintenance/users/un:x/y")
+            self.assertEqual(res.status_code, 404)
+            self.assertIn("un:x/y", res.json()["detail"])
+
+
 class TestBug09Cli(unittest.TestCase):
     def test_vacuum_locked_is_click_exception(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

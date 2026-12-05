@@ -488,7 +488,14 @@ class UserCollector:
         posts = list(base.posts)
         followings = list(base.followings)
         followers = list(base.followers)
-        hidden = base.profile.follow_forums_hidden if ("follows" in completed and base_dataset is not None) else profile.follow_forums_hidden
+        if "follows" in completed and base_dataset is not None:
+            # BUG-05: follows 阶段被断点跳过时，关注结论来自 base（上轮已抓取）；
+            # 不恢复 fetched 标志，写库时 follow_forums_hidden 的 1->0 纠正会被
+            # _upsert_user_cur 的 MAX 语义挡住，公开化无法落库。
+            hidden = base.profile.follow_forums_hidden
+            profile.follow_forums_fetched = True
+        else:
+            hidden = profile.follow_forums_hidden
         profile.follow_forums_hidden = hidden
 
         def _emit(resource: str) -> None:

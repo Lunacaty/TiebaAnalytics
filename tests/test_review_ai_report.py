@@ -9,7 +9,10 @@ from pathlib import Path
 
 from tieba_scholar.ai.llm_client import _extract_json_block
 from tieba_scholar.analytics.metrics import descriptive_stats
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot
+from tieba_scholar.analytics.forum_stats import (
+    analyze_forum_snapshot,
+    discover_related_candidates,
+)
 from tieba_scholar.models import (
     FollowForumRecord,
     ForumMemberSample,
@@ -47,6 +50,16 @@ class TestBug03ThinkInsideJson(unittest.TestCase):
         text = '思考<think>推理{"draft": 1}</think>\n{"a": 1}'
         obj = _extract_json_block(text)
         self.assertEqual(obj, {"a": 1})
+
+    def test_truncated_think_with_quoted_close_rejected(self) -> None:
+        # BUG-04: 未闭合思维链里引用了带 </think> 的 JSON 字符串——JSON 内的
+        # 伪闭合不构成推理块边界，截断响应必须拒绝而非返回草稿 JSON。
+        text = (
+            '<think>Analyzing post {"quote": "user wrote </think>"} '
+            'and drafting {"draft": "not final"} ... truncated'
+        )
+        with self.assertRaises(ValueError):
+            _extract_json_block(text)
 
 
 class TestBug07PercentileOverflow(unittest.TestCase):
@@ -87,6 +100,32 @@ class TestBug08TotalSampledFallback(unittest.TestCase):
         self.assertIn(f"**{report.valid_user_count} / {expected}**", md_text)
         self.assertIn(f"{report.valid_user_count} / {expected}", html_text)
         self.assertNotIn("/ 0**", md_text)
+
+
+class TestBug08DiscoverCandidates(unittest.TestCase):
+    def _sample(self, uid: int, follows: list[tuple[str, int]]) -> ForumMemberSample:
+        profile = UserProfile(portrait=f"tb.1.u{uid}", user_name=f"u{uid}")
+        return ForumMemberSample(
+            profile=profile, target_forum_level=8,
+            followed_forums=[FollowForumRecord(user_key=profile.canonical_key, fname=n, level=l)
+                             for n, l in follows],
+        )
+
+    def test_dedup_and_empty_name_filtered(self) -> None:
+        samples = [
+            self._sample(1, [("X", 8), ("X", 8), ("", 5), ("Y", 9)]),
+            self._sample(2, [("X", 6), ("Z", 7)]),
+        ]
+        cands = discover_related_candidates(samples, "A", 5)
+        self.assertEqual(cands[0], "X")  # 两人关注 > 一人关注
+        self.assertIn("Y", cands)
+        self.assertIn("Z", cands)
+        self.assertNotIn("", cands)  # 空吧名不入队
+
+    def test_hidden_samples_skipped(self) -> None:
+        s = self._sample(1, [("X", 8)])
+        s.privacy_hidden = True
+        self.assertEqual(discover_related_candidates([s], "A", 5), [])
 
 
 if __name__ == "__main__":

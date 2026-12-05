@@ -30,6 +30,7 @@ from ..analytics.affinity import analyze_affinity
 from ..analytics.forum_stats import (
     analyze_forum_snapshot,
     compare_forum_snapshots,
+    discover_related_candidates,
     export_cooccurrence_gexf,
 )
 from ..analytics.history_stats import analyze_history
@@ -690,16 +691,8 @@ def create_app(
                 skipped: list[str] = []
 
                 if req.discover:
-                    counter: dict[str, int] = {}
-                    for s in center_samples:
-                        if s.privacy_hidden:
-                            continue
-                        for ff in s.followed_forums:
-                            if ff.level >= req.level_valid and ff.fname != center:
-                                counter[ff.fname] = counter.get(ff.fname, 0) + 1
-                    candidates = [
-                        n for n, _ in sorted(counter.items(), key=lambda kv: kv[1], reverse=True)
-                    ]
+                    # BUG-08: 去重/空名过滤收敛到共享 helper。
+                    candidates = discover_related_candidates(center_samples, center, req.level_valid)
                     if req.match:
                         candidates = [n for n in candidates if req.match in n]
                     names += [n for n in candidates if n not in names][: req.discover]
@@ -995,7 +988,7 @@ def create_app(
         )
         return {"total": total, "items": items}
 
-    @app.get("/api/v1/archive/users/{user_key}", tags=["archive"], summary="用户档案详情")
+    @app.get("/api/v1/archive/users/{user_key:path}", tags=["archive"], summary="用户档案详情")
     def archive_user(user_key: str) -> dict[str, Any]:
         detail = db.get_user_detail(user_key)
         if detail is None:
@@ -1132,7 +1125,7 @@ def create_app(
             safe_rows.append(clean)
         return {"rows": safe_rows, "count": len(safe_rows)}
 
-    @app.delete("/api/v1/maintenance/users/{user_key}", tags=["maintenance"], summary="删除用户档案")
+    @app.delete("/api/v1/maintenance/users/{user_key:path}", tags=["maintenance"], summary="删除用户档案")
     def delete_user(user_key: str) -> dict[str, Any]:
         if not db.delete_user(user_key):
             raise HTTPException(status_code=404, detail=f"用户不存在: {user_key}")

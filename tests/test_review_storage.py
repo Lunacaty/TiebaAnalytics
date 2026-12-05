@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tieba_scholar.collector.forum_collector import ForumCollector
 from tieba_scholar.models import (
     FollowForumRecord,
     ForumMemberSample,
@@ -155,6 +156,82 @@ class TestNew03DuplicateResolvedKeys(unittest.TestCase):
             self.assertEqual(samples[0].privacy_hidden, False)  # 公开样本优先
             self.assertEqual(samples[0].target_forum_level, 8)  # MAX 保留高等级
             self.assertEqual(samples[0].profile.canonical_key, "tb.1.aaa")
+        finally:
+            tmp.cleanup()
+
+
+class TestBug01BatchSaveReturnsRemap(unittest.TestCase):
+    """BUG-01: 反向身份合并后，弱键下已落盘的活动事件必须能被重映射到强键。"""
+
+    def test_remap_and_event_migration(self) -> None:
+        tmp, db = _tmp_db("review_storage_remap.db")
+        try:
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=100, user_name="a"))
+            db.add_activity_events("A", [{
+                "user_key": "uid:100", "user_id": 100, "portrait": "",
+                "user_name": "", "ts": 1500, "kind": "thread",
+            }])
+            remap = db.save_profiles_and_follows_batch(
+                [(UserProfile(user_id=100, user_name="weak"), [])]
+            )
+            self.assertIn("uid:100", remap)
+            self.assertEqual(remap["uid:100"]["user_key"], "tb.1.aaa")
+            db.remap_activity_user_keys("A", remap)
+            events = db.get_activity_events("A", 0, 99999)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["user_key"], "tb.1.aaa")
+            self.assertEqual(int(events[0]["user_id"]), 100)  # 身份字段不丢
+        finally:
+            tmp.cleanup()
+
+
+class TestBug02DrilldownTargets(unittest.TestCase):
+    """BUG-02: 下钻快照名 "A ∩ B" 的统计口径必须排除 A 与 B 自身。"""
+
+    def _samples(self) -> list[ForumMemberSample]:
+        out = []
+        for i, follow_c in enumerate((True, True, False), 1):
+            follows = [
+                FollowForumRecord(user_key=f"tb.1.u{i}", fname="A", level=8),
+                FollowForumRecord(user_key=f"tb.1.u{i}", fname="B", level=8),
+            ]
+            if follow_c:
+                follows.append(FollowForumRecord(user_key=f"tb.1.u{i}", fname="C", level=8))
+            out.append(ForumMemberSample(
+                profile=UserProfile(portrait=f"tb.1.u{i}", user_name=f"u{i}"),
+                target_forum_level=8, followed_forums=follows,
+            ))
+        return out
+
+    def test_drilldown_valid_users_excludes_targets(self) -> None:
+        parent_meta = ForumSnapshotMeta(snapshot_id="p", forum_name="A", level_to_valid=4)
+        meta, matched = ForumCollector.build_drilldown_snapshot(
+            parent_meta, self._samples(), "B", level_to_valid=4)
+        self.assertEqual(len(matched), 3)
+        self.assertEqual(meta.valid_users, 2)  # 只有还关注 C 的两人有效
+
+    def test_recount_and_detail_expand_targets(self) -> None:
+        tmp, db = _tmp_db("review_storage_drill.db")
+        try:
+            parent_meta = ForumSnapshotMeta(snapshot_id="p", forum_name="A", level_to_valid=4)
+            parent_samples = self._samples()
+            drill_meta, drill_samples = ForumCollector.build_drilldown_snapshot(
+                parent_meta, parent_samples, "B", level_to_valid=4)
+            db.save_forum_snapshot(drill_meta, drill_samples)
+
+            # 详情 Top 列表不得被 A/B 自身霸占
+            detail = db.get_snapshot_detail("p") if False else db.get_snapshot_detail(drill_meta.snapshot_id)
+            names = [r["fname"] for r in detail["top_followed_forums"]]
+            self.assertNotIn("A", names)
+            self.assertNotIn("B", names)
+            self.assertIn("C", names)
+
+            # 删掉一个关注 C 的用户后重算，valid_users 与 analyze 口径一致
+            ukey = drill_samples[0].profile.canonical_key
+            db.delete_user(ukey)
+            snap_meta, samples = db.load_forum_snapshot(drill_meta.snapshot_id)
+            self.assertEqual(len(samples), 2)
+            self.assertEqual(snap_meta.valid_users, 1)  # 剩 1 人仅关注 A、B → 无效
         finally:
             tmp.cleanup()
 

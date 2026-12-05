@@ -120,6 +120,11 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
         # 相同（下游均按不限/自动处理），锁键必须归一，否则拿不到同一把单飞锁。
         if name in ("max_members", "sample_per_cohort") and value is not None and value <= 0:
             value = None
+        # BUG-09: activity_history 的语义等价参数同步归一。
+        if name == "max_users_per_period":
+            value = 0 if value is None or value <= 0 else int(value)
+        if name == "activity_window_hours":
+            value = float(value)
         if name in ("identifier",) and value is not None:
             value = str(value)
         if name == "periods" and isinstance(value, (list, tuple)):
@@ -658,7 +663,8 @@ class CollectionService:
         for i, period in enumerate(periods):
             entries = sorted(
                 stores[i].values(),
-                key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
+                # BUG-07: str(0) 恒为真会吞掉 user_name 回退；user_id 缺席时须落空串。
+                key=lambda e: (e["portrait"] or (f"uid:{e['user_id']}" if e["user_id"] else "") or e["user_name"]),
             )
             loaded_map = self.db.load_profiles_and_follows([entry["user_key"] for entry in entries])
             archived = [e for e in entries if loaded_map.get(e["user_key"]) is not None]
@@ -734,6 +740,11 @@ class CollectionService:
     ) -> ActivityHistoryDataset:
         if not periods:
             raise ValueError("至少需要一个时间段")
+        # BUG-09: 语义等价参数归一化——max_users_per_period 的 <=0 与 None 都是
+        # 「不限」（下游 cap>0 判定），activity_window_hours 统一 float，保证
+        # 单飞锁键、run_key 与覆盖区间登记一致，等价调用共享断点与缓存。
+        max_users_per_period = 0 if max_users_per_period is None or int(max_users_per_period) <= 0 else int(max_users_per_period)
+        activity_window_hours = float(activity_window_hours)
         periods = sorted(periods, key=lambda p: p.start_ts)
         start_ts = periods[0].start_ts
         end_ts = max(p.end_ts for p in periods)
@@ -890,7 +901,13 @@ class CollectionService:
             for cohort in dataset.cohorts
             for sample in cohort.samples
         ]
-        await self._off_loop(self.db.save_profiles_and_follows_batch, items)
+        resolved_remap = await self._off_loop(self.db.save_profiles_and_follows_batch, items)
+        if resolved_remap:
+            # BUG-01: 反向身份合并把弱键解析到库内强键后，扫描期以弱键落盘的
+            # 活动事件必须跟着迁移，否则永久查不到资料、缓存穿透重抓。
+            await self._off_loop(
+                self.db.remap_activity_user_keys, forum_name, resolved_remap
+            )
         if not dataset.truncated and contiguous and effective_end >= start_ts:
             self.db.set_activity_coverage(
                 forum_name,

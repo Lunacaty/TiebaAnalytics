@@ -13,7 +13,11 @@ from types import SimpleNamespace
 
 from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError
 from tieba_scholar.collector.user_collector import UserCollector, _extract_profile
-from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
+from tieba_scholar.models import UserDataset, UserProfile
+from tieba_scholar.collector.activity_history import (
+    ActivityPeriod,
+    ForumActivityHistoryCollector,
+)
 from tieba_scholar.collector.forum_collector import ForumCollector
 from tieba_scholar.config import TiebaConfig
 
@@ -138,6 +142,59 @@ class TestBug06MergeIdentityStrip(unittest.TestCase):
             {"portrait": "   ", "user_id": 100, "user_name": "alice"}
         )
         self.assertEqual(canonical, "uid:100")
+
+
+class TestBug03SampleFailuresNotSticky(unittest.TestCase):
+    """BUG-03: 游标里的 sample_failures 不得粘滞——续采全部成功后必须 truncated=False。"""
+
+    def test_resume_with_success_clears_truncation(self) -> None:
+        from tests.test_activity_history import T0, FakeActivityClient
+
+        cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
+
+        async def run() -> Any:
+            async with TiebaGateway(cfg, client_factory=FakeActivityClient) as gw:
+                col = ForumActivityHistoryCollector(gw)
+                periods = [ActivityPeriod("p1", T0, T0 + 3000)]
+                ds1 = await col.collect_forum_activity_history("A", periods, max_pages=5)
+                cursor = {
+                    "stopped_by_time": True, "last_page_done": 1, "total_page": 1,
+                    "start_page": 1, "sample_failures": 2,
+                }
+                return await col.collect_forum_activity_history(
+                    "A", periods, max_pages=5,
+                    prior_events=ds1.events, resume_cursor=cursor,
+                )
+
+        ds2 = _run(run())
+        self.assertFalse(ds2.truncated)
+        self.assertNotIn("抓取失败", ds2.note)
+
+
+class TestBug05ResumeKeepsFetchedFlag(unittest.TestCase):
+    def test_skipped_follows_restores_fetched_flag(self) -> None:
+        class FakeClient:
+            async def get_homepage(self, identifier, pn=1, allow_soft_errors=False):
+                return SimpleNamespace(
+                    user=SimpleNamespace(portrait="tb.1.u1", user_id=1, user_name="u1"),
+                )
+
+        class FakeGw:
+            def __init__(self) -> None:
+                self.client = FakeClient()
+
+            async def call(self, fn, *a, **k):
+                return await fn(*a, **k)
+
+        base = UserDataset(
+            profile=UserProfile(portrait="tb.1.u1", user_id=1, user_name="u1",
+                                follow_forums_hidden=True, follow_forums_fetched=True),
+        )
+        ds = _run(UserCollector(FakeGw()).collect_user(
+            "tb.1.u1", skip_resources={"follows", "threads", "posts"}, base_dataset=base,
+        ))
+        self.assertTrue(ds.profile.follow_forums_fetched)
+        self.assertTrue(ds.profile.follow_forums_hidden)
 
 
 if __name__ == "__main__":

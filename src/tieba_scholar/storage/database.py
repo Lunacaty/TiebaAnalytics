@@ -21,6 +21,7 @@ from ..models import (
     ForumMemberSample,
     ForumSnapshotMeta,
     UserDataset,
+    expand_target_forums,
     UserPostRecord,
     UserProfile,
     UserRelationRecord,
@@ -769,13 +770,16 @@ class ScholarDatabase:
         ).fetchone() is not None
         follow_table = "snapshot_member_follows" if scoped else "user_follow_forums"
         scope_clause = "AND f.snapshot_id = sm.snapshot_id" if scoped else ""
+        # BUG-02: 下钻快照名 "A ∩ B" 必须展开，A、B 自身不得计入有效跨吧关注。
+        targets = sorted(expand_target_forums(snap_meta["forum_name"]))
+        target_ph = ",".join("?" * len(targets))
         valid_sql = (
             "SELECT COUNT(*) FROM snapshot_members sm "
             "WHERE sm.snapshot_id = ? AND sm.privacy_hidden = 0 AND EXISTS ("
             f"SELECT 1 FROM {follow_table} f WHERE f.user_key = sm.user_key "
-            f"AND f.fname != ? AND f.level >= ? {scope_clause})"
+            f"AND f.fname NOT IN ({target_ph}) AND f.level >= ? {scope_clause})"
         )
-        valid = conn.execute(valid_sql, (snapshot_id, snap_meta["forum_name"], int(ltv))).fetchone()[0]
+        valid = conn.execute(valid_sql, (snapshot_id, *targets, int(ltv))).fetchone()[0]
         conn.execute(
             "UPDATE forum_snapshots SET "
             "total_sampled_users = (SELECT COUNT(*) FROM snapshot_members WHERE snapshot_id = ?), "
@@ -1671,10 +1675,17 @@ class ScholarDatabase:
 
     def save_profiles_and_follows_batch(
         self, items: list[tuple[UserProfile, list[FollowForumRecord]]]
-    ) -> int:
-        """Save many (profile, follows) pairs in one connection/transaction."""
+    ) -> dict[str, dict[str, Any]]:
+        """Save many (profile, follows) pairs in one connection/transaction.
+
+        Returns ``{old_key: {"user_key": resolved_key, ...}}`` for every profile
+        whose input canonical key was resolved to a different (stronger) key, so
+        the caller can move child rows (e.g. activity_events) that were written
+        under the weak key before this save.
+        """
+        remap: dict[str, dict[str, Any]] = {}
         if not items:
-            return 0
+            return remap
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             saved = 0
@@ -1684,6 +1695,15 @@ class ScholarDatabase:
                 # H-02: 同 H-01，弱身份写入必须跟随解析后的强键，否则外键失败
                 # 或按弱键查 users 返回 None 而静默漏刷 FTS5。
                 ukey = self._upsert_user_cur(conn, profile)
+                # BUG-01: 反向身份冲突时弱键下已写入的活动事件不会随 users 行
+                # 合并（弱键从无 users 行，_legacy_user_keys 查不到），必须把
+                # 「弱键 -> 强键」的解析结果交回调用方重映射。
+                if ukey != profile.canonical_key:
+                    remap[profile.canonical_key] = {
+                        "user_key": ukey,
+                        "user_id": profile.user_id,
+                        "user_name": profile.user_name,
+                    }
                 saved += 1
                 for ff in followed_forums:
                     conn.execute(
@@ -1709,7 +1729,7 @@ class ScholarDatabase:
                             "INSERT INTO users_fts(rowid, user_key, nick_name, user_name, sign) VALUES (?, ?, ?, ?, ?)",
                             (row["rowid"], ukey, row["nick_name"], row["user_name"], row["sign"]),
                         )
-            return saved
+            return remap
 
     def load_profiles_and_follows(
         self, user_keys: list[str]
@@ -2394,25 +2414,28 @@ class ScholarDatabase:
             has_scoped = bool(meta.get("scoped_follows", 0)) or conn.execute(
                 "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1", (snapshot_id,)
             ).fetchone() is not None
+            # BUG-02: 下钻快照排除全部交集构成吧，Top 列表不再被 A/B 自身霸占。
+            targets = sorted(expand_target_forums(meta["forum_name"]))
+            target_ph = ",".join("?" * len(targets))
             if has_scoped:
                 top_sql = (
                     "SELECT f.fname, COUNT(DISTINCT f.user_key) AS users, MAX(f.level) AS max_level "
                     "FROM snapshot_member_follows f "
                     "JOIN snapshot_members sm ON sm.snapshot_id = f.snapshot_id AND sm.user_key = f.user_key "
-                    "WHERE f.snapshot_id = ? AND sm.privacy_hidden = 0 AND f.fname != ? AND f.level >= ? "
+                    f"WHERE f.snapshot_id = ? AND sm.privacy_hidden = 0 AND f.fname NOT IN ({target_ph}) AND f.level >= ? "
                     "GROUP BY f.fname ORDER BY users DESC LIMIT 20"
                 )
             else:
                 top_sql = (
                     "SELECT f.fname, COUNT(DISTINCT f.user_key) AS users, MAX(f.level) AS max_level "
                     "FROM user_follow_forums f JOIN snapshot_members sm ON sm.user_key = f.user_key "
-                    "WHERE sm.snapshot_id = ? AND sm.privacy_hidden = 0 AND f.fname != ? AND f.level >= ? "
+                    f"WHERE sm.snapshot_id = ? AND sm.privacy_hidden = 0 AND f.fname NOT IN ({target_ph}) AND f.level >= ? "
                     "GROUP BY f.fname ORDER BY users DESC LIMIT 20"
                 )
             top_forums = [
                 dict(r)
                 for r in conn.execute(
-                    top_sql, (snapshot_id, meta["forum_name"], level_valid)
+                    top_sql, (snapshot_id, *targets, level_valid)
                 ).fetchall()
             ]
             return {
@@ -2725,8 +2748,24 @@ class ScholarDatabase:
                 ).fetchall()
             ]
             if self._fts_enabled:
-                for table in ("users_fts", "user_threads_fts", "user_posts_fts"):
-                    conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (user_key,))
+                # 建议1: FTS 虚表按 UNINDEXED 列删除会全表扫描；先从基表取 rowid
+                # 再按 rowid IN 删除（与 _absorb_legacy_users 同一口径）。
+                for table, fts_table in (
+                    ("users", "users_fts"),
+                    ("user_threads", "user_threads_fts"),
+                    ("user_posts", "user_posts_fts"),
+                ):
+                    ids = [
+                        r["rowid"]
+                        for r in conn.execute(
+                            f"SELECT rowid FROM {table} WHERE user_key = ?", (user_key,)
+                        ).fetchall()
+                    ]
+                    if ids:
+                        placeholders = ",".join("?" * len(ids))
+                        conn.execute(
+                            f"DELETE FROM {fts_table} WHERE rowid IN ({placeholders})", ids
+                        )
             conn.execute("DELETE FROM activity_events WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM snapshot_member_follows WHERE user_key = ?", (user_key,))
             conn.execute("DELETE FROM collection_partial_samples WHERE user_key = ?", (user_key,))

@@ -19,6 +19,9 @@ _DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 #: A reasoning-block opening tag; residuals after removing complete blocks
 #: mean the chain of thought did not close (see _extract_json_block).
 _THINK_OPEN = re.compile(r"<think\b", re.IGNORECASE)
+#: A reasoning-block closing tag; only matches OUTSIDE a complete top-level
+#: JSON object count as real closures (BUG-04).
+_THINK_CLOSE = re.compile(r"</think\s*>", re.IGNORECASE)
 
 
 def _unclosed_think_error(text: str) -> bool:
@@ -28,28 +31,19 @@ def _unclosed_think_error(text: str) -> bool:
     chain of thought — unless the tag itself sits INSIDE an already complete
     top-level JSON object (quoted Tieba prose), which must not be rejected.
     """
-    decoder = json.JSONDecoder()
-    # M-07: 记录每一个顶层完整 JSON 对象的区间。只看第一个对象的起点会漏掉
-    # 「草稿对象之后又开启一段 think 并截断」的情形——那时的未闭合开标签
-    # 落在首个对象之外，仍必须判为截断。
-    spans: list[tuple[int, int]] = []
-    index = text.find("{")
-    while index != -1:
-        try:
-            _, end = decoder.raw_decode(text, index)
-        except json.JSONDecodeError:
-            index = text.find("{", index + 1)
-            continue
-        spans.append((index, end))
-        index = text.find("{", end)
+    spans = _top_level_json_spans(text)
+
+    def _inside(pos: int) -> bool:
+        return any(start < pos < end for start, end in spans)
+
     for match in _THINK_OPEN.finditer(text):
-        if re.search(r"</think\s*>", text[match.start():], flags=re.IGNORECASE):
-            continue  # 该开标签有闭合：完整推理块，交给清理分支
-        if not any(start < match.start() < end for start, end in spans):
-            # 开标签不在任何完整 JSON 对象内部且无闭合：响应是截断的思维链，
-            # 其中的草稿 JSON 不得当作答案。
+        if _inside(match.start()):
+            continue  # 开标签落在完整对象内部（字符串字段引用贴吧原文）：引用。
+        # BUG-04: 只有落在 JSON 对象之外的闭合标签才算真闭合——思考链里引用
+        # 的 "</think>" 不能让被 max_tokens 截断的响应蒙混过关。
+        if not any(not _inside(c.start()) for c in _THINK_CLOSE.finditer(text, match.end())):
+            # 无对象外闭合：响应是截断的思维链，其中的草稿 JSON 不得当作答案。
             return True
-        # 开标签落在完整对象内部（字符串字段引用贴吧原文）：引用，非截断。
     return False
 
 
@@ -125,17 +119,30 @@ def _strip_think_outside_json(text: str) -> tuple[str, bool]:
     is quoted content and must be kept verbatim.
     """
     spans = _top_level_json_spans(text)
+
+    def _inside(pos: int) -> bool:
+        return any(start < pos < end for start, end in spans)
+
     pieces: list[str] = []
     last = 0
     removed = False
-    for match in _THINK_BLOCK.finditer(text):
-        if any(start < match.start() < end for start, end in spans):
-            # 起点（开标签）落在某个完整顶层 JSON 对象内部：是字符串字段引用的
-            # 贴吧原文，必须整体保留。只要求起点在内即可——闭标签越出对象边界
-            # 时（NEW-01），JSON 本体已闭合，删掉这段仍会把右括号一并吞掉。
+    for open_m in _THINK_OPEN.finditer(text):
+        if open_m.start() < last:
+            continue  # 已被上一次清理整体移除
+        if _inside(open_m.start()):
+            # 开标签落在完整顶层 JSON 对象内部：字符串字段引用的贴吧原文，
+            # 必须整体保留（NEW-01）。
             continue
-        pieces.append(text[last:match.start()])
-        last = match.end()
+        # BUG-04: 闭合取「对象之外的首个 </think>」，JSON 字符串内的伪闭合
+        # 不构成推理块边界，否则会把合法对象截断成草稿残片。
+        close_m = next(
+            (c for c in _THINK_CLOSE.finditer(text, open_m.end()) if not _inside(c.start())),
+            None,
+        )
+        if close_m is None:
+            continue  # 未闭合：由 _unclosed_think_error 拒绝，不在此清理。
+        pieces.append(text[last:open_m.start()])
+        last = close_m.end()
         removed = True
     if not removed:
         return text, False

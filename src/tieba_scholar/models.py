@@ -161,6 +161,19 @@ class UserRelationRecord:
         return asdict(self)
 
 
+def expand_target_forums(forum_name: str) -> set[str]:
+    """Expand a (possibly drilldown) forum name to all its constituent targets.
+
+    A drilldown snapshot is named ``"A ∩ B"``; every place that excludes the
+    target forum(s) from cross-forum counting must exclude BOTH A and B, not
+    just the combined literal (BUG-02).
+    """
+    targets = {forum_name}
+    if " ∩ " in forum_name:
+        targets.update(part.strip() for part in forum_name.split(" ∩ ") if part.strip())
+    return targets
+
+
 @dataclass(slots=True)
 class ForumSnapshotMeta:
     snapshot_id: str

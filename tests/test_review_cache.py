@@ -10,10 +10,10 @@ from tieba_scholar.collector.cache import (
 )
 from tieba_scholar.collector.activity_history import ActivityPeriod
 from tieba_scholar.models import (
+    UserProfile,
     FollowForumRecord,
     UserDataset,
     UserPostRecord,
-    UserProfile,
     UserRelationRecord,
     UserThreadRecord,
 )
@@ -35,6 +35,57 @@ class TestBug101LockKeyNormalization(unittest.TestCase):
         c = _lock_key(CollectionService.member_history, ("X",), {"sample_per_cohort": -1})
         d = _lock_key(CollectionService.member_history, ("X",), {"sample_per_cohort": None})
         self.assertEqual(c, d)
+
+
+class TestBug07SortKeyUserIdZero(unittest.TestCase):
+    """BUG-07: portrait 空、user_id=0 的用户排序键必须回退到 user_name，而非恒等的 "0"。"""
+
+    class _FakeDB:
+        def __init__(self) -> None:
+            self.profiles = {}
+
+        def get_activity_events(self, *a, **k):
+            # bob 先插入：修复前排序键同为 "0"，顺序取决于插入序。
+            return [
+                {"user_key": "un:bob", "ts": 1500, "kind": "thread",
+                 "user_id": 0, "portrait": "", "user_name": "bob"},
+                {"user_key": "un:alice", "ts": 1600, "kind": "thread",
+                 "user_id": 0, "portrait": "", "user_name": "alice"},
+            ]
+
+        def load_profiles_and_follows(self, keys):
+            return self.profiles
+
+    def test_zero_id_falls_back_to_user_name(self) -> None:
+        db = self._FakeDB()
+        db.profiles = {
+            "un:alice": (UserProfile(portrait="", user_id=0, user_name="alice"), []),
+            "un:bob": (UserProfile(portrait="", user_id=0, user_name="bob"), []),
+        }
+        service = CollectionService(db, None)
+        periods = [ActivityPeriod(label="P1", start_ts=1000, end_ts=2000)]
+        ds = service._dataset_from_events("f", periods, "ts", 100)
+        names = [s.profile.user_name for s in ds.cohorts[0].samples]
+        self.assertEqual(names, ["alice", "bob"])
+
+
+class TestBug09ActivityParamNormalization(unittest.TestCase):
+    def test_zero_negative_and_none_share_lock(self) -> None:
+        a = _lock_key(CollectionService.activity_history, ("X", [ActivityPeriod("p", 1, 2)]),
+                      {"max_users_per_period": 0})
+        b = _lock_key(CollectionService.activity_history, ("X", [ActivityPeriod("p", 1, 2)]),
+                      {"max_users_per_period": None})
+        c = _lock_key(CollectionService.activity_history, ("X", [ActivityPeriod("p", 1, 2)]),
+                      {"max_users_per_period": -1})
+        self.assertEqual(a, b)
+        self.assertEqual(a, c)
+
+    def test_window_hours_int_and_float_share_lock(self) -> None:
+        a = _lock_key(CollectionService.activity_history, ("X", [ActivityPeriod("p", 1, 2)]),
+                      {"activity_window_hours": 8})
+        b = _lock_key(CollectionService.activity_history, ("X", [ActivityPeriod("p", 1, 2)]),
+                      {"activity_window_hours": 8.0})
+        self.assertEqual(a, b)
 
 
 class TestBug102RekeySublists(unittest.TestCase):

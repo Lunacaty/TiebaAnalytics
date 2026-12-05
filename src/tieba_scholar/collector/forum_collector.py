@@ -12,6 +12,7 @@ from ..models import (
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,
+    expand_target_forums,
 )
 from .concurrency import fetch_pages, run_bounded
 from .gateway import TiebaGateway, _PermanentUpstreamError
@@ -341,16 +342,24 @@ class ForumCollector:
                     )
                 )
 
+        drill_name = f"{parent_meta.forum_name} ∩ {sub_forum_name}"
+        # BUG-02: 与 analyze_forum_snapshot 口径一致——只有除 A、B 之外还有达标
+        # 关注吧的成员才算 valid_users，交集目标吧自身不计入。
+        targets = expand_target_forums(drill_name)
+        valid_users = sum(
+            1 for s in matched_samples
+            if any(ff.level >= level_to_valid and ff.fname not in targets for ff in s.followed_forums)
+        )
         meta = ForumSnapshotMeta(
             snapshot_id=f"drill_{uuid.uuid4().hex[:10]}",
-            forum_name=f"{parent_meta.forum_name} ∩ {sub_forum_name}",
+            forum_name=drill_name,
             fid=0,
             sampling_strategy=f"drilldown({parent_meta.sampling_strategy})",
             pages_requested=parent_meta.pages_requested,
             level_to_out=parent_meta.level_to_out,
             level_to_valid=level_to_valid,
             total_sampled_users=len(matched_samples),
-            valid_users=len(matched_samples),
+            valid_users=valid_users,
             hidden_users=0,
             filtered_low_level_users=0,
             parent_snapshot_id=parent_meta.snapshot_id,

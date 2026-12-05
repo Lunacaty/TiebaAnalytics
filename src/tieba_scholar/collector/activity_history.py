@@ -131,7 +131,9 @@ def temporal_activity_weight(timestamps: list[int], window_hours: float = 8.0) -
     valid = [int(ts) for ts in timestamps if ts and ts > 0]
     if not valid:
         return 1.0
-    window = max(1.0, float(window_hours)) * 3600.0
+    # 建议3: 上界 10 年——传入 1e308 这类极大有限值时 window_hours*3600 会
+    # 上溢 inf，令所有时间戳落入同一桶并破坏权重语义。
+    window = max(1.0, min(float(window_hours), 87600.0)) * 3600.0
     buckets = Counter(int(ts // window) for ts in valid)
     return float(sum(1.0 + math.log2(count) for count in buckets.values() if count > 0))
 
@@ -769,7 +771,10 @@ class ForumActivityHistoryCollector:
                 }
         retry_tids = list(failed_threads)
         reply_failures = len(failed_threads)
-        sample_failures = int(cursor.get("sample_failures", 0) or 0)
+        # BUG-03: sample_failures 只统计本轮实际采样失败数，不从游标恢复。上一轮
+        # 失败的用户本就未进入 existing_samples，本轮会自动重抓；沿用旧计数会让
+        # 续采全部成功后仍然 truncated，覆盖区间永不登记（永久缓存穿透）。
+        sample_failures = 0
         reply_truncated_any = bool(cursor.get("reply_truncated_any", False))
         last_page = min(total_page, max_pages)
         pn = max(start_page, int(cursor.get("last_page_done", 0) or 0) + 1)
@@ -1083,7 +1088,8 @@ class ForumActivityHistoryCollector:
                     e for e in stores[i].values()
                     if not (set(self._identity_keys(e)) & existing_keys)
                 ),
-                key=lambda e: (e["portrait"] or str(e["user_id"]) or e["user_name"]),
+                # BUG-07: str(0) 恒为真会吞掉 user_name 回退；user_id 缺席时须落空串。
+                key=lambda e: (e["portrait"] or (f"uid:{e['user_id']}" if e["user_id"] else "") or e["user_name"]),
             )
             cap = int(max_users_per_period)
             if cap > 0:

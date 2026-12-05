@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from ..models import ForumMemberSample, ForumSnapshotMeta
+from ..models import ForumMemberSample, ForumSnapshotMeta, expand_target_forums
 from .metrics import (
     benjamini_hochberg_fdr,
     chi2_two_proportions,
@@ -151,10 +151,30 @@ class ForumComparisonReport:
 
 
 def _expand_target_forums(forum_name: str) -> set[str]:
-    targets = {forum_name}
-    if " ∩ " in forum_name:
-        targets.update(part.strip() for part in forum_name.split(" ∩ ") if part.strip())
-    return targets
+    # BUG-02: 公共实现移至 models.expand_target_forums，供 storage/collector 复用。
+    return expand_target_forums(forum_name)
+
+
+def discover_related_candidates(
+    samples: list[ForumMemberSample], center: str, level_valid: int
+) -> list[str]:
+    """BUG-08: 关联吧自动发现候选，按频次降序。
+
+    同一用户的重复关注记录只计一次；空吧名剔除——与 forum_stats / affinity
+    的口径一致，脏数据不得进入待采集队列。
+    """
+    counter: dict[str, int] = {}
+    for s in samples:
+        if s.privacy_hidden:
+            continue
+        seen: set[str] = set()
+        for ff in s.followed_forums:
+            if not ff.fname or ff.fname in seen:
+                continue
+            seen.add(ff.fname)
+            if ff.level >= level_valid and ff.fname != center:
+                counter[ff.fname] = counter.get(ff.fname, 0) + 1
+    return [n for n, _ in sorted(counter.items(), key=lambda kv: kv[1], reverse=True)]
 
 
 def analyze_forum_snapshot(

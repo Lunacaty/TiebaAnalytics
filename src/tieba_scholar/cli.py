@@ -19,6 +19,7 @@ from .analytics.affinity import analyze_affinity
 from .analytics.forum_stats import (
     analyze_forum_snapshot,
     compare_forum_snapshots,
+    discover_related_candidates,
     export_cooccurrence_gexf,
 )
 from .analytics.history_stats import analyze_history
@@ -426,8 +427,6 @@ def family(
     out_dir: str | None,
 ) -> None:
     """分析多个贴吧之间的家族亲和度与成分距离（中心吧 + 衍生吧）。"""
-    from collections import Counter
-
     center_forum = _required_name(center_forum, "中心吧")
     cluster_threshold = _finite(cluster_threshold, "cluster-threshold")
     min_share = _finite(min_share, "min-share")
@@ -468,14 +467,8 @@ def family(
             samples_by_forum = {center: center_samples}
 
             if discover_n:
-                counter: Counter[str] = Counter()
-                for s in center_samples:
-                    if s.privacy_hidden:
-                        continue
-                    for ff in s.followed_forums:
-                        if ff.level >= level_valid and ff.fname != center:
-                            counter[ff.fname] += 1
-                candidates = [n for n, _ in counter.most_common()]
+                # BUG-08: 去重/空名过滤收敛到共享 helper。
+                candidates = discover_related_candidates(center_samples, center, level_valid)
                 if match:
                     candidates = [n for n in candidates if match in n]
                 extra = [n for n in candidates if n not in names]

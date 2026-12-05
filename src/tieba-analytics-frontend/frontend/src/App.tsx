@@ -235,19 +235,6 @@ export const App: React.FC = () => {
                     </tbody>
                   </table>
                 </div>
-                <div className="card">
-                  <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>全部 18 套主题已就绪</h3>
-                  <p className="t-grad-secondary" style={{ margin: '0 0 10px', fontSize: 13, lineHeight: 1.7 }}>
-                    全部 18 套主题均配备满幅动态 SVG 背景、定制卡片几何形态与通过审计的段级微渐变文字，可在左下角随时一键切换。
-                  </p>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {ACTIVE_THEMES.map((t) => (
-                      <button key={t.id} className={`btn ${themeId === t.id ? 'btn-primary' : ''}`} style={{ padding: '4px 9px', fontSize: 11.5 }} onClick={() => setThemeId(t.id)}>
-                        <span>{t.name}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
               </div>
             </div>
           )}
@@ -305,13 +292,13 @@ export const App: React.FC = () => {
 
           {nav === 'compare' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              {!compareData && <EmptyState text="还没有对比结果。填两个快照 ID 后点「执行对比检验」；快照列表见「归档总览」。" />}
-              {compareData && <>
               <div className="card" style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
                 <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>快照 A</label><input className="input-field" value={cmpA} onChange={(e) => setCmpA(e.target.value)} /></div>
                 <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>快照 B</label><input className="input-field" value={cmpB} onChange={(e) => setCmpB(e.target.value)} /></div>
                 <button className="btn btn-primary" onClick={() => void runTask(async () => { setCompareData(await client.compareSnapshots(cmpA, cmpB)); notify('双吧卡方与 BH-FDR 检验完成'); })}><span>执行对比检验</span></button>
               </div>
+              {!compareData && <EmptyState text="还没有对比结果。填入两个快照 ID 后点「执行对比检验」；快照 ID 可在「归档总览」查看。" />}
+              {compareData && <>
               <div className="card">
                 <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>{compareData.forum_a} vs {compareData.forum_b} · 余弦 {compareData.cosine_similarity} · JSD {compareData.jensen_shannon_divergence}</h3>
                 <CompareButterflyChart items={compareData.items} palette={activeTheme.chartPalette} />
@@ -322,8 +309,6 @@ export const App: React.FC = () => {
 
           {nav === 'family' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              {!familyData && <EmptyState text="还没有家族分析结果。填写圈子成员后点「分析家族图谱」。" />}
-              {familyData && <>
               <div className="card" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
                 <div><label style={{ fontSize: 12 }}>中心吧</label><input className="input-field" value={famCenter} onChange={(e) => setFamCenter(e.target.value)} /></div>
                 <div><label style={{ fontSize: 12 }}>成员吧（逗号分隔）</label><input className="input-field" value={famForums} onChange={(e) => setFamForums(e.target.value)} /></div>
@@ -360,6 +345,8 @@ export const App: React.FC = () => {
                   })}><span>分析家族图谱</span></button>
                 </div>
               </div>
+              {!familyData && <EmptyState text="还没有家族分析结果。填写中心吧与成员吧后点「分析家族图谱」。" />}
+              {familyData && <>
               <div className="grid-2">
                 <div className="card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
@@ -408,8 +395,6 @@ export const App: React.FC = () => {
 
           {nav === 'history' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              {!historyData && <EmptyState text="还没有成分历史。选择时序模式后点「生成时序演化」。" />}
-              {historyData && <>
               <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <div>
                   <label style={{ fontSize: 12 }}>时序模式</label>
@@ -435,6 +420,8 @@ export const App: React.FC = () => {
                   notify('时序演化分析完成');
                 })}><span>生成时序演化</span></button>
               </div>
+              {!historyData && <EmptyState text="还没有成分历史。选择时序模式并填写目标吧后点「生成时序演化」。" />}
+              {historyData && <>
               <div className="card"><h3 style={{ margin: '0 0 6px', fontSize: 16 }}>{historyData.forum_name} · 成分演化曲线</h3><p className="t-grad-muted" style={{ margin: '0 0 12px', fontSize: 12.5 }}>{historyData.note}</p><HistoryTimelineChart report={historyData} palette={activeTheme.chartPalette} /></div>
               </>}
             </div>
@@ -442,8 +429,6 @@ export const App: React.FC = () => {
 
           {nav === 'user' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              {!userData && <EmptyState text="还没有用户画像。填写用户标识后点「发起用户成分查询」。" />}
-              {userData && <>
               <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <div style={{ flex: '2 1 220px' }}><label style={{ fontSize: 12 }}>用户标识（用户名 / user_id / portrait）</label><input className="input-field" value={userIdent} onChange={(e) => setUserIdent(e.target.value)} placeholder="例如 108492731 或 tb.1.xxx 或 用户名" /></div>
                 <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>主帖页</label><input className="input-field" type="number" value={userThreadPages} onChange={(e) => setUserThreadPages(Number(e.target.value))} /></div>
@@ -454,6 +439,8 @@ export const App: React.FC = () => {
                   notify(`已完成用户「${userIdent}」成分采集与画像`);
                 })}><span>发起用户成分查询</span></button>
               </div>
+              {!userData && <EmptyState text="还没有用户画像。填写用户标识后点「发起用户成分查询」。" />}
+              {userData && <>
               <div className="grid-2">
                 <div className="card">
                   <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>{userData.report.profile.nick_name}（吧龄 {userData.report.profile.age} 年 · IP {userData.report.profile.ip_location}）</h3>

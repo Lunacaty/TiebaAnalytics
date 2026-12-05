@@ -154,3 +154,42 @@ h1, h2, h3, h4, h5, h6, p, span, label, th, td, li, a, strong, small, dt, dd, co
 input, textarea, select { color: var(--ink-primary-end); -webkit-text-fill-color: var(--ink-primary-end); }
 
 h1, h2, h3, h4, h5, h6, p, label, small, .kpi-value { width: fit-content; max-width: 100%; }
+
+/* WinXP：侧栏是深蓝渐变，默认蓝色渐变字对比度不足。
+   侧栏内文字改为浅色渐变，并给激活项加白色描边提高辨识度。 */
+[data-theme='winxp'] .sidebar .nav-item,
+[data-theme='winxp'] .sidebar h1,
+[data-theme='winxp'] .sidebar p,
+[data-theme='winxp'] .sidebar span,
+[data-theme='winxp'] .sidebar small,
+[data-theme='winxp'] .sidebar button span,
+[data-theme='winxp'] .sidebar .t-grad-muted,
+[data-theme='winxp'] .sidebar .t-grad-secondary,
+[data-theme='winxp'] .sidebar .t-grad-accent {
+  background-image: linear-gradient(96deg, #ffffff 0%, #dce8ff 100%);
+  -webkit-background-clip: text; background-clip: text;
+  color: transparent; -webkit-text-fill-color: transparent;
+}
+[data-theme='winxp'] .sidebar .nav-item {
+  text-shadow: 0 1px 1px rgba(0, 32, 84, 0.55);
+}
+[data-theme='winxp'] .sidebar .nav-item.active {
+  background: rgba(255, 255, 255, 0.28);
+  border-color: rgba(255, 255, 255, 0.75);
+}
+[data-theme='winxp'] .sidebar .nav-item:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+/* 侧栏底部主题切换卡片在 WinXP 下是浅底，恢复深色字以免白字看不见 */
+[data-theme='winxp'] .sidebar .card,
+[data-theme='winxp'] .sidebar .card span,
+[data-theme='winxp'] .sidebar .card p,
+[data-theme='winxp'] .sidebar .card button span {
+  background-image: none;
+  color: #102545; -webkit-text-fill-color: #102545;
+}
+[data-theme='winxp'] .sidebar .card .t-grad-muted,
+[data-theme='winxp'] .sidebar .card p.t-grad-muted {
+  color: #3a5b8c; -webkit-text-fill-color: #3a5b8c;
+}
+

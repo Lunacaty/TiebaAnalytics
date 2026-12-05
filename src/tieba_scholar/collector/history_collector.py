@@ -184,11 +184,11 @@ class ForumHistoryCollector:
         seen: set[str] = set()
         for pn in range(1, last_page + 1):
             for member in pages.get(pn, []):
-                # L-01: 纯空白 portrait 不是身份，必须在抽样池就过滤掉，否则
-                # 抽中后在 _build 返回 None，被误判为抓取失败并触发截断重试。
-                key = str(
-                    getattr(member, "portrait", "") or getattr(member, "user_name", "")
-                ).strip()
+                # L-01/N-03: 必须先分别 strip 再回退——"   " 是真值，先 or
+                # 后 strip 会把「空白 portrait + 有效 user_name」的合法成员丢弃。
+                portrait = str(getattr(member, "portrait", "") or "").strip()
+                user_name = str(getattr(member, "user_name", "") or "").strip()
+                key = portrait or user_name
                 if not key or key in seen:
                     continue
                 seen.add(key)

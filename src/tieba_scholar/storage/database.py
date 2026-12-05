@@ -1756,10 +1756,19 @@ class ScholarDatabase:
                     merged_uid = int(data.get("user_id", 0) or 0) or int(row["user_id"] or 0)
                     merged_portrait = str(data.get("portrait") or "") or str(row["portrait"] or "")
                     merged_name = str(data.get("user_name") or "") or str(row["user_name"] or "")
+                    # N-04: 目标主键已存在时不能 OR IGNORE 丢掉合并——否则紧接着
+                    # 的 DELETE 会把旧行里有效的 user_id/user_name 一起抹掉。
                     conn.execute(
-                        "INSERT OR IGNORE INTO activity_events "
+                        "INSERT INTO activity_events "
                         "(forum_name, user_key, user_id, portrait, user_name, ts, kind) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(forum_name, user_key, ts, kind) DO UPDATE SET "
+                        "user_id = CASE WHEN excluded.user_id > 0 THEN excluded.user_id "
+                        "ELSE activity_events.user_id END, "
+                        "portrait = CASE WHEN excluded.portrait != '' THEN excluded.portrait "
+                        "ELSE activity_events.portrait END, "
+                        "user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name "
+                        "ELSE activity_events.user_name END",
                         (
                             forum_name, new_key, merged_uid,
                             merged_portrait, merged_name,

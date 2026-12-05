@@ -13,7 +13,7 @@ from ..models import (
     UserRelationRecord,
     UserThreadRecord,
 )
-from .gateway import TiebaGateway, _PermanentUpstreamError
+from .gateway import SOFT_ERROR_HINTS, TiebaGateway, _PermanentUpstreamError
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +156,9 @@ class UserCollector:
                     if pn > 1 or records:
                         raise RuntimeError(f"关注吧第 {pn} 页返回软错误，中止以防截断: {err}")
                     err_text = str(err).lower()
-                    if any(k in err_text for k in ("privacy", "hidden", "隐藏", "隐私", "权限", "不存在")):
+                    # N-01: 与网关共用同一份软错误关键词——漏判会把「无权/
+                    # 不存在」记成「公开且关注 0 个吧」。
+                    if any(k in err_text for k in SOFT_ERROR_HINTS):
                         privacy_hidden = True
                     break
                 objs = (res.objs if hasattr(res, "objs") else list(res))

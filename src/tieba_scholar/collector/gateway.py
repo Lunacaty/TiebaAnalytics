@@ -15,6 +15,13 @@ logger = logging.getLogger(__name__)
 #: Answers that will not change on retry (missing forum/user, no permission).
 _PERMANENT_ERROR_HINTS = ("不存在", "已被封", "无权", "not exist", "banned")
 
+#: 允许以软错误对象返回（不重试）的上游提示。网关放行与 user_collector 的
+#: 隐私判定必须共用同一份——两处不一致会把「无权/不存在」误记成公开 0 关注。
+SOFT_ERROR_HINTS = (
+    "privacy", "hidden", "隐藏", "隐私",
+    "不存在", "权限", "无权", "not exist",
+)
+
 
 class UpstreamCollectionError(RuntimeError):
     """Upstream (aiotieba/aiohttp/HTTP) failure surfaced to API/CLI as a 502."""
@@ -133,13 +140,7 @@ class TiebaGateway:
                         # receive a soft error object; all other callers must
                         # treat it as an upstream failure (never an empty page).
                         err_text = str(err).lower()
-                        if allow_soft_errors and any(
-                            k in err_text
-                            for k in (
-                                "privacy", "hidden", "隐藏", "隐私",
-                                "不存在", "权限", "无权", "not exist",
-                            )
-                        ):
+                        if allow_soft_errors and any(k in err_text for k in SOFT_ERROR_HINTS):
                             return res
                         if any(k in err_text for k in _PERMANENT_ERROR_HINTS):
                             # Retrying a "forum does not exist" style answer only

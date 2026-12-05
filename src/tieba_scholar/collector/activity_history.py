@@ -270,6 +270,18 @@ class ForumActivityHistoryCollector:
             else:
                 self._alias_upgrades[alias] = final
 
+    def _sample_quality(self, sample: ForumMemberSample) -> tuple[int, int, int]:
+        """Rank two samples of the same person; larger wins (N-02)."""
+        try:
+            rank = self._key_rank(sample.profile.canonical_key)[0]
+        except ValueError:
+            rank = 3  # 无身份：最弱
+        return (
+            0 if sample.privacy_hidden else 1,
+            -rank,
+            len(sample.followed_forums),
+        )
+
     @staticmethod
     def _key_rank(key: str) -> tuple[int, str]:
         """Order identity keys by strength: portrait > uid: > un:, then lexicographically."""
@@ -1211,7 +1223,10 @@ class ForumActivityHistoryCollector:
                 resolved = self._resolve_identity(sample.profile.canonical_key)
                 key = resolved or sample.profile.canonical_key
                 kept = deduped.get(key)
-                if kept is None or (kept.privacy_hidden and not sample.privacy_hidden):
+                # N-02: 择优而非「先到先得」——续采遗留的弱键样本既不隐藏、
+                # 关注列表也为空，若只按隐私位比较会丢弃本轮解析出的强键样本
+                # 及其完整关注列表。质量序：非隐藏 > 身份键更强 > 关注数更多。
+                if kept is None or self._sample_quality(sample) > self._sample_quality(kept):
                     deduped[key] = sample
             cohort.samples = list(deduped.values())
             cohort.sampled = len(cohort.samples)

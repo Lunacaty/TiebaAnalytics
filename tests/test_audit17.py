@@ -23,6 +23,7 @@ from tieba_scholar.analytics.user_stats import analyze_user_dataset
 from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
 from tieba_scholar.collector.cache import CollectionService
 from tieba_scholar.collector.gateway import TiebaGateway, _PermanentUpstreamError
+from tieba_scholar.collector.history_collector import ForumHistoryCollector
 from tieba_scholar.collector.user_collector import UserCollector
 from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
 from tieba_scholar.models import (
@@ -416,7 +417,11 @@ class TestL02NoFalseThreadBudgetReason(unittest.TestCase):
 
 
 class _AliasClient:
-    """Homepage resolves uid:100 to the full identity of the resumed weak sample."""
+    """线程作者是「他人」，uid:100 只在稍后由 homepage 解析成完整身份。
+
+    这正是 N-02 的场景：弱键续采样本（un:alice）与本轮解析出的强键样本
+    （tb.1.aaa）指向同一人，但 store 条目一开始不知道这个关联。
+    """
 
     async def __aenter__(self):
         return self
@@ -429,7 +434,7 @@ class _AliasClient:
             objs=[SimpleNamespace(
                 tid=901, reply_num=0, last_time=NOW - 3600, create_time=NOW - 3600,
                 is_top=False,
-                user=SimpleNamespace(portrait="tb.1.aaa", user_id=100, user_name="alice"),
+                user=SimpleNamespace(portrait="tb.1.other", user_id=777, user_name="other"),
             )],
             page=SimpleNamespace(total_page=1),
             err=None,
@@ -442,14 +447,25 @@ class _AliasClient:
         )
 
     async def get_homepage(self, id_, pn=1):
+        if str(id_) == "100":
+            return SimpleNamespace(user=SimpleNamespace(
+                user_id=100, portrait="tb.1.aaa", user_name="alice", gender="male",
+                age=3.0, ip="y", sign="", post_num=1, thread_num=1, fan_num=1,
+                follow_num=1, forum_num=1, is_vip=False,
+            ))
         return SimpleNamespace(user=SimpleNamespace(
-            user_id=100, portrait="tb.1.aaa", user_name="alice", gender="male", age=3.0,
-            ip="y", sign="", post_num=1, thread_num=1, fan_num=1, follow_num=1,
-            forum_num=1, is_vip=False,
+            user_id=777, portrait="tb.1.other", user_name="other", gender="male",
+            age=3.0, ip="y", sign="", post_num=1, thread_num=1, fan_num=1,
+            follow_num=1, forum_num=1, is_vip=False,
         ))
 
     async def get_follow_forums(self, id_, pn=1, rn=50):
-        return SimpleNamespace(objs=[], has_more=False, err=None)
+        # 非空列表：空列表会被既有语义判为 privacy_hidden，掩盖 N-02 的择优场景。
+        return SimpleNamespace(
+            objs=[SimpleNamespace(fname="Python", fid=1, level=5, exp=50)],
+            has_more=False,
+            err=None,
+        )
 
 
 class TestM04CohortDedupedAfterNormalization(unittest.TestCase):
@@ -483,6 +499,13 @@ class TestM04CohortDedupedAfterNormalization(unittest.TestCase):
         dataset = asyncio.run(_run())
         cohort = dataset.cohorts[0]
         self.assertLessEqual(cohort.sampled, cohort.member_count)
+        # N-02：同一人只保留一条样本，且必须是本轮解析出的强键样本（带关注列表），
+        # 而不是续采遗留的弱键空样本。
+        keys = [s.profile.canonical_key for s in cohort.samples]
+        self.assertNotIn("un:alice", keys)
+        alice = [s for s in cohort.samples if s.profile.canonical_key == "tb.1.aaa"]
+        self.assertEqual(len(alice), 1)
+        self.assertEqual(len(alice[0].followed_forums), 1)
 
 
 class TestM05RemapKeepsIdentity(unittest.TestCase):
@@ -571,6 +594,91 @@ class TestL01BlankPortraitMemberSkipped(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+
+class TestN01SharedSoftErrorKeywords(unittest.TestCase):
+    """N-01: 首页软错误关键词必须与网关一致，否则会记成「公开 0 关注」。"""
+
+    def test_denied_and_missing_are_hidden(self) -> None:
+        for message in ("无权查看该用户关注列表", "user not exist", "已开启隐私保护"):
+            class _DenyClient:
+                def __init__(self, msg: str) -> None:
+                    self.msg = msg
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args) -> None:
+                    return None
+
+                async def get_follow_forums(self, id_, pn=1, rn=50):
+                    return SimpleNamespace(objs=[], has_more=False, err=RuntimeError(self.msg))
+
+            async def _run(msg: str = message):
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                    client_factory=lambda: _DenyClient(msg),
+                ) as gw:
+                    return await UserCollector(gw).fetch_follow_forums(
+                        "tb.1.x", "tb.1.x", max_pages=2
+                    )
+
+            records, hidden = asyncio.run(_run())
+            self.assertEqual(records, [], message)
+            self.assertTrue(hidden, message)
+
+
+class TestN03BlankPortraitKeepsName(unittest.TestCase):
+    """N-03: 空白 portrait + 有效 user_name 的成员不得在抽样池被丢弃。"""
+
+    def test_member_kept_by_user_name(self) -> None:
+        members = [
+            SimpleNamespace(portrait="   ", user_name="alice", level=6),
+            SimpleNamespace(portrait="tb.1.bob", user_name="bob", level=6),
+        ]
+
+        async def _run():
+            async with TiebaGateway(TiebaConfig(), client_factory=_BannedClient) as gw:
+                collector = ForumHistoryCollector(gw)
+                return collector._ordered_members({1: members}, 1)
+
+        ordered = asyncio.run(_run())
+        names = [getattr(member, "user_name", "") for member in ordered]
+        self.assertIn("alice", names)
+        self.assertIn("bob", names)
+
+
+class TestN04RemapMergesOnConflict(unittest.TestCase):
+    """N-04: 目标行已存在时也必须合并旧行的身份字段。"""
+
+    def test_conflict_merges_identity(self) -> None:
+        tmp, db = _tmp_db("n04.db")
+        try:
+            with db._connect() as conn:
+                conn.execute(
+                    "INSERT INTO activity_events "
+                    "(forum_name, user_key, user_id, portrait, user_name, ts, kind) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("bar", "tb.1.aaa", 0, "", "", 1700000000, "post"),
+                )
+                conn.execute(
+                    "INSERT INTO activity_events "
+                    "(forum_name, user_key, user_id, portrait, user_name, ts, kind) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("bar", "uid:100", 100, "", "alice", 1700000000, "post"),
+                )
+            db.remap_activity_user_keys(
+                "bar",
+                {"uid:100": {"user_key": "tb.1.aaa", "user_id": 0, "portrait": "", "user_name": ""}},
+            )
+            rows = db.run_readonly_query(
+                "SELECT user_key, user_id, user_name FROM activity_events"
+            )
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["user_key"], "tb.1.aaa")
+            self.assertEqual(rows[0]["user_id"], 100)
+            self.assertEqual(rows[0]["user_name"], "alice")
+        finally:
+            tmp.cleanup()
 
 if __name__ == "__main__":
     unittest.main()

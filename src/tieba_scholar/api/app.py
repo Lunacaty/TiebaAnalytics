@@ -342,6 +342,14 @@ def create_app(
     def _ref_count(runtime: _CollectionRuntime) -> int:
         entry = lazy["refs"].get(id(runtime))
         return entry[1] if entry is not None else 0
+
+    async def _close_quietly(items: list[_CollectionRuntime]) -> None:
+        """Close runtimes one by one; a failure or cancel must not skip the rest."""
+        for item in items:
+            try:
+                await item.aclose()
+            except BaseException:  # noqa: BLE001 - 清理失败不得掩盖取消/上游错误
+                logger.warning("failed to close collection runtime", exc_info=True)
     # M-16: 跨事件循环共享的 asyncio.Lock 存在跨线程唤醒竞态（循环 A 释放锁时
     # 直接唤醒循环 B 的 Future）；改用同步 threading.Lock 保护 lazy 字典的
     # 同步读写区间，所有 await 都在锁外进行。
@@ -439,13 +447,10 @@ def create_app(
                     acquired = True
                     unused = opened
         try:
-            # H-07: 未采用实例与已退役实例的关闭都在 try 内进行——此前位于
-            # try/finally 之外，客户端断开触发的 CancelledError 会跳过 finally，
-            # 让引用计数永久滞留并泄漏后台线程。
-            if unused is not None:
-                await unused.aclose()
-            for item in retiring:
-                await item.aclose()
+            # H-07: 未采用实例的关闭在 try 内进行——此前位于 try/finally 之外，
+            # 客户端断开触发的 CancelledError 会跳过 finally，让引用计数永久
+            # 滞留并泄漏后台线程。
+            await _close_quietly([unused] if unused is not None else [])
             yield runtime
         finally:
             to_close: _CollectionRuntime | None = None
@@ -461,8 +466,11 @@ def create_app(
                             lazy["runtime"] = None
                             lazy["loop"] = None
                         to_close = runtime
-            if to_close is not None:
-                await to_close.aclose()
+            # 加固：退役实例统一在 finally 里逐个独立关闭——即便 to_close 的
+            # 关闭被取消，也不会漏掉 retiring 里的后台线程。
+            await _close_quietly(
+                ([to_close] if to_close is not None else []) + retiring
+            )
 
     app = FastAPI(
         title="TiebaScholar Analytics API",

@@ -329,13 +329,15 @@ class CollectionService:
         }, cursor={"completed": completed})
 
         def _on_update(dataset, resource: str) -> None:
-            self.db.save_user_dataset(dataset)
+            # M-01: 断点游标必须记录解析后的强键。反向身份合并后 profile 仍是
+            # 弱键，续采会按弱键 load_user_dataset 抛 KeyError，已完成阶段全丢。
+            resolved_key = self.db.save_user_dataset(dataset) or dataset.profile.canonical_key
             if resource not in completed:
                 completed.append(resource)
             self.db.update_run(
                 run_key,
                 stage=f"after_{resource}",
-                cursor={"completed": completed, "user_key": dataset.profile.canonical_key},
+                cursor={"completed": completed, "user_key": resolved_key},
             )
 
         try:

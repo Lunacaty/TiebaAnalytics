@@ -317,7 +317,31 @@ def create_app(
     cfg = config or AppConfig.from_env()
     db = ScholarDatabase(cfg.db_path)
     profiler = AIProfiler(cfg.llm)
-    lazy: dict[str, Any] = {"runtime": None, "loop": None, "users": 0}
+    lazy: dict[str, Any] = {"runtime": None, "loop": None, "refs": {}}
+
+    # H-03: 引用计数按 runtime 实例独立维护（id -> [实例, 计数]），而不是共享
+    # 的一个 users 计数。跨事件循环换实例时，旧实例可能仍在服务旧循环上的
+    # 活跃请求，只有它的计数归零才能关闭。所有调用都在 lazy_lock 内进行。
+    def _ref_add(runtime: _CollectionRuntime) -> None:
+        entry = lazy["refs"].get(id(runtime))
+        if entry is None:
+            lazy["refs"][id(runtime)] = [runtime, 1]
+        else:
+            entry[1] += 1
+
+    def _ref_release(runtime: _CollectionRuntime) -> int:
+        entry = lazy["refs"].get(id(runtime))
+        if entry is None:
+            return 0
+        entry[1] -= 1
+        if entry[1] > 0:
+            return entry[1]
+        lazy["refs"].pop(id(runtime), None)
+        return 0
+
+    def _ref_count(runtime: _CollectionRuntime) -> int:
+        entry = lazy["refs"].get(id(runtime))
+        return entry[1] if entry is not None else 0
     # M-16: 跨事件循环共享的 asyncio.Lock 存在跨线程唤醒竞态（循环 A 释放锁时
     # 直接唤醒循环 B 的 Future）；改用同步 threading.Lock 保护 lazy 字典的
     # 同步读写区间，所有 await 都在锁外进行。
@@ -364,9 +388,9 @@ def create_app(
         # concurrency cap still apply, and close it as soon as the last one ends —
         # that is what keeps an unmanaged gateway from leaking.
         loop = asyncio.get_running_loop()
-        stale: _CollectionRuntime | None = None
         runtime: _CollectionRuntime | None = None
         unused: _CollectionRuntime | None = None
+        retiring: list[_CollectionRuntime] = []
         # H-08: 引用计数必须在取得 runtime 的同一临界区内递增，并用局部
         # acquired 标记保护 finally 的递减——此前递增发生在 await stale/unused
         # 关闭之后，既存在「胜出请求已关闭实例、后到请求仍拿到它」的
@@ -374,53 +398,54 @@ def create_app(
         # 活跃实例误关。
         acquired = False
         with lazy_lock:
-            if lazy["runtime"] is None or lazy["loop"] is not loop:
-                # Detach under the lock; close after releasing it. Closing inside
-                # the lock would await a thread join while holding it, but closing
-                # outside without detaching let a concurrent request reuse the
-                # runtime that was already being torn down.
-                stale, lazy["runtime"] = lazy["runtime"], None
-                lazy["loop"] = None
-            else:
-                runtime = lazy["runtime"]
-                lazy["users"] += 1
+            current = lazy["runtime"]
+            if current is not None and lazy["loop"] is loop:
+                runtime = current
+                _ref_add(runtime)
                 acquired = True
+            elif current is not None:
+                # H-03: 跨事件循环换实例时只摘槽位，不能直接关闭旧实例——它
+                # 可能仍在服务旧循环上的活跃请求。计数归零时由最后一个使用者
+                # 关闭；若此刻已无使用者，就在本请求里退役它。
+                lazy["runtime"] = None
+                lazy["loop"] = None
+                if _ref_count(current) == 0:
+                    retiring.append(current)
         if runtime is None:
             # H-07/M-16: 重建在锁外 await；任何取消/异常都必须先于引用计数
             # 递增发生，否则计数会永久滞留。
             try:
                 opened = await _open_runtime()
             except BaseException:
-                if stale is not None:
+                for item in retiring:
                     try:
-                        await stale.aclose()
+                        await item.aclose()
                     except Exception:  # noqa: BLE001 - shutdown must not raise
-                        logger.warning("failed to close stale collection runtime", exc_info=True)
+                        logger.warning("failed to close retired runtime", exc_info=True)
                 raise
             with lazy_lock:
-                if lazy["runtime"] is None:
+                current = lazy["runtime"]
+                if current is None:
                     lazy["runtime"] = opened
                     lazy["loop"] = loop
-                    # 每个 runtime 实例的引用计数独立：跨循环重建时旧循环残留的
-                    # 正计数会让新 runtime 永远无法归零关闭。
-                    lazy["users"] = 1
+                    _ref_add(opened)
                     runtime = opened
                     acquired = True
                 else:
                     # 并发协程已抢先登记：本请求登记对同一实例的使用权，
                     # 并关闭自己多开出来的那个（从未登记，关闭安全）。
-                    runtime = lazy["runtime"]
-                    lazy["users"] += 1
+                    runtime = current
+                    _ref_add(runtime)
                     acquired = True
                     unused = opened
         try:
-            # H-07: stale / 未采用实例的关闭都在 try 内进行——此前位于
+            # H-07: 未采用实例与已退役实例的关闭都在 try 内进行——此前位于
             # try/finally 之外，客户端断开触发的 CancelledError 会跳过 finally，
             # 让引用计数永久滞留并泄漏后台线程。
-            if stale is not None:
-                await stale.aclose()
             if unused is not None:
                 await unused.aclose()
+            for item in retiring:
+                await item.aclose()
             yield runtime
         finally:
             to_close: _CollectionRuntime | None = None
@@ -428,16 +453,14 @@ def create_app(
             # 取消发生在登记之前时误减、进而关闭活跃实例。
             if acquired:
                 with lazy_lock:
-                    # 仅当共享槽位仍是本请求使用的 runtime 时才递减与关闭：旧循环
-                    # 请求退出时不得误减新 runtime 的计数、更不能提前关闭活跃实例。
-                    if lazy["runtime"] is runtime:
-                        lazy["users"] = max(0, lazy["users"] - 1)
-                        if lazy["users"] == 0:
-                            # Take the runtime out of the shared slot while the lock
-                            # is still held: a request that starts right after this
-                            # point opens a fresh runtime instead of reusing this one.
-                            to_close, lazy["runtime"] = lazy["runtime"], None
+                    remaining = _ref_release(runtime)
+                    if remaining == 0:
+                        # 引用归零：若它仍是共享槽位，顺带摘掉槽位，让下一个
+                        # 请求开新实例而不是复用正在关闭的这个。
+                        if lazy["runtime"] is runtime:
+                            lazy["runtime"] = None
                             lazy["loop"] = None
+                        to_close = runtime
             if to_close is not None:
                 await to_close.aclose()
 

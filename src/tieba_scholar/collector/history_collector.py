@@ -27,7 +27,7 @@ from ..analytics.history_stats import CohortData
 from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
 from .concurrency import has_page_error, run_bounded
-from .gateway import TiebaGateway
+from .gateway import TiebaGateway, _PermanentUpstreamError
 from .serialization import sample_from_dict, sample_to_dict
 from .user_collector import UserCollector
 
@@ -184,7 +184,11 @@ class ForumHistoryCollector:
         seen: set[str] = set()
         for pn in range(1, last_page + 1):
             for member in pages.get(pn, []):
-                key = str(getattr(member, "portrait", "") or getattr(member, "user_name", ""))
+                # L-01: 纯空白 portrait 不是身份，必须在抽样池就过滤掉，否则
+                # 抽中后在 _build 返回 None，被误判为抓取失败并触发截断重试。
+                key = str(
+                    getattr(member, "portrait", "") or getattr(member, "user_name", "")
+                ).strip()
                 if not key or key in seen:
                     continue
                 seen.add(key)
@@ -271,8 +275,8 @@ class ForumHistoryCollector:
         async def _build(item: tuple[int, Any]) -> tuple[int, ForumMemberSample] | None:
             nonlocal done
             cohort_index, member = item
-            portrait = str(getattr(member, "portrait", "") or "")
-            user_name = str(getattr(member, "user_name", "") or "")
+            portrait = str(getattr(member, "portrait", "") or "").strip()
+            user_name = str(getattr(member, "user_name", "") or "").strip()
             level = int(getattr(member, "level", 0) or 0)
             ident: str | int = portrait or user_name
             if not ident:
@@ -299,6 +303,12 @@ class ForumHistoryCollector:
                     profile.user_id or profile.portrait or ident,
                     max_pages=follow_forum_pages,
                 )
+                profile.follow_forums_fetched = True
+            except _PermanentUpstreamError as exc:
+                # H-01：封禁/注销/无权查看不可重试。按「关注列表不可见」落盘，
+                # 否则该批次永远进 retry_cohorts，任务永久卡在 running。
+                logger.debug("permanent follow error for %s: %s", ident, exc)
+                follows, hidden = [], True
                 profile.follow_forums_fetched = True
             except Exception as exc:  # noqa: BLE001
                 # A transient failure must not be stored as a public empty follow list.

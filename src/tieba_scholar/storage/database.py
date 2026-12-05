@@ -829,6 +829,8 @@ class ScholarDatabase:
                 """,
                 (key, old),
             )
+            # M-02: 与 save_user_dataset 一致——旧弱键里的 0 值不得覆盖强键行
+            # 已有的合法 tid/fid。
             conn.execute(
                 """
                 INSERT INTO user_posts (user_key, pid, tid, fid, fname, thread_title, text,
@@ -836,8 +838,8 @@ class ScholarDatabase:
                 SELECT ?, pid, tid, fid, fname, thread_title, text,
                     is_comment, image_count, at_count, create_time FROM user_posts WHERE user_key = ?
                 ON CONFLICT(user_key, pid) DO UPDATE SET
-                    tid = excluded.tid,
-                    fid = excluded.fid,
+                    tid = CASE WHEN excluded.tid > 0 THEN excluded.tid ELSE user_posts.tid END,
+                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_posts.fid END,
                     fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_posts.fname END,
                     thread_title = CASE WHEN excluded.thread_title != '' THEN excluded.thread_title ELSE user_posts.thread_title END,
                     text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_posts.text END,
@@ -865,6 +867,26 @@ class ScholarDatabase:
                 )
             for table in self._USER_KEY_TABLES:
                 conn.execute(f"DELETE FROM {table} WHERE user_key = ?", (old,))
+            # M-06: user_relations 的复合主键含 (target_portrait, target_user_id)，
+            # 通用迁移不会合并强弱形态。补两次清理：只保留含正 uid 的强形态边。
+            conn.execute(
+                "DELETE FROM user_relations WHERE user_key = ? AND target_portrait = '' "
+                "AND target_user_id > 0 AND EXISTS (SELECT 1 FROM user_relations s "
+                "WHERE s.user_key = user_relations.user_key "
+                "AND s.relation_type = user_relations.relation_type "
+                "AND s.target_user_id = user_relations.target_user_id "
+                "AND s.target_portrait != '')",
+                (key,),
+            )
+            conn.execute(
+                "DELETE FROM user_relations WHERE user_key = ? AND target_user_id = 0 "
+                "AND target_portrait != '' AND EXISTS (SELECT 1 FROM user_relations s "
+                "WHERE s.user_key = user_relations.user_key "
+                "AND s.relation_type = user_relations.relation_type "
+                "AND s.target_portrait = user_relations.target_portrait "
+                "AND s.target_user_id > 0)",
+                (key,),
+            )
             conn.execute("DELETE FROM users WHERE user_key = ?", (old,))
             # 旧键的历史画像与采集缓存一并迁移，否则身份升级后历史 AI 画像失联，
             # delete_user(new_key) 也会遗留孤儿记录。
@@ -1722,18 +1744,25 @@ class ScholarDatabase:
                 new_key = str(data.get("user_key") or old_key)
                 if not new_key or new_key == old_key:
                     continue
+                # M-05: 一并取回旧行的身份辅助字段。重映射数据在无完整 profile
+                # 时只有 user_key（user_id=0、user_name=''），直接覆盖会把旧事件
+                # 已采到的 user_id/user_name 抹掉。逐字段「新值优先，旧值兜底」。
                 rows = conn.execute(
-                    "SELECT ts, kind FROM activity_events WHERE forum_name = ? AND user_key = ?",
+                    "SELECT user_id, portrait, user_name, ts, kind FROM activity_events "
+                    "WHERE forum_name = ? AND user_key = ?",
                     (forum_name, old_key),
                 ).fetchall()
                 for row in rows:
+                    merged_uid = int(data.get("user_id", 0) or 0) or int(row["user_id"] or 0)
+                    merged_portrait = str(data.get("portrait") or "") or str(row["portrait"] or "")
+                    merged_name = str(data.get("user_name") or "") or str(row["user_name"] or "")
                     conn.execute(
                         "INSERT OR IGNORE INTO activity_events "
                         "(forum_name, user_key, user_id, portrait, user_name, ts, kind) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (
-                            forum_name, new_key, int(data.get("user_id", 0) or 0),
-                            str(data.get("portrait") or ""), str(data.get("user_name") or ""),
+                            forum_name, new_key, merged_uid,
+                            merged_portrait, merged_name,
                             int(row["ts"]), str(row["kind"]),
                         ),
                     )
@@ -2755,6 +2784,14 @@ class ScholarDatabase:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA query_only = ON")
+            # H-04: 限制单值/单语句规模。SELECT zeroblob(10^9) 会在单条虚拟机
+            # 指令内分配 GB 级内存，进度回调打断不了单次分配——先把它变成
+            # 可预期的「string or blob too big」错误。32MB 的额度既能拦住 DoS，
+            # 又允许 collection_cache 里数 MB 的 payload 被正常检索。
+            if hasattr(conn, "setlimit"):  # pragma: no branch - Python 3.11+
+                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 32 * 1024 * 1024)
+                conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 100_000)
+                conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 200)
             # FTS5 虚表在新连接上首次访问时，xConnect 会触发一次对 sqlite_master
             # 的 SQLITE_UPDATE；authorizer 会拒绝它，导致所有 FTS5 查询直接失败。
             # 在注册 authorizer 之前预热三张虚表，让 xConnect 先行完成。

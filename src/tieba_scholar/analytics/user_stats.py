@@ -254,9 +254,11 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
 
     uid_to_portrait: dict[int, str] = {}
     for record in list(dataset.followings) + list(dataset.followers):
-        portrait = str(getattr(record, "target_portrait", "") or "").split("?")[0]
+        # M-03: 与 _relation_ids/_entity 对齐——空白 portrait 不是有效映射，
+        # 否则不同 uid 会被折叠成同一个 "   " 实体键。
+        portrait = str(getattr(record, "target_portrait", "") or "").split("?")[0].strip()
         uid = int(getattr(record, "target_user_id", 0) or 0)
-        if portrait and uid:
+        if portrait and uid > 0:
             uid_to_portrait[uid] = portrait
 
     def _entity(r: Any) -> str:

@@ -31,7 +31,7 @@ from ..analytics.history_stats import CohortData
 from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample, UserProfile
 from .concurrency import has_page_error, run_bounded
-from .gateway import TiebaGateway, UpstreamCollectionError
+from .gateway import TiebaGateway, UpstreamCollectionError, _PermanentUpstreamError
 from .user_collector import UserCollector
 
 logger = logging.getLogger(__name__)
@@ -762,6 +762,10 @@ class ForumActivityHistoryCollector:
         last_page = min(total_page, max_pages)
         pn = max(start_page, int(cursor.get("last_page_done", 0) or 0) + 1)
         done_threads = int(cursor.get("done_threads", 0) or 0)
+        # L-02: 只有「准备处理第 max_threads+1 个线程而跳出」才算线程预算截断；
+        # 恰好用满不算。诊断文本必须据此区分，否则回复失败导致的 truncated
+        # 会被误报成「线程预算」。
+        thread_budget_hit = bool(cursor.get("thread_budget_hit", False))
 
         def _page_cursor(page_no: int) -> dict[str, Any]:
             return {
@@ -775,6 +779,7 @@ class ForumActivityHistoryCollector:
                 "sample_failures": sample_failures,
                 "scan_truncated": truncated,
                 "stopped_by_time": stopped_by_time,
+                "thread_budget_hit": thread_budget_hit,
             }
 
         # 断点续采时 stopped_by_time / truncated 已从游标恢复，直接终止扫描，
@@ -808,6 +813,7 @@ class ForumActivityHistoryCollector:
                     continue  # skip pinned announcements (old create_time, not activity)
                 if done_threads >= max_threads:
                     truncated = True
+                    thread_budget_hit = True
                     break
                 done_threads += 1
                 dataset.threads_scanned += 1
@@ -832,6 +838,13 @@ class ForumActivityHistoryCollector:
                         if reply_truncated:
                             reply_truncated_any = True
                         failed_threads.pop(int(getattr(thread, "tid", 0) or 0), None)
+                    except _PermanentUpstreamError as exc:
+                        # H-01：帖子已被删除 / 无权查看属永久错误，重试也不会成功。
+                        # 登记为可重试失败会让任务永久停在 running。
+                        logger.debug(
+                            "permanent reply error for tid %s: %s",
+                            getattr(thread, "tid", "?"), exc,
+                        )
                     except Exception as exc:  # noqa: BLE001
                         tid_failed = int(getattr(thread, "tid", 0) or 0)
                         if tid_failed > 0:
@@ -878,6 +891,10 @@ class ForumActivityHistoryCollector:
                     if reply_truncated:
                         reply_truncated_any = True
                     failed_threads.pop(tid_retry, None)
+                except _PermanentUpstreamError as exc:
+                    # H-01：永久错误重试无意义，直接从失败集合移除。
+                    logger.debug("retry thread %s permanently failed: %s", tid_retry, exc)
+                    failed_threads.pop(tid_retry, None)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("retry thread %s replies failed: %s", tid_retry, exc)
             reply_failures = len(failed_threads)
@@ -905,7 +922,7 @@ class ForumActivityHistoryCollector:
         # would keep a reference to the pre-normalisation copy.
         if truncated:
             reasons: list[str] = []
-            if done_threads >= max_threads:
+            if thread_budget_hit:
                 reasons.append(f"线程预算 {max_threads}")
             if not stopped_by_time and last_page < total_page:
                 reasons.append(f"页预算 {max_pages}（全吧 {total_page} 页）")
@@ -975,6 +992,12 @@ class ForumActivityHistoryCollector:
                         profile.user_id or profile.portrait or ident,
                         max_pages=follow_forum_pages,
                     )
+                    profile.follow_forums_fetched = True
+                except _PermanentUpstreamError as exc:
+                    # H-01：永久错误不可重试，按「关注列表不可见」落盘并计入缓存，
+                    # 否则 sample_failures 恒 >0，覆盖区间永不登记（永久缓存穿透）。
+                    logger.debug("permanent follow error for %s: %s", ident, exc)
+                    follows, hidden = [], True
                     profile.follow_forums_fetched = True
                 except Exception as exc:  # noqa: BLE001
                     # A transient failure must not be stored as "public, follows 0".
@@ -1180,6 +1203,18 @@ class ForumActivityHistoryCollector:
         for i, cohort in enumerate(dataset.cohorts):
             if i < len(unified_ts):
                 cohort.member_count = len(unified_ts[i])
+            # M-04: 别名归一后按最终键重新去重——续采遗留的弱键样本（un:alice）
+            # 与本轮解析出的强键样本（tb.1.aaa）可能指向同一人，否则
+            # sampled > member_count，权重与关注吧会被重复计入。
+            deduped: dict[str, ForumMemberSample] = {}
+            for sample in cohort.samples:
+                resolved = self._resolve_identity(sample.profile.canonical_key)
+                key = resolved or sample.profile.canonical_key
+                kept = deduped.get(key)
+                if kept is None or (kept.privacy_hidden and not sample.privacy_hidden):
+                    deduped[key] = sample
+            cohort.samples = list(deduped.values())
+            cohort.sampled = len(cohort.samples)
             for sample in cohort.samples:
                 # 样本键先走别名解析：跨周期活跃用户的弱键样本（后一周期解析
                 # 失败）也能命中已重映射到强键的事件时间戳。

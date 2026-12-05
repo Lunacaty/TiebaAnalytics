@@ -232,6 +232,10 @@ class UserCollector:
                     # the 5-page cap is still a usable (if partial) result.
                     pc_completed = True
             except Exception as exc:  # noqa: BLE001
+                # H-02：PC 回退与 App 分支语义必须一致——永久错误继续包装成
+                # RuntimeError 会让 forum_collector 的 _PermanentUpstreamError
+                # 分支失效，该成员被误判为瞬态失败并计入失败率。
+                _reraise_permanent(exc)
                 logger.warning("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
                 network_error = network_error or exc
 

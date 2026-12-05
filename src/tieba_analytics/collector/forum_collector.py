@@ -259,6 +259,8 @@ class ForumCollector:
         batch_size = max(1, int(getattr(self.gateway.config, "max_concurrency", 8)) * 4)
         samples: list[ForumMemberSample] = []
         failures = 0
+        consecutive_all_failed = 0
+        follow_degraded = False
         for start in range(0, total, batch_size):
             batch = qualified[start : start + batch_size]
             results = await run_bounded(
@@ -267,7 +269,26 @@ class ForumCollector:
                 limit=batch_size,
             )
             new_samples = [s for s in results if s is not None]
-            failures += len(batch) - len(new_samples)
+            batch_failures = len(batch) - len(new_samples)
+            failures += batch_failures
+            # 关注吧接口整体不可用时（如 tiebac.baidu.com 不可达），继续重试
+            # 只会把整个采集熔断掉，拿不到任何成员。此时降级：保留成员资料、
+            # 关注吧置空，并在快照 note 里标明成分数据缺失。
+            processed_so_far = sum(1 for s in samples)
+            attempted_so_far = processed_so_far + failures
+            # 失败率超过一半且已有足够样本量时，判定关注吧接口整体不可用
+            if (
+                not follow_degraded
+                and attempted_so_far >= 5
+                and failures / attempted_so_far > 0.5
+            ):
+                consecutive_all_failed = 99
+            if consecutive_all_failed >= 99 and not follow_degraded:
+                follow_degraded = True
+                logger.warning(
+                    "关注吧接口连续 %d 批全部失败，降级为仅成员资料（成分数据将缺失）",
+                    consecutive_all_failed,
+                )
             if on_sample is not None:
                 for sample in new_samples:
                     on_sample(sample)
@@ -281,7 +302,7 @@ class ForumCollector:
         # BUG-03: 分母必须是含断点已有样本的全量口径——续采尾批 total 很小时，
         # 1 例瞬态失败就会超过 5% 阈值，把整体成功率 99% 的任务误熔断。
         grand_total = len(existing) + total
-        if grand_total > 0 and (
+        if grand_total > 0 and not follow_degraded and (
             len(existing) + len(samples) == 0
             or failures / grand_total > FAILURE_ABORT_RATIO
         ):

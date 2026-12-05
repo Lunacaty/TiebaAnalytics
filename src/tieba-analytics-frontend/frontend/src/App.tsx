@@ -113,7 +113,8 @@ export const App: React.FC = () => {
   // 贴吧凭证：匿名状态下关注吧/用户画像接口会被拒，需要 BDUSS
   const [bduss, setBduss] = useState('');
   const [stoken, setStoken] = useState('');
-  const [credStatus, setCredStatus] = useState<{ bduss: boolean; stoken: boolean }>({ bduss: false, stoken: false });
+  const [proxyUrl, setProxyUrl] = useState('');
+  const [credStatus, setCredStatus] = useState<{ bduss: boolean; stoken: boolean; proxy: string }>({ bduss: false, stoken: false, proxy: '' });
 
   const client = useMemo(() => new TiebaAnalyticsClient({ baseUrl, token, demoMode }), [baseUrl, token, demoMode]);
   const activeTheme = useMemo(() => ACTIVE_THEMES.find((t) => t.id === themeId) ?? ACTIVE_THEMES[0], [themeId]);
@@ -153,7 +154,10 @@ export const App: React.FC = () => {
         settle(client.archiveForums('')),
       ]);
       const cred = await settle(client.getCredentials());
-      if (cred) setCredStatus({ bduss: cred.bduss_configured, stoken: cred.stoken_configured });
+      if (cred) {
+        setCredStatus({ bduss: cred.bduss_configured, stoken: cred.stoken_configured, proxy: cred.proxy ?? '' });
+        setProxyUrl(cred.proxy ?? '');
+      }
       if (st) setStats(st);
       if (snaps) setSnapshots(snaps);
       if (rList) setRuns(rList.items);
@@ -663,15 +667,24 @@ export const App: React.FC = () => {
               </label>
               <input className="input-field" type="password" value={stoken} onChange={(e) => setStoken(e.target.value)} placeholder="粘贴 STOKEN（成员列表需要），留空则不修改" />
             </div>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ fontSize: 12 }}>
+                网络代理 {credStatus.proxy ? <span className="t-grad-accent">（{credStatus.proxy}）</span> : <span className="t-grad-muted">（未配置）</span>}
+              </label>
+              <input className="input-field" value={proxyUrl} onChange={(e) => setProxyUrl(e.target.value)} placeholder="例如 http://127.0.0.1:7897，留空则不修改" />
+              <p className="t-grad-muted" style={{ margin: '4px 0 0', fontSize: 11.5, lineHeight: 1.6 }}>
+                若采集时报连接超时，多半是代理把 tiebac.baidu.com 解析成了假 IP。填入本机代理地址可解决。
+              </p>
+            </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button className="btn" onClick={() => setShowSettings(false)}><span>关闭</span></button>
               <button className="btn btn-primary" onClick={() => void runTask(async () => {
-                if (bduss.trim() || stoken.trim()) {
-                  const res = await client.saveCredentials(bduss.trim(), stoken.trim());
-                  setCredStatus({ bduss: res.bduss_configured, stoken: res.stoken_configured });
+                if (bduss.trim() || stoken.trim() || proxyUrl.trim()) {
+                  const res = await client.saveCredentials(bduss.trim(), stoken.trim(), proxyUrl.trim());
+                  setCredStatus({ bduss: res.bduss_configured, stoken: res.stoken_configured, proxy: res.proxy ?? '' });
                   setBduss(''); setStoken('');
-                  notify(res.persisted ? '凭证已保存并写入 .env' : '凭证已生效（本次运行）');
+                  notify(res.persisted ? '设置已保存并写入 .env' : '设置已生效（本次运行）');
                 } else {
                   notify('未填写凭证，仅保存连接配置');
                 }

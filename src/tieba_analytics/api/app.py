@@ -174,6 +174,7 @@ class CredentialRequest(BaseModel):
 
     bduss: str = Field("", description="百度贴吧 BDUSS cookie 值")
     stoken: str = Field("", description="百度贴吧 STOKEN cookie 值（可选）")
+    proxy: str = Field("", description="HTTP 代理，如 http://127.0.0.1:7897（可选）")
 
 class SqlRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -382,8 +383,27 @@ def create_app(
 
     def _upstream_failure(exc: BaseException) -> HTTPException:
         logger.warning("upstream collection failed: %s", exc)
-        # Do not leak internal exception details to clients.
-        return HTTPException(status_code=502, detail="上游采集失败，请稍后重试")
+        text = str(exc).lower()
+        # 把常见失败原因区分出来：用户需要知道是网络、凭证还是贴吧接口的问题，
+        # 笼统的「请稍后重试」会让人反复重试却不知道要改什么。
+        if "timeout" in text or "连接" in text or "connection" in text:
+            detail = (
+                "无法连接贴吧接口（连接超时）。若本机开着代理，请在设置里填写代理地址，",
+                "或让代理放行 tiebac.baidu.com。"
+            )
+        elif "like" in text or "无权" in text or "permission" in text:
+            detail = (
+                "贴吧拒绝了关注吧接口（常见于未登录或 BDUSS 失效）。",
+                "请在设置里填写有效的 BDUSS 后重试。"
+            )
+        elif "失败过多" in text or "抓取失败" in text:
+            detail = (
+                "成员资料抓取失败过多，已中止以保留断点。",
+                "通常是网络不稳定或凭证失效，请检查代理与 BDUSS 后重试。"
+            )
+        else:
+            detail = "上游采集失败，请稍后重试"
+        return HTTPException(status_code=502, detail=detail)
 
     async def _open_runtime() -> _CollectionRuntime:
         runtime = _CollectionRuntime(cfg, db, client_factory)
@@ -578,6 +598,7 @@ def create_app(
         return {
             "bduss_configured": bool(cfg.tieba.bduss),
             "stoken_configured": bool(cfg.tieba.stoken),
+            "proxy": cfg.tieba.proxy or "",
         }
 
     @app.post("/api/v1/settings/credentials", tags=["meta"], summary="设置贴吧凭证")
@@ -585,6 +606,8 @@ def create_app(
         """运行时更新凭证，无需重启；同时写入 .env 以便下次启动仍生效。"""
         cfg.tieba.bduss = (req.bduss or "").strip()
         cfg.tieba.stoken = (req.stoken or "").strip()
+        if req.proxy.strip():
+            cfg.tieba.proxy = req.proxy.strip()
         # 网关是懒创建的，清掉缓存让下次采集用新凭证
         lazy["runtime"] = None
         # 落盘到 .env 只在该文件已存在时进行：否则测试或一次性运行会凭空
@@ -594,6 +617,7 @@ def create_app(
             return {
                 "bduss_configured": bool(cfg.tieba.bduss),
                 "stoken_configured": bool(cfg.tieba.stoken),
+                "proxy": cfg.tieba.proxy or "",
                 "persisted": False,
             }
         try:
@@ -601,18 +625,21 @@ def create_app(
             if env_path.is_file():
                 lines = [
                     ln for ln in env_path.read_text(encoding="utf-8").splitlines()
-                    if not ln.strip().startswith(("TIEBA_BDUSS=", "TIEBA_STOKEN="))
+                    if not ln.strip().startswith(("TIEBA_BDUSS=", "TIEBA_STOKEN=", "TIEBA_PROXY="))
                 ]
             if cfg.tieba.bduss:
                 lines.append(f"TIEBA_BDUSS={cfg.tieba.bduss}")
             if cfg.tieba.stoken:
                 lines.append(f"TIEBA_STOKEN={cfg.tieba.stoken}")
+            if cfg.tieba.proxy:
+                lines.append(f"TIEBA_PROXY={cfg.tieba.proxy}")
             await asyncio.to_thread(env_path.write_text, "\n".join(lines) + "\n", encoding="utf-8")
         except OSError as exc:
             logger.warning("写入 .env 失败（凭证仅在本次运行生效）: %s", exc)
         return {
             "bduss_configured": bool(cfg.tieba.bduss),
             "stoken_configured": bool(cfg.tieba.stoken),
+            "proxy": cfg.tieba.proxy or "",
             "persisted": env_path.is_file(),
         }
     @app.get("/health", tags=["meta"], summary="健康检查")

@@ -238,15 +238,15 @@ export class TiebaAnalyticsClient {
   }
 
   /** 查询凭证配置状态（后端只返回布尔值，不回显内容）。 */
-  async getCredentials(): Promise<{ bduss_configured: boolean; stoken_configured: boolean }> {
-    if (this.config.demoMode) return { bduss_configured: false, stoken_configured: false };
+  async getCredentials(): Promise<{ bduss_configured: boolean; stoken_configured: boolean; proxy: string }> {
+    if (this.config.demoMode) return { bduss_configured: false, stoken_configured: false, proxy: '' };
     return this.request('/api/v1/settings/credentials');
   }
 
-  /** 保存贴吧凭证：运行时生效并写入 .env。 */
-  async saveCredentials(bduss: string, stoken: string): Promise<{ bduss_configured: boolean; stoken_configured: boolean; persisted: boolean }> {
-    if (this.config.demoMode) return { bduss_configured: !!bduss, stoken_configured: !!stoken, persisted: false };
-    return this.request('/api/v1/settings/credentials', { method: 'POST', body: JSON.stringify({ bduss, stoken }) });
+  /** 保存贴吧凭证与代理：运行时生效并写入 .env。 */
+  async saveCredentials(bduss: string, stoken: string, proxy = ''): Promise<{ bduss_configured: boolean; stoken_configured: boolean; proxy?: string; persisted: boolean }> {
+    if (this.config.demoMode) return { bduss_configured: !!bduss, stoken_configured: !!stoken, proxy, persisted: false };
+    return this.request('/api/v1/settings/credentials', { method: 'POST', body: JSON.stringify({ bduss, stoken, proxy }) });
   }
 
   async archiveUserDetail(userKey: string): Promise<Record<string, unknown>> {

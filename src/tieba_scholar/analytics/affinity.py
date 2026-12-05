@@ -436,7 +436,14 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     """
     # Negative dims slipped through and produced u[:, :-1] slices.
     dims = max(0, int(dims))
-    n = table.counts
+    n = np.asarray(table.counts, dtype=float)
+    # BUG-05 同源：极大有限权重下 n.sum() 上溢为 inf，p = n/total 全零，
+    # CA 坐标与解释度退化为 [0, 0]。CA 只依赖比例，先按最大值缩放矩阵再求和，
+    # 真值不变且绝不上溢。
+    if n.size:
+        ca_scale = float(np.max(np.abs(n)))
+        if ca_scale > 0:
+            n = n / ca_scale
     total = float(n.sum())
     if total <= 0 or len(table.forums) < 2:
         return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)

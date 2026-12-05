@@ -356,6 +356,38 @@ class TestBug02PartialSamplePayload(unittest.TestCase):
             tmp.cleanup()
 
 
+class TestPatchAuditPartialPayloadMerge(unittest.TestCase):
+    """补丁审计: users 行缺辅助字段时，断点载荷回填须兜底合并而非覆盖。"""
+
+    def test_payload_values_survive_when_users_row_field_empty(self) -> None:
+        tmp, db = _tmp_db("review_storage_ps2.db")
+        orig = ScholarDatabase._absorb_legacy_users
+        try:
+            weak = UserProfile(user_id=100, user_name="alice")
+            db.upsert_user(weak)
+            db.add_partial_samples("run-2", [ForumMemberSample(
+                profile=weak, target_forum_level=6,
+                followed_forums=[FollowForumRecord(user_key=weak.canonical_key, fname="Y", level=8)],
+            )])
+            # 模拟 users 行辅助字段丢失（数据漂移）：身份升级的 absorb 在读取
+            # users 身份前把 user_name 抹空，载荷里的 "alice" 必须兜底存活。
+            def _drift(self, conn, key, legacy_keys):
+                conn.execute("UPDATE users SET user_name = '' WHERE user_key = ?", (key,))
+                return orig(self, conn, key, legacy_keys)
+            ScholarDatabase._absorb_legacy_users = _drift
+            db.upsert_user(UserProfile(portrait="tb.1.ddd", user_id=100, user_name="alice"))
+
+            samples = db.load_partial_samples("run-2")
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0].profile.canonical_key, "tb.1.ddd")
+            # user_name 不被空值覆盖（无条件覆写实现会在此失败）
+            self.assertEqual(samples[0].profile.user_name, "alice")
+            self.assertEqual(samples[0].profile.portrait, "tb.1.ddd")
+        finally:
+            ScholarDatabase._absorb_legacy_users = orig
+            tmp.cleanup()
+
+
 class TestBug07DrilldownDuplicateLevels(unittest.TestCase):
     def test_duplicate_records_take_highest_level(self) -> None:
         parent_meta = ForumSnapshotMeta(snapshot_id="p", forum_name="A", level_to_valid=4)

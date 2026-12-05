@@ -5,6 +5,8 @@ import json
 import math
 import tempfile
 import unittest
+
+import numpy as np
 from pathlib import Path
 
 from tieba_scholar.ai.llm_client import _extract_json_block
@@ -157,6 +159,20 @@ class TestBug05AffinityOverflow(unittest.TestCase):
 
         clr = _clr_rows(np.array([[1e308, 1e308, 0.0]]))
         self.assertTrue(all(math.isfinite(float(v)) for v in clr.ravel()))
+
+    def test_correspondence_analysis_no_overflow(self) -> None:
+        # 补丁审计: CA 同源上溢——total = n.sum() 为 inf 时坐标退化 [0, 0]。
+        from tieba_scholar.analytics.affinity import CompositionTable, correspondence_analysis
+        table = CompositionTable(
+            forums=["F1", "F2"], contexts=["X", "Y", "Z"],
+            counts=np.array([[1e308, 1e308, 0.0], [1e308, 0.0, 1e308]]),
+            valid_members=np.array([10, 10]),
+        )
+        emb = correspondence_analysis(table, dims=2)
+        flat = [v for coords in emb.coordinates.values() for v in coords]
+        self.assertTrue(all(math.isfinite(v) for v in flat))
+        self.assertTrue(any(abs(v) > 0 for v in flat))  # 非退化
+        self.assertAlmostEqual(sum(emb.explained[:1]), 0.0, delta=1.0)
 
 
 if __name__ == "__main__":

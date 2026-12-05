@@ -133,7 +133,12 @@ def temporal_activity_weight(timestamps: list[int], window_hours: float = 8.0) -
         return 1.0
     # 建议3: 上界 10 年——传入 1e308 这类极大有限值时 window_hours*3600 会
     # 上溢 inf，令所有时间戳落入同一桶并破坏权重语义。
-    window = max(1.0, min(float(window_hours), 87600.0)) * 3600.0
+    window_hours = float(window_hours)
+    if not math.isfinite(window_hours):
+        # NaN 经 max/min 实参顺序会穿透钳制（此前靠 max(1.0, nan) 实参顺序
+        # 隐式落到 1.0），现显式化：非有限值一律按最小窗口 1.0 处理。
+        window_hours = 1.0
+    window = max(1.0, min(window_hours, 87600.0)) * 3600.0
     buckets = Counter(int(ts // window) for ts in valid)
     return float(sum(1.0 + math.log2(count) for count in buckets.values() if count > 0))
 

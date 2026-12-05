@@ -18,6 +18,7 @@ from tieba_scholar.collector.activity_history import (
     ActivityPeriod,
     ForumActivityHistoryCollector,
 )
+from tieba_scholar.collector.cache import CollectionService, _lock_key
 from tieba_scholar.collector.forum_collector import ForumCollector
 from tieba_scholar.config import TiebaConfig
 from tieba_scholar.models import FollowForumRecord, ForumMemberSample
@@ -170,6 +171,40 @@ class TestBug03SampleFailuresNotSticky(unittest.TestCase):
         ds2 = _run(run())
         self.assertFalse(ds2.truncated)
         self.assertNotIn("抓取失败", ds2.note)
+
+
+class TestPatchAuditWindowNan(unittest.TestCase):
+    """补丁审计: NaN 穿透 activity_window_hours 钳制，需与 temporal 兜底一致。"""
+
+    def test_lock_key_nan_matches_one_hour(self) -> None:
+        args = ("X", [ActivityPeriod("p", 1, 2)])
+        a = _lock_key(CollectionService.activity_history, args, {"activity_window_hours": float("nan")})
+        b = _lock_key(CollectionService.activity_history, args, {"activity_window_hours": 1.0})
+        self.assertEqual(a, b)
+
+    def test_temporal_weight_nan_is_explicit_fallback(self) -> None:
+        from tieba_scholar.collector.activity_history import temporal_activity_weight
+        self.assertEqual(
+            temporal_activity_weight([1700000000, 1700003600], float("nan")),
+            temporal_activity_weight([1700000000, 1700003600], 1.0),
+        )
+
+
+class TestPatchAuditWindowNan(unittest.TestCase):
+    """补丁审计: NaN 穿透 activity_window_hours 钳制，需与 temporal 兜底一致。"""
+
+    def test_lock_key_nan_matches_one_hour(self) -> None:
+        args = ("X", [ActivityPeriod("p", 1, 2)])
+        a = _lock_key(CollectionService.activity_history, args, {"activity_window_hours": float("nan")})
+        b = _lock_key(CollectionService.activity_history, args, {"activity_window_hours": 1.0})
+        self.assertEqual(a, b)
+
+    def test_temporal_weight_nan_is_explicit_fallback(self) -> None:
+        from tieba_scholar.collector.activity_history import temporal_activity_weight
+        self.assertEqual(
+            temporal_activity_weight([1700000000, 1700003600], float("nan")),
+            temporal_activity_weight([1700000000, 1700003600], 1.0),
+        )
 
 
 class TestBug05ResumeKeepsFetchedFlag(unittest.TestCase):

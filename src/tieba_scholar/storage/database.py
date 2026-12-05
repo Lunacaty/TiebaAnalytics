@@ -966,10 +966,12 @@ class ScholarDatabase:
                 except ValueError:
                     continue
                 if isinstance(pobj, dict):
-                    pobj["user_key"] = key
-                    pobj["portrait"] = strong_portrait
-                    pobj["user_id"] = strong_uid
-                    pobj["user_name"] = strong_name
+                    # 补丁审计: 用户行可能缺某辅助字段，回填用兜底合并，不覆盖
+                    # 载荷里已有的更完整值；user_key 对 UserProfile 是冗余键
+                    # （profile_from_dict 会忽略未知字段），不再写入。
+                    pobj["portrait"] = strong_portrait or pobj.get("portrait") or ""
+                    pobj["user_id"] = strong_uid or int(pobj.get("user_id") or 0)
+                    pobj["user_name"] = strong_name or pobj.get("user_name") or ""
                 if isinstance(fobj, list):
                     for fitem in fobj:
                         if isinstance(fitem, dict):

@@ -22,6 +22,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import random
 import time
 from datetime import datetime, timezone
@@ -133,7 +134,11 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
         if name == "max_reply_pages" and value is not None:
             value = max(1, int(value))
         if name == "activity_window_hours" and value is not None:
-            value = min(max(float(value), 1.0), 87600.0)
+            value = float(value)
+            if not math.isfinite(value):
+                value = 1.0  # NaN 穿透 min/max 实参顺序，显式兜底
+            else:
+                value = min(max(value, 1.0), 87600.0)
         if name in ("identifier",) and value is not None:
             value = str(value)
         if name == "periods" and isinstance(value, (list, tuple)):
@@ -754,6 +759,10 @@ class CollectionService:
         # 单飞锁键、run_key 与覆盖区间登记一致，等价调用共享断点与缓存。
         max_users_per_period = 0 if max_users_per_period is None or int(max_users_per_period) <= 0 else int(max_users_per_period)
         activity_window_hours = float(activity_window_hours)
+        if not math.isfinite(activity_window_hours):
+            # NaN 经 max/min 实参顺序穿透钳制；与 temporal_activity_weight 的
+            # 非有限值兜底（有效窗口 1.0 小时）保持一致。
+            activity_window_hours = 1.0
         # BUG-06: 与采集层（collect_forum_activity_history 的 rn/comment_limit/
         # max_reply_pages 钳制和 temporal_activity_weight 的窗口上界）完全一致，
         # 保证 run_key、单飞锁与 coverage 登记的都是实际生效参数。

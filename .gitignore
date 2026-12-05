@@ -25,3 +25,8 @@ node_modules/
 磁盘报告_*/
 .rollback_*/
 chat/
+desktop/node_modules/
+desktop/release/
+desktop/dist/
+desktop/build/
+desktop/*.log

@@ -42,9 +42,12 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; desc: string }> = [
 export const App: React.FC = () => {
   const [themeId, setThemeId] = useState<ActiveThemeId>('jasmine');
   const [nav, setNav] = useState<NavKey>('overview');
+  // 桌面版（Electron）由主进程把 /api 代理到内嵌后端，因此 baseUrl 留空、
+  // 且默认关闭演示模式；Web 版保持原行为（演示模式、baseUrl 留空走同源代理）。
+  const isDesktop = import.meta.env.VITE_DESKTOP === '1';
   const [baseUrl, setBaseUrl] = useState('');
   const [token, setToken] = useState('');
-  const [demoMode, setDemoMode] = useState(true);
+  const [demoMode, setDemoMode] = useState(!isDesktop);
   const [showSettings, setShowSettings] = useState(false);
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);

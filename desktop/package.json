@@ -1,0 +1,54 @@
+{
+  "name": "tieba-analytics-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tieba Analytics 桌面客户端",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win --x64"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.tieba.analytics",
+    "productName": "Tieba Analytics",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../desktop/dist/tieba-analytics-backend.exe",
+        "to": "backend/tieba-analytics-backend.exe"
+      },
+      {
+        "from": "../src/tieba-analytics-frontend/frontend/dist",
+        "to": "frontend/dist"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}

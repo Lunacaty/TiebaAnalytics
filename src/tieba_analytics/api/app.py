@@ -25,6 +25,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .. import __version__
 from ..ai.profiler import AIProfiler
 from ..analytics.affinity import analyze_affinity
 from ..analytics.forum_stats import (
@@ -490,7 +491,7 @@ def create_app(
 
     app = FastAPI(
         title="Tieba Analytics API",
-        version="2.0.0",
+        version=__version__,
         lifespan=lifespan,
         description=(
             "Baidu Tieba community & user analytics built on lumina37/aiotieba。\n\n"
@@ -542,7 +543,7 @@ def create_app(
     def index() -> dict[str, Any]:
         return {
             "name": "Tieba Analytics API",
-            "version": "2.0.0",
+            "version": __version__,
             "docs": "/docs",
             "openapi": "/openapi.json",
             "auth": "bearer" if cfg.api_token else "none",
@@ -561,7 +562,7 @@ def create_app(
 
     @app.get("/health", tags=["meta"], summary="健康检查")
     def health() -> dict[str, str]:
-        return {"status": "ok", "version": "2.0.0"}
+        return {"status": "ok", "version": __version__}
 
     # ------------------------------------------------------------------ #
     # collect: forum

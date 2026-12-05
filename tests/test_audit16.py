@@ -845,5 +845,357 @@ class TestUserDatasetIdentityConsistency(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+# --------------------------------------------------------------------------- #
+# R16：上一轮（第十二轮）验收复审发现的 8 项残余/新引入缺陷
+# --------------------------------------------------------------------------- #
+class _BanClient:
+    """2 名成员，其中 1 名被上游封禁（永久错误）。"""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        return None
+
+    async def get_member_users(self, fname, pn=1, rn=30):
+        if pn > 1:
+            return SimpleNamespace(objs=[], page=SimpleNamespace(total_page=1), err=None)
+        objs = [
+            SimpleNamespace(portrait="tb.1.m0", user_name="m0", level=6),
+            SimpleNamespace(portrait="tb.1.m1", user_name="m1", level=6),
+        ]
+        return SimpleNamespace(objs=objs, page=SimpleNamespace(total_page=1), err=None)
+
+    async def get_homepage(self, id_, pn=1):
+        idx = int(str(id_).rsplit("m", 1)[-1])
+        return SimpleNamespace(user=SimpleNamespace(
+            user_id=idx + 1, portrait="tb.1.m" + str(idx), user_name="m" + str(idx),
+            gender="male", age=3.0, ip="x", sign="", post_num=1, thread_num=1,
+            fan_num=1, follow_num=1, forum_num=1, is_vip=False,
+        ), err=None)
+
+    async def get_follow_forums(self, id_, pn=1, rn=50):
+        idx = int(str(id_).rsplit("m", 1)[-1])
+        if idx == 1:
+            return SimpleNamespace(objs=[], has_more=False, err=RuntimeError("该用户已被封禁"))
+        return SimpleNamespace(
+            objs=[SimpleNamespace(fname="X", fid=1, level=5, exp=50)],
+            has_more=False,
+            err=None,
+        )
+
+
+class TestR16H01BannedMemberNotFailing(unittest.TestCase):
+    """R16-H01：封禁成员按「关注列表不可见」落盘，不再把整吧采集卡死。"""
+
+    def test_small_forum_with_banned_member_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "r16h01.db")
+
+            async def _run():
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                    client_factory=_BanClient,
+                ) as gw:
+                    return await CollectionService(db, gw).forum_composition(
+                        "bar", pages=1, max_members=10
+                    )
+
+            meta, samples = asyncio.run(_run())
+            self.assertEqual(len(samples), 2)
+            hidden = [s for s in samples if s.privacy_hidden]
+            self.assertEqual(len(hidden), 1)
+            self.assertEqual(hidden[0].followed_forums, [])
+            self.assertEqual(db.list_runs(include_done=True)[0]["status"], "done")
+
+
+class _ScanClient:
+    """一页主题；可模拟「采样阶段取�消」与「回复瞬态失败」。"""
+
+    def __init__(self, total_page: int = 1) -> None:
+        self.total_page = total_page
+        self.threads_calls = 0
+        self.abort_homepage = False
+        self.fail_reply = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        return None
+
+    async def get_threads(self, fname, pn=1, rn=30, sort=1):
+        self.threads_calls += 1
+        thread = SimpleNamespace(
+            tid=900 + pn, reply_num=1, last_time=_NOW - 3600, create_time=_NOW - 3600,
+            is_top=False,
+            user=SimpleNamespace(portrait="tb.1.op", user_id=1, user_name="op"),
+        )
+        return SimpleNamespace(
+            objs=[thread],
+            page=SimpleNamespace(total_page=self.total_page),
+            err=None,
+            has_more=self.total_page > pn,
+        )
+
+    async def get_posts(self, tid, pn=1, rn=30, sort=1, with_comments=False, comment_rn=1):
+        if self.fail_reply and with_comments:
+            raise RuntimeError("transient")
+        return SimpleNamespace(
+            objs=[SimpleNamespace(
+                floor=2,
+                create_time=_NOW - 3600,
+                user=SimpleNamespace(portrait="tb.1.p2", user_id=2, user_name="p2"),
+                comments=[],
+            )],
+            has_more=False,
+            err=None,
+            page=SimpleNamespace(total_page=1),
+        )
+
+    async def get_homepage(self, id_, pn=1):
+        if self.abort_homepage:
+            raise asyncio.CancelledError()
+        return SimpleNamespace(user=SimpleNamespace(
+            user_id=1, portrait="tb.1.op", user_name="op", gender="male", age=3.0,
+            ip="x", sign="", post_num=1, thread_num=1, fan_num=1, follow_num=1,
+            forum_num=1, is_vip=False,
+        ))
+
+    async def get_follow_forums(self, id_, pn=1, rn=50):
+        return SimpleNamespace(objs=[], has_more=False, err=None)
+
+
+class TestR16H02ScanExhaustedSkipsRescan(unittest.TestCase):
+    """R16-H02：自然扫完计划页后，续采不得再拉首页并清空断点。"""
+
+    def test_exhausted_scan_is_not_redone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "r16h02.db")
+            client = _ScanClient(total_page=1)
+
+            async def _first():
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                    client_factory=lambda: client,
+                ) as gw:
+                    client.abort_homepage = True
+                    try:
+                        await CollectionService(db, gw).activity_history(
+                            "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                        )
+                    except asyncio.CancelledError:
+                        pass
+                return CollectionService
+
+            asyncio.run(_first())
+            run_key = db.list_runs(include_done=True)[0]["run_key"]
+            cursor = json.loads(db.get_run(run_key)["cursor_json"])
+            self.assertEqual(cursor.get("last_page_done"), 1)
+            self.assertEqual(cursor.get("total_page"), 1)
+            self.assertFalse(cursor.get("stopped_by_time"))
+
+            client.abort_homepage = False
+            client.total_page = 10  # 新帖把目标窗口推出 max_pages
+            client.threads_calls = 0
+
+            async def _resume():
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                    client_factory=lambda: client,
+                ) as gw:
+                    return await CollectionService(db, gw).activity_history(
+                        "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                    )
+
+            dataset = asyncio.run(_resume())
+            self.assertEqual(client.threads_calls, 0)
+            self.assertGreaterEqual(len(dataset.events), 1)
+            self.assertGreaterEqual(dataset.cohorts[0].member_count, 1)
+
+
+class TestR16M01JunkIdentityNotCounted(unittest.TestCase):
+    """R16-M01：空白 portrait / 负 user_id 不得虚增 member_count。"""
+
+    def test_junk_members_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "r16m01.db")
+
+            class _JunkClient(_ScanClient):
+                async def get_threads(self, fname, pn=1, rn=30, sort=1):
+                    thread = SimpleNamespace(
+                        tid=901, reply_num=1, last_time=_NOW - 3600, create_time=_NOW - 3600,
+                        is_top=False,
+                        user=SimpleNamespace(portrait="tb.1.op", user_id=1, user_name="op"),
+                    )
+                    return SimpleNamespace(
+                        objs=[thread],
+                        page=SimpleNamespace(total_page=1),
+                        err=None,
+                        has_more=False,
+                    )
+
+                async def get_posts(self, tid, pn=1, rn=30, sort=1, with_comments=False, comment_rn=1):
+                    return SimpleNamespace(
+                        objs=[SimpleNamespace(
+                            floor=2,
+                            create_time=_NOW - 3600,
+                            user=SimpleNamespace(portrait="   ", user_id=-1, user_name="  "),
+                            comments=[],
+                        )],
+                        has_more=False,
+                        err=None,
+                        page=SimpleNamespace(total_page=1),
+                    )
+
+            async def _run():
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                    client_factory=_JunkClient,
+                ) as gw:
+                    return await CollectionService(db, gw).activity_history(
+                        "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                    )
+
+            dataset = asyncio.run(_run())
+            self.assertEqual(dataset.cohorts[0].member_count, 1)
+            self.assertFalse(dataset.truncated)
+
+
+class TestR16M02RetriedEventsPersisted(unittest.TestCase):
+    """R16-M02：补抓成功的回复必须立即落盘并清空游标。"""
+
+    def test_retry_flush_survives_sampling_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "r16m02.db")
+            client = _ScanClient(total_page=1)
+            client.fail_reply = True
+
+            async def _run() -> None:
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0, max_retries=1),
+                    client_factory=lambda: client,
+                ) as gw:
+                    svc = CollectionService(db, gw)
+                    await svc.activity_history(
+                        "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                    )
+                    run_key = db.list_runs(include_done=True)[0]["run_key"]
+                    before = db.get_activity_events("bar", _PERIODS[0].start_ts, _PERIODS[0].end_ts)
+                    client.fail_reply = False
+                    client.abort_homepage = True
+                    try:
+                        await svc.activity_history(
+                            "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                        )
+                    except asyncio.CancelledError:
+                        pass
+                    after = db.get_activity_events("bar", _PERIODS[0].start_ts, _PERIODS[0].end_ts)
+                    cursor = json.loads(db.get_run(run_key)["cursor_json"])
+                    return len(before), len(after), cursor
+
+            before_n, after_n, cursor = asyncio.run(_run())
+            self.assertEqual(after_n, before_n + 1)
+            self.assertEqual(cursor.get("failed_threads"), [])
+
+
+class TestR16M03LiteralTruncation(unittest.TestCase):
+    """R16-M03：在 true/false/null 字面量中途截断必须判为截断。"""
+
+    def test_truncated_literals_raise(self) -> None:
+        inner = chr(123) + chr(34) + "inner" + chr(34) + ": 1}"
+        for tail in ("tru", "fals", "nul"):
+            text = chr(123) + chr(34) + "outer" + chr(34) + ": " + inner + ", " + chr(34) + "flag" + chr(34) + ": " + tail
+            with self.assertRaises(ValueError, msg=tail):
+                _extract_json_block(text)
+
+
+class TestR16M04RelationNormalization(unittest.TestCase):
+    """R16-M04：关系边写入归一化值；仅 portrait 的行不得吞掉名称更新。"""
+
+    def test_portrait_only_name_update_and_no_dup(self) -> None:
+        tmp, db = _tmp_db()
+        try:
+            profile = UserProfile(portrait="tb.1.rel", user_name="rel")
+            db.save_user_dataset(UserDataset(profile=profile, followings=[UserRelationRecord(
+                user_key=profile.canonical_key, target_user_id=0,
+                target_portrait="tb.1.t1", target_name="OldT1", relation_type="following",
+            )]))
+            db.save_user_dataset(UserDataset(profile=profile, followings=[UserRelationRecord(
+                user_key=profile.canonical_key, target_user_id=0,
+                target_portrait="tb.1.t1", target_name="NewT1", relation_type="following",
+            )]))
+            rows = db.run_readonly_query("SELECT target_name FROM user_relations")
+            self.assertEqual([r["target_name"] for r in rows], ["NewT1"])
+
+            db.save_user_dataset(UserDataset(profile=profile, followings=[UserRelationRecord(
+                user_key=profile.canonical_key, target_user_id=300,
+                target_portrait="   ", target_name="T300", relation_type="following",
+            )]))
+            db.save_user_dataset(UserDataset(profile=profile, followings=[UserRelationRecord(
+                user_key=profile.canonical_key, target_user_id=300,
+                target_portrait="tb.1.t300", target_name="T300", relation_type="following",
+            )]))
+            rows = db.run_readonly_query(
+                "SELECT target_portrait FROM user_relations WHERE target_user_id = 300"
+            )
+            self.assertEqual([r["target_portrait"] for r in rows], ["tb.1.t300"])
+        finally:
+            tmp.cleanup()
+
+
+class TestR16M05AcloseOrder(unittest.TestCase):
+    """R16-M05：aclose 必须先排空在途任务，再关闭 gateway。"""
+
+    def test_drain_runs_before_gateway_exit(self) -> None:
+        from tests.mock_aiotieba import MockAioTiebaClient
+        from tieba_scholar.api.app import _CollectionRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                tieba=TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0),
+                llm=LLMConfig(provider="offline"),
+                db_path=Path(tmp) / "r16m05.db",
+                output_dir=Path(tmp),
+            )
+            runtime = _CollectionRuntime(
+                cfg, ScholarDatabase(cfg.db_path), client_factory=MockAioTiebaClient
+            )
+            order: list[str] = []
+
+            async def _run():
+                await runtime.start()
+
+                async def fake_drain(loop):
+                    order.append("drain")
+
+                async def fake_exit(*args):
+                    order.append("gateway")
+
+                runtime._drain_pending = fake_drain  # type: ignore[assignment]
+                runtime.gateway = SimpleNamespace(__aexit__=fake_exit)  # type: ignore[assignment]
+                await asyncio.wait_for(runtime.aclose(), timeout=10)
+
+            asyncio.run(_run())
+            self.assertEqual(order, ["drain", "gateway"])
+
+
+class TestR16L01NegativeUserId(unittest.TestCase):
+    """R16-L01：负 user_id 归一为 0，弱键反查不得被绕过。"""
+
+    def test_negative_uid_merges_to_existing_row(self) -> None:
+        tmp, db = _tmp_db()
+        try:
+            db.upsert_user(UserProfile(user_id=200, portrait="", user_name="bob200"))
+            key = db.save_user_dataset(
+                UserDataset(profile=UserProfile(user_id=-1, portrait="", user_name="bob200"))
+            )
+            self.assertEqual(key, "uid:200")
+            rows = db.run_readonly_query("SELECT user_key, user_id FROM users")
+            self.assertEqual(len(rows), 1)
+            self.assertGreaterEqual(rows[0]["user_id"], 0)
+        finally:
+            tmp.cleanup()
+
 if __name__ == "__main__":
     unittest.main()

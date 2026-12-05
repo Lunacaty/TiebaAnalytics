@@ -279,6 +279,9 @@ class _CollectionRuntime:
             return
         try:
             if thread is not None and thread.is_alive():
+                # R16-M05: 先取消并排空在途任务，再拆掉底层 HTTP 客户端——
+                # 否则在途采集会先撞上「连接已关闭」，而不是干净地取消。
+                await self._drain_pending(loop)
                 if gateway is not None:
                     try:
                         await self._await_future(
@@ -293,10 +296,8 @@ class _CollectionRuntime:
             # 也必须停循环、等线程退出并关闭循环，否则永久泄漏后台线程。
             try:
                 if thread is not None and thread.is_alive():
-                    # M-09: 停循环前先取消并排空挂起任务——否则在途
-                    # runtime.call(...) 返回的 Future 永远不会完成，调用方
-                    # await 永久挂起，并留下 "Event loop is closed" 噪声。
-                    await self._drain_pending(loop)
+                    # M-09: 排空已在上面完成（R16-M05 调整了顺序）；这里只需要
+                    # 停循环、等线程退出并关闭循环，避免调用方永久挂起。
                     loop.call_soon_threadsafe(loop.stop)
                     # Join off the event loop so a slow close never blocks /health.
                     await asyncio.to_thread(thread.join, 5.0)

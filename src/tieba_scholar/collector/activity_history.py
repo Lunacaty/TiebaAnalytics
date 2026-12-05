@@ -136,6 +136,14 @@ def temporal_activity_weight(timestamps: list[int], window_hours: float = 8.0) -
     return float(sum(1.0 + math.log2(count) for count in buckets.values() if count > 0))
 
 
+def _as_int(value: Any) -> int:
+    """Best-effort int conversion for untrusted upstream fields."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _dedupe_events(
     events: list[dict[str, Any]], resolve: Callable[[str], str]
 ) -> list[dict[str, Any]]:
@@ -210,12 +218,14 @@ class ForumActivityHistoryCollector:
     @staticmethod
     def _entry_key(entry: dict[str, Any]) -> str:
         """Canonical key consistent with ``UserProfile.canonical_key``."""
-        portrait = str(entry.get("portrait", "") or "")
-        uid = int(entry.get("user_id", 0) or 0)
-        name = str(entry.get("user_name", "") or "")
+        # R16-M01: 与 UserProfile.has_identity 对齐——空白 portrait/user_name
+        # 不是身份，非正 user_id 也不构成 uid: 键。
+        portrait = str(entry.get("portrait", "") or "").strip()
+        uid = _as_int(entry.get("user_id", 0))
+        name = str(entry.get("user_name", "") or "").strip()
         if portrait:
             return portrait
-        if uid:
+        if uid > 0:
             return f"uid:{uid}"
         if name:
             return f"un:{name}"
@@ -224,13 +234,13 @@ class ForumActivityHistoryCollector:
     @staticmethod
     def _identity_keys(entry: dict[str, Any]) -> list[str]:
         keys: list[str] = []
-        portrait = str(entry.get("portrait") or "")
+        portrait = str(entry.get("portrait") or "").strip()
         if portrait:
             keys.append(portrait)
-        uid = int(entry.get("user_id", 0) or 0)
-        if uid:
+        uid = _as_int(entry.get("user_id", 0))
+        if uid > 0:
             keys.append(f"uid:{uid}")
-        name = str(entry.get("user_name") or "")
+        name = str(entry.get("user_name") or "").strip()
         if name:
             keys.append(f"un:{name}")
         return keys
@@ -317,10 +327,13 @@ class ForumActivityHistoryCollector:
     ) -> None:
         if user is None:
             return
+        # R16-M01: 上游脏字段不得进入身份表——空白 portrait 与非正整数
+        # user_id 会虚增 member_count，并在 _build 处抛 ValueError 造成
+        # sampled < member_count 与永久缓存穿透。
         entry = {
-            "portrait": str(getattr(user, "portrait", "") or ""),
-            "user_id": int(getattr(user, "user_id", 0) or 0),
-            "user_name": str(getattr(user, "user_name", "") or ""),
+            "portrait": str(getattr(user, "portrait", "") or "").strip(),
+            "user_id": max(0, _as_int(getattr(user, "user_id", 0))),
+            "user_name": str(getattr(user, "user_name", "") or "").strip(),
         }
         canonical, old_roots = self._merge_identity(entry)
         if not canonical:
@@ -620,7 +633,18 @@ class ForumActivityHistoryCollector:
         # max_pages，_locate_start_page 返回 None 后整个 dataset 被清空，
         # cache 层随之 finish_run 把已采进度永久抹掉。
         cursor = resume_cursor or {}
-        skip_scan = bool(cursor.get("stopped_by_time")) or bool(cursor.get("scan_truncated"))
+        # R16-H02: 自然扫完全部计划页（last_page_done 达到 min(total_page, max_pages)）
+        # 同样意味着扫描阶段已完成。只判 stopped_by_time/scan_truncated 会漏掉这
+        # 一条：小吧扫完 1 页后若在采样阶段中断，续采仍会重拉首页并重新定位，
+        # 一旦新帖把窗口推出 max_pages，断点被整体清空。
+        last_page_done = _as_int(cursor.get("last_page_done", 0))
+        prev_total_page = _as_int(cursor.get("total_page", 0))
+        scan_exhausted = prev_total_page > 0 and last_page_done >= min(prev_total_page, max_pages)
+        skip_scan = (
+            bool(cursor.get("stopped_by_time"))
+            or bool(cursor.get("scan_truncated"))
+            or scan_exhausted
+        )
         if skip_scan:
             total_page = int(cursor.get("total_page", 1) or 1)
             start_page = int(cursor.get("start_page", 1) or 1)
@@ -828,6 +852,7 @@ class ForumActivityHistoryCollector:
 
         # H-03: 补抓上一轮失败的帖子回复。页级断点无法回到已扫描的页重扫，
         # 因此单独重试这些帖子；成功后从集合中移除，失败数按剩余条目重算。
+        retry_events_start = len(events)
         if retry_tids:
             for tid_retry in retry_tids:
                 item = failed_threads.get(tid_retry)
@@ -856,6 +881,13 @@ class ForumActivityHistoryCollector:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("retry thread %s replies failed: %s", tid_retry, exc)
             reply_failures = len(failed_threads)
+            # R16-M02: 补抓到的回复必须立即随游标落盘。此前只改内存：若随后的
+            # 用户采样阶段被取消，补抓结果全部丢失，下次续采还要再抓一遍。
+            if on_page is not None and len(events) > retry_events_start:
+                on_page(
+                    events[retry_events_start:],
+                    _page_cursor(max(pn - 1, last_page_done)),
+                )
         # M-01: 预算恰好用满（done_threads == max_threads）不算截断——循环内
         # 只有在准备处理第 max_threads+1 个线程时才置位 truncated 并随游标
         # 持久化，这里的旧置位会把“刚好完整扫完”误标为不完整。

@@ -890,8 +890,15 @@ class ScholarDatabase:
         # 的列值不会，"   " 会作为脏 portrait 落库并绕过下面的强键反查。
         stripped_portrait = (p.portrait or "").strip()
         stripped_name = (p.user_name or "").strip()
-        if stripped_portrait != (p.portrait or "") or stripped_name != (p.user_name or ""):
-            p = replace(p, portrait=stripped_portrait, user_name=stripped_name)
+        # R16-L01: 非正 user_id 归一为 0，否则会写出 uid:-5 并在弱键反查时
+        # 被 not p.user_id 判为「有 id」而跳过合并。
+        norm_uid = int(p.user_id) if int(p.user_id or 0) > 0 else 0
+        if (
+            stripped_portrait != (p.portrait or "")
+            or stripped_name != (p.user_name or "")
+            or norm_uid != (p.user_id or 0)
+        ):
+            p = replace(p, portrait=stripped_portrait, user_name=stripped_name, user_id=norm_uid)
         if not p.portrait:
             row = conn.execute(
                 "SELECT * FROM users WHERE portrait != '' AND ("
@@ -899,7 +906,7 @@ class ScholarDatabase:
                 "ORDER BY fetched_at DESC LIMIT 1",
                 (p.user_id, p.user_id, p.user_name, p.user_name),
             ).fetchone()
-            if row is None and not p.user_id and p.user_name:
+            if row is None and p.user_id <= 0 and p.user_name:
                 # 弱键对弱键：库中已有 uid:<id> 行且 user_name 相同（先以
                 # uid:200 入库、后仅带 user_name 再来），否则会分裂出 un:<name>。
                 row = conn.execute(
@@ -1268,9 +1275,11 @@ class ScholarDatabase:
                         (ukey, rel.relation_type, rel_uid, rel_portrait),
                     )
                 else:
+                    # R16-M04: 只有「含正 user_id」的行才算强形态。否则库中
+                    # 仅 portrait 的行会被误判为已存在，静默丢弃名称更新。
                     strong = conn.execute(
                         "SELECT 1 FROM user_relations WHERE user_key = ? AND relation_type = ? "
-                        "AND target_portrait != '' AND ("
+                        "AND target_portrait != '' AND target_user_id > 0 AND ("
                         "(? > 0 AND target_user_id = ?) OR (? != '' AND target_portrait = ?)) LIMIT 1",
                         (ukey, rel.relation_type, rel_uid, rel_uid, rel_portrait, rel_portrait),
                     ).fetchone()
@@ -1284,8 +1293,11 @@ class ScholarDatabase:
                     """,
                     (
                         ukey,
-                        rel.target_user_id,
-                        rel.target_portrait,
+                        # R16-M04: 必须写归一化后的值——落库 '   ' 这种脏 portrait
+                        # 会让后续强形态的 DELETE ... target_portrait = '' 命不中，
+                        # 关系边永久重复。
+                        max(0, rel_uid),
+                        rel_portrait,
                         rel.target_name,
                         rel.relation_type,
                     ),

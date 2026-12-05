@@ -14,7 +14,7 @@ from ..models import (
     UserProfile,
 )
 from .concurrency import fetch_pages, run_bounded
-from .gateway import TiebaGateway
+from .gateway import TiebaGateway, _PermanentUpstreamError
 from .user_collector import UserCollector, _extract_profile
 from ..config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_PAGES, MAX_MEMBER_SAMPLES
 
@@ -233,10 +233,21 @@ class ForumCollector:
                 )
             except asyncio.CancelledError:
                 raise
+            except _PermanentUpstreamError as exc:
+                # R16-H01: 单用户永久错误（封禁/注销/无权查看）不可重试。若返回
+                # None 会计入失败数——小吧或续采尾部只剩这类成员时失败率必然
+                # >= 阈值，采集永久卡死在 running。按「关注列表不可见」正常落盘。
+                logger.debug("permanent follow error for %s: %s", id_arg, exc)
+                prof.follow_forums_fetched = True
+                prof.follow_forums_hidden = True
+                return ForumMemberSample(
+                    profile=prof,
+                    target_forum_level=target_level,
+                    followed_forums=[],
+                    privacy_hidden=True,
+                )
             except Exception as exc:  # noqa: BLE001
-                # H-05: 单个成员被封禁/注销/无权查看是用户级不可恢复错误。
-                # run_bounded 会穿透 _PermanentUpstreamError 中止整批，进而让
-                # 整吧采集失败并作废断点；这里按单成员失败隔离计数。
+                # 瞬态错误返回 None：计入失败数并要求续采重试该成员。
                 logger.debug("follow fetch failed for %s: %s", id_arg, exc)
                 return None
             prof.follow_forums_fetched = True

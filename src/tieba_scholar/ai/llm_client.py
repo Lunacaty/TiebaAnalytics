@@ -62,6 +62,18 @@ _FENCE_LINE = re.compile(r"(?m)^[ \t]*```[ \t]*(?:json)?[ \t]*\r?$", re.IGNORECA
 #: 因此不会被误判为闭合。
 _FENCE_CLOSE_AFTER = re.compile("[ \t]*\r?\n[ \t]*```[ \t]*(?:\r?\n|$)")
 
+#: JSON 的三个字面量；被 max_tokens 截断时会留下它们的前缀（"tru" / "nul"）。
+_JSON_LITERALS = ("true", "false", "null")
+
+
+def _tail_is_truncated(tail: str) -> bool:
+    """True when what follows the decode error is a cut-off literal/empty tail."""
+    text = tail.strip()
+    if not text:
+        return True
+    return any(literal.startswith(text) for literal in _JSON_LITERALS)
+
+
 def _strip_outer_fence(text: str) -> str:
     """Remove one enclosing ``` / ```json fence, keeping the body intact."""
     lines = text.splitlines()
@@ -219,7 +231,14 @@ def _parse_json_candidate(chunk: str, *, strict: bool = False) -> dict[str, Any]
             # M-06: 顶层对象在起始处即解码失败、且错误可判定为「文本被截断」
             # （错误点在末尾，或落在未闭合字符串里），向内推进只会捞到未闭合
             # 外层对象里的内层子对象冒充顶层答案——直接判定截断，不向内扫描。
-            truncated_tail = exc.pos >= len(chunk) - 1 or "Unterminated string" in exc.msg
+            # R16-M03: 顶层在 true/false/null 字面量中途被截断时，exc.pos 指向
+            # 字面量首字符（距末尾 2~4 字符）、msg 为 "Expecting value"，只靠
+            # 末尾位置与未闭合字符串判不出来；再比对残留尾巴是否为字面量前缀。
+            truncated_tail = (
+                exc.pos >= len(chunk) - 1
+                or "Unterminated string" in exc.msg
+                or _tail_is_truncated(chunk[exc.pos:])
+            )
             if index == first_index and truncated_tail:
                 return None
             index = chunk.find("{", index + 1)

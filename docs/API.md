@@ -1,4 +1,4 @@
-# TiebaScholar REST API
+# Tieba Analytics REST API
 
 服务启动后：
 
@@ -10,12 +10,12 @@
 > 本项目**不提供内置网页控制台**。所有能力都是 JSON 接口，用 `/docs` 交互或任意 HTTP 客户端调用。
 
 ```bash
-tieba-scholar serve --host 127.0.0.1 --port 8000
+tieba-analytics serve --host 127.0.0.1 --port 8000
 ```
 
 ## 鉴权
 
-设置环境变量 `TIEBA_SCHOLAR_API_TOKEN` 后，除 `/`、`/health`、`/docs`、`/openapi.json`、`/redoc` 外的所有接口都需要：
+设置环境变量 `TIEBA_ANALYTICS_API_TOKEN` 后，除 `/`、`/health`、`/docs`、`/openapi.json`、`/redoc` 外的所有接口都需要：
 
 ```http
 Authorization: Bearer <token>
@@ -23,7 +23,7 @@ Authorization: Bearer <token>
 
 未设置该变量则不鉴权。方案名大小写不敏感（RFC 7235）。
 
-> **安全**：未设置 `TIEBA_SCHOLAR_API_TOKEN` 却绑定非回环地址时，`tieba-scholar serve` 会打印醒目警告——此时所有接口（含 `DELETE /api/v1/maintenance/*` 与只读 SQL）对网络内任何客户端开放。生产部署请务必设置 Token 并只绑定回环地址或置于反向代理之后。
+> **安全**：未设置 `TIEBA_ANALYTICS_API_TOKEN` 却绑定非回环地址时，`tieba-analytics serve` 会打印醒目警告——此时所有接口（含 `DELETE /api/v1/maintenance/*` 与只读 SQL）对网络内任何客户端开放。生产部署请务必设置 Token 并只绑定回环地址或置于反向代理之后。
 
 ## 能力与 CLI 对应关系
 
@@ -113,8 +113,8 @@ Authorization: Bearer <token>
 
 ```json
 {
-  "center_forum": "bangdream",
-  "forums": ["mygo", "丰川祥子", "千早爱音"],
+  "center_forum": "显卡",
+  "forums": ["图拉丁", "装机", "笔记本"],
   "discover": 0,
   "match": "",
   "pages": 3,
@@ -125,7 +125,7 @@ Authorization: Bearer <token>
   "embedding_method": "ca",
   "cluster_threshold": 0.25,
   "manual_center": "",
-  "axes": ["mygo", "丰川祥子"],
+  "axes": ["图拉丁", "装机"],
   "dims": 0,
   "min_share": 0.02,
   "min_count": 0,
@@ -147,7 +147,7 @@ Authorization: Bearer <token>
 
 ```json
 {
-  "forum_name": "bangdream",
+  "forum_name": "显卡",
   "cohorts": 8,
   "sample_per_cohort": 0,
   "max_pages": 500,
@@ -164,7 +164,7 @@ Authorization: Bearer <token>
 
 ```json
 {
-  "forum_name": "bangdream",
+  "forum_name": "显卡",
   "start": "2023-01-01",
   "end": "2024-06-30",
   "segments": 6,

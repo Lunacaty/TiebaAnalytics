@@ -1,0 +1,246 @@
+export type ActiveThemeId =
+  | 'jasmine' | 'hydrangea' | 'ink-wash' | 'snow-night'
+  | 'sketch' | 'collage' | 'parchment' | 'ukiyo-e'
+  | 'cosmos' | 'cyberpunk' | 'vaporwave' | 'modern-tech'
+  | 'adventure' | 'anime-fantasy' | 'chibi' | 'pixel-art' | 'egyptian' | 'winxp';
+
+export interface TextGradientPair {
+  start: string;
+  end: string;
+}
+
+export interface ThemeSpec {
+  id: ActiveThemeId;
+  name: string;
+  enName: string;
+  category: string;
+  mode: 'light' | 'dark';
+  tagline: string;
+  previewSwatches: [string, string, string];
+  textGradients: {
+    primary: TextGradientPair;
+    secondary: TextGradientPair;
+    accent: TextGradientPair;
+    muted: TextGradientPair;
+  };
+  chartPalette: string[];
+}
+
+export const ACTIVE_THEMES: ThemeSpec[] = [
+  {
+    id: 'jasmine', name: '白绿茉莉', enName: 'White-Green Jasmine', category: '花卉自然', mode: 'light',
+    tagline: '温润宣白与清雅翠玉，满幅藤蔓花枝、远景叶影与微风花瓣',
+    previewSwatches: ['#f3f8f1', '#237a57', '#183729'],
+    textGradients: {
+      primary: { start: '#3e8a66', end: '#1d4d37' },
+      secondary: { start: '#548f74', end: '#31614c' },
+      accent: { start: '#3ea87c', end: '#1a7550' },
+      muted: { start: '#699c85', end: '#46705d' },
+    },
+    chartPalette: ['#237a57', '#3ea075', '#61b58e', '#1e5b47', '#80a85b', '#4d8c7a'],
+  },
+  {
+    id: 'hydrangea', name: '蓝白绣球', enName: 'Blue-White Hydrangea', category: '花卉自然', mode: 'light',
+    tagline: '梅雨晴空下的满屏绣球花丛、细雨斜丝与涟漪露珠光晕',
+    previewSwatches: ['#eef5fc', '#2b6cb0', '#153459'],
+    textGradients: {
+      primary: { start: '#336eb8', end: '#173a66' },
+      secondary: { start: '#4e82bd', end: '#2d5685' },
+      accent: { start: '#4b8ad4', end: '#215da3' },
+      muted: { start: '#628db8', end: '#40668c' },
+    },
+    chartPalette: ['#2b6cb0', '#4d8ed6', '#6fa8e6', '#3d5ea8', '#5b7bc4', '#2c84a8'],
+  },
+  {
+    id: 'ink-wash', name: '水墨国风', enName: 'Chinese Ink Wash', category: '东方雅韵', mode: 'light',
+    tagline: '留白宣纸、远山层峦、松枝飞鸟与朱砂印记，淡墨徐徐晕入焦墨',
+    previewSwatches: ['#f4efe6', '#9e3328', '#1f1c19'],
+    textGradients: {
+      primary: { start: '#756a60', end: '#38322c' },
+      secondary: { start: '#85796e', end: '#4d453e' },
+      accent: { start: '#c95547', end: '#94291d' },
+      muted: { start: '#918579', end: '#5e554c' },
+    },
+    chartPalette: ['#2f2b27', '#9e3328', '#57685b', '#7a6953', '#495866', '#8a5042'],
+  },
+  {
+    id: 'snow-night', name: '蓝黑雪夜', enName: 'Midnight Snow Night', category: '夜色星海', mode: 'dark',
+    tagline: '深靛霜夜、月晕极光、雪松林脊与三层视差飘雪',
+    previewSwatches: ['#081121', '#5ea8eb', '#dcebfa'],
+    textGradients: {
+      primary: { start: '#cfe4fa', end: '#82b4e8' },
+      secondary: { start: '#b5d3f2', end: '#6e9fd1' },
+      accent: { start: '#a6d4ff', end: '#529ce6' },
+      muted: { start: '#9cb9d9', end: '#5f82a8' },
+    },
+    chartPalette: ['#5ea8eb', '#88c5f7', '#4b82c7', '#78d1db', '#99a8eb', '#5cc2d6'],
+  },
+  {
+    id: 'sketch', name: '简笔画', enName: 'Hand-Drawn Sketch', category: '纸艺手绘', mode: 'light',
+    tagline: '点阵速写本上的铅笔涂鸦、手绘太阳、纸飞机航迹与小山丘',
+    previewSwatches: ['#fbf9f2', '#3565a8', '#222630'],
+    textGradients: {
+      primary: { start: '#55678a', end: '#29354d' },
+      secondary: { start: '#6b7c9c', end: '#3f4d69' },
+      accent: { start: '#4f83cc', end: '#245394' },
+      muted: { start: '#7d8ba6', end: '#525f78' },
+    },
+    chartPalette: ['#3565a8', '#d46a4c', '#3c8c6c', '#c99332', '#6d5ba6', '#4a8ea8'],
+  },
+  {
+    id: 'collage', name: '红白拼贴', enName: 'Red-White Collage', category: '纸艺手绘', mode: 'light',
+    tagline: '杂志先锋拼贴美学，撕纸赤红切块、网点波普与邮戳胶带层次',
+    previewSwatches: ['#faf5f3', '#c92a2a', '#260d0d'],
+    textGradients: {
+      primary: { start: '#9e3838', end: '#521818' },
+      secondary: { start: '#a85252', end: '#612a2a' },
+      accent: { start: '#e34b4b', end: '#a81c1c' },
+      muted: { start: '#b06868', end: '#6e3b3b' },
+    },
+    chartPalette: ['#c92a2a', '#242021', '#e05a47', '#6e2124', '#8f3838', '#4a3d3f'],
+  },
+  {
+    id: 'parchment', name: '羊皮纸', enName: 'Antique Parchment', category: '纸艺手绘', mode: 'light',
+    tagline: '古典航海手稿羊皮卷、旋转罗盘星盘、经纬刻度与火漆鹅毛笔',
+    previewSwatches: ['#f2e7d0', '#9c4128', '#2e1f12'],
+    textGradients: {
+      primary: { start: '#94683d', end: '#4f351c' },
+      secondary: { start: '#a37950', end: '#614529' },
+      accent: { start: '#bf5e3f', end: '#82321a' },
+      muted: { start: '#ad8863', end: '#6e5236' },
+    },
+    chartPalette: ['#8f3a24', '#4e6345', '#3c5875', '#a6742b', '#6b4731', '#7d4454'],
+  },
+  {
+    id: 'ukiyo-e', name: '日式浮世绘', enName: 'Japanese Ukiyo-e', category: '东方雅韵', mode: 'light',
+    tagline: '和纸版画肌理、普鲁士蓝翻涌浪涛、远眺富士雪顶与绯红霞云',
+    previewSwatches: ['#f3ead5', '#224c78', '#152538'],
+    textGradients: {
+      primary: { start: '#3c6799', end: '#1b3657' },
+      secondary: { start: '#537ba6', end: '#2f5073' },
+      accent: { start: '#d4573f', end: '#992d1a' },
+      muted: { start: '#6888ab', end: '#435e7a' },
+    },
+    chartPalette: ['#224c78', '#c4452f', '#3d728a', '#b88b3b', '#4d6b56', '#75485e'],
+  },
+  {
+    id: 'cosmos', name: '群星太空', enName: 'Deep Cosmos', category: '夜色星海', mode: 'dark',
+    tagline: '深空螺旋星云、环状行星轨道、星座连线与漫天微光星尘',
+    previewSwatches: ['#070a18', '#7d78f2', '#dfe6ff'],
+    textGradients: {
+      primary: { start: '#d2dbff', end: '#8b9be8' },
+      secondary: { start: '#b6c2f5', end: '#7384cf' },
+      accent: { start: '#c4c0ff', end: '#7772eb' },
+      muted: { start: '#9ca9db', end: '#6371a8' },
+    },
+    chartPalette: ['#7d78f2', '#52c4e0', '#b578f2', '#5b8ef2', '#e882b8', '#60d6b2'],
+  },
+  {
+    id: 'cyberpunk', name: '赛博朋克', enName: 'Cyberpunk', category: '未来霓虹', mode: 'dark',
+    tagline: '霓虹雨夜巨型都市剪影、透视激光网格、全息雷达与赛博切角',
+    previewSwatches: ['#0b0714', '#e83895', '#ccf5ff'],
+    textGradients: {
+      primary: { start: '#bdf0fc', end: '#63c7e0' },
+      secondary: { start: '#9fdced', end: '#52adc7' },
+      accent: { start: '#ffa8d6', end: '#e34b9c' },
+      muted: { start: '#91bdd1', end: '#55859c' },
+    },
+    chartPalette: ['#e83895', '#34d1eb', '#9f52f5', '#f5c238', '#36e3a8', '#ff6969'],
+  },
+  {
+    id: 'vaporwave', name: '蒸汽波', enName: 'Vaporwave', category: '未来霓虹', mode: 'light',
+    tagline: '复古条纹落日、粉紫透视网格、棕榈剪影与梦幻霓虹棱柱',
+    previewSwatches: ['#f6ecfc', '#b83280', '#2b1647'],
+    textGradients: {
+      primary: { start: '#6e46a6', end: '#381f5c' },
+      secondary: { start: '#825bb5', end: '#4e3178' },
+      accent: { start: '#d94e9a', end: '#992165' },
+      muted: { start: '#8f70ba', end: '#5d4282' },
+    },
+    chartPalette: ['#b83280', '#2b8db8', '#7d46c4', '#d96b6b', '#38a39c', '#c97b32'],
+  },
+  {
+    id: 'modern-tech', name: '现代科技', enName: 'Modern Tech', category: '未来霓虹', mode: 'light',
+    tagline: '极简建筑蓝图网格、脉冲光纤回路与同心精密雷达环',
+    previewSwatches: ['#f1f5fa', '#1e66d0', '#142236'],
+    textGradients: {
+      primary: { start: '#3d6496', end: '#1b3557' },
+      secondary: { start: '#5579a6', end: '#304d73' },
+      accent: { start: '#3b85eb', end: '#1554b0' },
+      muted: { start: '#6888b0', end: '#435d7d' },
+    },
+    chartPalette: ['#1e66d0', '#0ea5a4', '#4f46e5', '#0284c7', '#6366f1', '#2563eb'],
+  },
+  {
+    id: 'adventure', name: '冒险卡通', enName: 'Adventure Cartoon', category: '幻想趣味', mode: 'light',
+    tagline: '手绘热气球、奇遇藏宝路线、卡通云朵与翠绿远丘',
+    previewSwatches: ['#fdf6e3', '#c95e20', '#2b1c0e'],
+    textGradients: {
+      primary: { start: '#966335', end: '#4f3116' },
+      secondary: { start: '#a67649', end: '#614123' },
+      accent: { start: '#e3793b', end: '#a84713' },
+      muted: { start: '#b0865d', end: '#6e5033' },
+    },
+    chartPalette: ['#c95e20', '#238a7a', '#2e6eb5', '#c99320', '#96478c', '#4b8f3c'],
+  },
+  {
+    id: 'anime-fantasy', name: '奇幻二次元', enName: 'Anime Fantasy', category: '幻想趣味', mode: 'light',
+    tagline: '浮空晶岛、旋转星辉魔法阵、流光丝带与魔力星芒',
+    previewSwatches: ['#f2effc', '#6e3cc9', '#231747'],
+    textGradients: {
+      primary: { start: '#6148a6', end: '#31215e' },
+      secondary: { start: '#765eb8', end: '#463578' },
+      accent: { start: '#8c5ee0', end: '#572ca6' },
+      muted: { start: '#8774bd', end: '#574785' },
+    },
+    chartPalette: ['#6e3cc9', '#2e8bc0', '#c74c8c', '#4d65d6', '#339e8e', '#b56e35'],
+  },
+  {
+    id: 'chibi', name: '萌系Q版', enName: 'Cute Chibi', category: '幻想趣味', mode: 'light',
+    tagline: '草莓奶霜云朵、软萌彩虹桥、闪耀小星与漂浮小心心',
+    previewSwatches: ['#fff5f8', '#d44874', '#3d1c27'],
+    textGradients: {
+      primary: { start: '#9c4664', end: '#542133' },
+      secondary: { start: '#ad5c78', end: '#693446' },
+      accent: { start: '#e86b93', end: '#b02e58' },
+      muted: { start: '#b8738b', end: '#754656' },
+    },
+    chartPalette: ['#d44874', '#e08b4c', '#5da6c9', '#9b6bc9', '#5eb58c', '#d96c8e'],
+  },
+  {
+    id: 'pixel-art', name: '像素艺术', enName: '8-Bit Pixel Art', category: '复古经典', mode: 'light',
+    tagline: '8-Bit 像素云朵、阶梯草坪、迷你像素城堡与硬朗方角阴影',
+    previewSwatches: ['#f2f4e8', '#237d4c', '#1a242b'],
+    textGradients: {
+      primary: { start: '#4d7082', end: '#243a45' },
+      secondary: { start: '#628496', end: '#38515e' },
+      accent: { start: '#389e66', end: '#17663b' },
+      muted: { start: '#7593a3', end: '#4b6370' },
+    },
+    chartPalette: ['#237d4c', '#c94338', '#2d6cb5', '#c78c20', '#7c48a6', '#2c8c8c'],
+  },
+  {
+    id: 'egyptian', name: '埃及壁画', enName: 'Egyptian Mural', category: '复古经典', mode: 'light',
+    tagline: '砂岩壁画肌理、太阳翼盘、大漠金字塔、尼罗河波纹与荷鲁斯之眼',
+    previewSwatches: ['#f4e6c8', '#1d5680', '#2e1d0d'],
+    textGradients: {
+      primary: { start: '#996833', end: '#523516' },
+      secondary: { start: '#a87a48', end: '#634424' },
+      accent: { start: '#3376a8', end: '#15466b' },
+      muted: { start: '#b38a5e', end: '#705334' },
+    },
+    chartPalette: ['#1d5680', '#b56e22', '#9c3c28', '#3c7056', '#8a5d29', '#574270'],
+  },
+  {
+    id: 'winxp', name: 'WinXP', enName: 'WinXP Luna', category: '复古经典', mode: 'light',
+    tagline: '经典蓝天白云与翠绿 Bliss 山丘，Luna 湛蓝顶栏与立体微浮雕',
+    previewSwatches: ['#e8f0fa', '#1e60c4', '#102545'],
+    textGradients: {
+      primary: { start: '#2d62b8', end: '#133369' },
+      secondary: { start: '#497ac4', end: '#264d87' },
+      accent: { start: '#387fe6', end: '#1550a8' },
+      muted: { start: '#5e88c2', end: '#395c8f' },
+    },
+    chartPalette: ['#1e60c4', '#3c9638', '#d46b24', '#7a4db8', '#248ea6', '#c43b3b'],
+  },
+];

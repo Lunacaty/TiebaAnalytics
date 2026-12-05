@@ -9,17 +9,17 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from tieba_scholar.analytics.affinity import analyze_affinity
-from tieba_scholar.api.app import create_app
-from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.models import (
+from tieba_analytics.analytics.affinity import analyze_affinity
+from tieba_analytics.api.app import create_app
+from tieba_analytics.collector.activity_history import ForumActivityHistoryCollector
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 def _sample(idx: int, follows: dict[str, int]) -> ForumMemberSample:
@@ -81,7 +81,7 @@ class TestApiFixes(unittest.TestCase):
             db_path=tmp / "a.db",
             output_dir=tmp / "out",
         )
-        self.db = ScholarDatabase(self.cfg.db_path)
+        self.db = AnalyticsDatabase(self.cfg.db_path)
         self.client = TestClient(create_app(self.cfg))
 
     def tearDown(self) -> None:

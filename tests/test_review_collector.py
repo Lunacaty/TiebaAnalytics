@@ -11,17 +11,17 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError
-from tieba_scholar.collector.user_collector import UserCollector, _extract_profile
-from tieba_scholar.models import UserDataset, UserProfile
-from tieba_scholar.collector.activity_history import (
+from tieba_analytics.collector.gateway import TiebaGateway, UpstreamCollectionError
+from tieba_analytics.collector.user_collector import UserCollector, _extract_profile
+from tieba_analytics.models import UserDataset, UserProfile
+from tieba_analytics.collector.activity_history import (
     ActivityPeriod,
     ForumActivityHistoryCollector,
 )
-from tieba_scholar.collector.cache import CollectionService, _lock_key
-from tieba_scholar.collector.forum_collector import ForumCollector
-from tieba_scholar.config import TiebaConfig
-from tieba_scholar.models import FollowForumRecord, ForumMemberSample
+from tieba_analytics.collector.cache import CollectionService, _lock_key
+from tieba_analytics.collector.forum_collector import ForumCollector
+from tieba_analytics.config import TiebaConfig
+from tieba_analytics.models import FollowForumRecord, ForumMemberSample
 
 
 def _run(coro):
@@ -183,7 +183,7 @@ class TestPatchAuditWindowNan(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_temporal_weight_nan_is_explicit_fallback(self) -> None:
-        from tieba_scholar.collector.activity_history import temporal_activity_weight
+        from tieba_analytics.collector.activity_history import temporal_activity_weight
         self.assertEqual(
             temporal_activity_weight([1700000000, 1700003600], float("nan")),
             temporal_activity_weight([1700000000, 1700003600], 1.0),
@@ -200,7 +200,7 @@ class TestPatchAuditWindowNan(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_temporal_weight_nan_is_explicit_fallback(self) -> None:
-        from tieba_scholar.collector.activity_history import temporal_activity_weight
+        from tieba_analytics.collector.activity_history import temporal_activity_weight
         self.assertEqual(
             temporal_activity_weight([1700000000, 1700003600], float("nan")),
             temporal_activity_weight([1700000000, 1700003600], 1.0),

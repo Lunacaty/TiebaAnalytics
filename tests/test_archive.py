@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tieba_scholar.models import (
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
@@ -16,7 +16,7 @@ from tieba_scholar.models import (
     UserRelationRecord,
     UserThreadRecord,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 def _user(uid: int, name: str, nick: str, gender: str, ip: str, post: int) -> UserProfile:
@@ -33,7 +33,7 @@ def _user(uid: int, name: str, nick: str, gender: str, ip: str, post: int) -> Us
     )
 
 
-def _seed(db: ScholarDatabase) -> None:
+def _seed(db: AnalyticsDatabase) -> None:
     u1 = _user(1, "u1", "甲", "male", "广东", 100)
     u2 = _user(2, "u2", "乙", "female", "北京", 50)
     meta = ForumSnapshotMeta(
@@ -96,7 +96,7 @@ def _seed(db: ScholarDatabase) -> None:
 class TestArchive(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.db = ScholarDatabase(Path(self._tmp.name) / "archive.db")
+        self.db = AnalyticsDatabase(Path(self._tmp.name) / "archive.db")
         _seed(self.db)
 
     def tearDown(self) -> None:

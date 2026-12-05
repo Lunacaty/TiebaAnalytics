@@ -14,9 +14,9 @@ if str(_ROOT) not in sys.path:
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from tieba_scholar.api.app import create_app
-from tieba_scholar.cli import main as cli_main
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.api.app import create_app
+from tieba_analytics.cli import main as cli_main
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
 
 from tests.mock_aiotieba import MockAioTiebaClient
 

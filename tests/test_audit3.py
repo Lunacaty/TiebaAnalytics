@@ -8,25 +8,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tieba_scholar.analytics.affinity import analyze_affinity, build_composition_table
-from tieba_scholar.analytics.history_stats import analyze_history
-from tieba_scholar.analytics.metrics import benjamini_hochberg_fdr, chi2_two_proportions
-from tieba_scholar.analytics.history_stats import CohortData
-from tieba_scholar.collector.activity_history import (
+from tieba_analytics.analytics.affinity import analyze_affinity, build_composition_table
+from tieba_analytics.analytics.history_stats import analyze_history
+from tieba_analytics.analytics.metrics import benjamini_hochberg_fdr, chi2_two_proportions
+from tieba_analytics.analytics.history_stats import CohortData
+from tieba_analytics.collector.activity_history import (
     ActivityPeriod,
     ForumActivityHistoryCollector,
     build_periods,
 )
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.concurrency import run_bounded
-from tieba_scholar.config import AppConfig, LLMConfig
-from tieba_scholar.models import (
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.concurrency import run_bounded
+from tieba_analytics.config import AppConfig, LLMConfig
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 def _sample(idx: int, forums: dict[str, int], *, weight: float = 1.0) -> ForumMemberSample:
@@ -185,7 +185,7 @@ class TestConfigFixes(unittest.TestCase):
 class TestSnapshotWeightRoundtrip(unittest.TestCase):
     def test_weight_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "w.db")
+            db = AnalyticsDatabase(Path(tmp) / "w.db")
             meta = ForumSnapshotMeta(
                 snapshot_id="snap_w", forum_name="A", sampling_strategy="member_list",
                 level_to_valid=4, total_sampled_users=1, valid_users=1,
@@ -198,7 +198,7 @@ class TestSnapshotWeightRoundtrip(unittest.TestCase):
 class TestDeleteForumClearsCoverage(unittest.TestCase):
     def test_delete_forum_clears_ranges(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "d.db")
+            db = AnalyticsDatabase(Path(tmp) / "d.db")
             db.set_activity_coverage("F", "create", 1000, 2000, 50)
             self.assertTrue(db.get_activity_ranges("F", "create"))
             db.delete_forum("F")
@@ -208,7 +208,7 @@ class TestDeleteForumClearsCoverage(unittest.TestCase):
 class TestCoverageMergeByDepth(unittest.TestCase):
     def test_interleaved_depths_merge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "c.db")
+            db = AnalyticsDatabase(Path(tmp) / "c.db")
             db.set_activity_coverage("F", "create", 100, 300, 50, with_comments=1, comment_limit=10)
             db.set_activity_coverage("F", "create", 150, 200, 50, with_comments=0)
             db.set_activity_coverage("F", "create", 250, 400, 50, with_comments=1, comment_limit=10)
@@ -220,14 +220,14 @@ class TestCoverageMergeByDepth(unittest.TestCase):
 class TestCsvSafety(unittest.TestCase):
     def test_leading_whitespace_formula(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "s.db")
+            db = AnalyticsDatabase(Path(tmp) / "s.db")
             self.assertEqual(db._csv_safe(" =1+1"), "' =1+1")
             self.assertEqual(db._csv_safe("ok"), "ok")
 
 
 class TestServiceSingleFlight(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_same_key_serialized(self) -> None:
-        from tieba_scholar.collector.cache import _serialized
+        from tieba_analytics.collector.cache import _serialized
 
         order: list[str] = []
 
@@ -248,7 +248,7 @@ class TestServiceSingleFlight(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order, ["start", "end", "start", "end"])
 
     async def test_different_keys_run_concurrently(self) -> None:
-        from tieba_scholar.collector.cache import _serialized
+        from tieba_analytics.collector.cache import _serialized
 
         order: list[str] = []
 

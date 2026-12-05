@@ -9,13 +9,13 @@ from pathlib import Path
 
 import numpy as np
 
-from tieba_scholar.analytics.affinity import centrality
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot
-from tieba_scholar.analytics.metrics import gini_coefficient, shannon_entropy
-from tieba_scholar.config import AppConfig
-from tieba_scholar.models import FollowForumRecord, ForumMemberSample, ForumSnapshotMeta, UserProfile
-from tieba_scholar.reporting.report_generator import generate_forum_html_report
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.analytics.affinity import centrality
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot
+from tieba_analytics.analytics.metrics import gini_coefficient, shannon_entropy
+from tieba_analytics.config import AppConfig
+from tieba_analytics.models import FollowForumRecord, ForumMemberSample, ForumSnapshotMeta, UserProfile
+from tieba_analytics.reporting.report_generator import generate_forum_html_report
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 class TestIdentityAndPaging(unittest.TestCase):
@@ -24,9 +24,9 @@ class TestIdentityAndPaging(unittest.TestCase):
             _ = UserProfile().canonical_key
 
     def test_page_clamp(self) -> None:
-        self.assertEqual(ScholarDatabase._page(-5, -2), (1, 0))
-        self.assertEqual(ScholarDatabase._page(10**9, 3), (10000, 3))
-        self.assertEqual(ScholarDatabase._page("x", "y"), (50, 0))
+        self.assertEqual(AnalyticsDatabase._page(-5, -2), (1, 0))
+        self.assertEqual(AnalyticsDatabase._page(10**9, 3), (10000, 3))
+        self.assertEqual(AnalyticsDatabase._page("x", "y"), (50, 0))
 
 
 class TestConfigHardening(unittest.TestCase):
@@ -44,7 +44,7 @@ class TestConfigHardening(unittest.TestCase):
             cfg = AppConfig.from_env(dotenv_path="__no_such_env__")
             self.assertGreaterEqual(cfg.tieba.max_concurrency, 1)
             self.assertGreater(cfg.tieba.rate_limit_per_sec, 0)
-            self.assertTrue(str(cfg.db_path).endswith("tieba_scholar.db"))
+            self.assertTrue(str(cfg.db_path).endswith("tieba_analytics.db"))
         finally:
             for k, v in old.items():
                 if v is None:

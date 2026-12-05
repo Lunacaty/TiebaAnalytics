@@ -22,7 +22,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from tieba_scholar.storage.database import SCHEMA_SQL, ScholarDatabase
+from tieba_analytics.storage.database import SCHEMA_SQL, AnalyticsDatabase
 
 # The pre-migration shape of activity_coverage: the later audit columns
 # (max_users / with_comments / comment_limit / ...) are deliberately absent so
@@ -57,7 +57,7 @@ def _open_concurrently(path: Path, threads: int = 16) -> list[str]:
         except threading.BrokenBarrierError:  # pragma: no cover - defensive
             pass
         try:
-            ScholarDatabase(path)
+            AnalyticsDatabase(path)
         except BaseException as exc:  # noqa: BLE001 - the failure itself is the assertion
             errors.append(f"{type(exc).__name__}: {exc}")
 
@@ -111,10 +111,10 @@ class TestConcurrentMigration(unittest.TestCase):
         """Sequential re-opens must stay idempotent after the migration ran."""
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "repeat.db"
-            first = ScholarDatabase(db_path)
+            first = AnalyticsDatabase(db_path)
             self.assertIsNotNone(first)
             for _ in range(5):
-                ScholarDatabase(db_path)  # must not raise duplicate column
+                AnalyticsDatabase(db_path)  # must not raise duplicate column
 
 
 if __name__ == "__main__":

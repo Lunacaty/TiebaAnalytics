@@ -6,11 +6,11 @@ import asyncio
 import unittest
 from dataclasses import dataclass, field
 
-from tieba_scholar.analytics.history_stats import CohortData, analyze_history
-from tieba_scholar.collector.gateway import TiebaGateway
-from tieba_scholar.collector.history_collector import ForumHistoryCollector
-from tieba_scholar.config import TiebaConfig
-from tieba_scholar.models import FollowForumRecord, ForumMemberSample, UserProfile
+from tieba_analytics.analytics.history_stats import CohortData, analyze_history
+from tieba_analytics.collector.gateway import TiebaGateway
+from tieba_analytics.collector.history_collector import ForumHistoryCollector
+from tieba_analytics.config import TiebaConfig
+from tieba_analytics.models import FollowForumRecord, ForumMemberSample, UserProfile
 
 
 # --------------------------------------------------------------------------- #

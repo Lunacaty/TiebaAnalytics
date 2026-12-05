@@ -15,17 +15,17 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.analytics.affinity import _cosine
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot, export_cooccurrence_gexf
-from tieba_scholar.analytics.metrics import burstiness_index, descriptive_stats
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.concurrency import fetch_pages
-from tieba_scholar.collector.gateway import TiebaGateway, _PermanentUpstreamError
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.models import (
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.analytics.affinity import _cosine
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot, export_cooccurrence_gexf
+from tieba_analytics.analytics.metrics import burstiness_index, descriptive_stats
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.concurrency import fetch_pages
+from tieba_analytics.collector.gateway import TiebaGateway, _PermanentUpstreamError
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
@@ -34,14 +34,14 @@ from tieba_scholar.models import (
     UserRelationRecord,
     UserThreadRecord,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 FENCE = chr(96) * 3
 
 
 def _tmp_db():
     tmp = tempfile.TemporaryDirectory()
-    return tmp, ScholarDatabase(Path(tmp.name) / "audit16.db")
+    return tmp, AnalyticsDatabase(Path(tmp.name) / "audit16.db")
 
 
 def _sample(uid: int) -> ForumMemberSample:
@@ -156,7 +156,7 @@ class TestH03ReplyFailureRetry(unittest.TestCase):
 
     def test_failed_thread_is_retried_and_run_completes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "h03.db")
+            db = AnalyticsDatabase(Path(tmp) / "h03.db")
             client = _ReplyClient()
 
             async def _run() -> tuple[object, object]:
@@ -278,7 +278,7 @@ class TestH05BannedMemberIsolated(unittest.TestCase):
 
     def test_banned_member_does_not_fail_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "h05.db")
+            db = AnalyticsDatabase(Path(tmp) / "h05.db")
 
             async def _run():
                 async with TiebaGateway(
@@ -313,7 +313,7 @@ class TestH06ShrunkenCohortRetry(unittest.TestCase):
 
     def test_shrunken_cohort_is_retried(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "h06.db")
+            db = AnalyticsDatabase(Path(tmp) / "h06.db")
             client = _ShrinkClient(total=4)
 
             async def _run(abort_on: str | None, total: int):
@@ -363,7 +363,7 @@ class TestH08ConcurrentRequests(unittest.TestCase):
         import httpx
 
         from tests.mock_aiotieba import MockAioTiebaClient
-        from tieba_scholar.api.app import create_app
+        from tieba_analytics.api.app import create_app
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
@@ -541,7 +541,7 @@ class TestM05InvalidIdentitySkipped(unittest.TestCase):
 
     def test_junk_identity_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "m05.db")
+            db = AnalyticsDatabase(Path(tmp) / "m05.db")
             client = _CompClient(total=30, banned=())
             client.junk = True
 
@@ -605,7 +605,7 @@ class TestM09AcloseDrainsPending(unittest.TestCase):
 
     def test_pending_task_is_drained(self) -> None:
         from tests.mock_aiotieba import MockAioTiebaClient
-        from tieba_scholar.api.app import _CollectionRuntime
+        from tieba_analytics.api.app import _CollectionRuntime
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
@@ -615,7 +615,7 @@ class TestM09AcloseDrainsPending(unittest.TestCase):
                 output_dir=Path(tmp),
             )
             runtime = _CollectionRuntime(
-                cfg, ScholarDatabase(cfg.db_path), client_factory=MockAioTiebaClient
+                cfg, AnalyticsDatabase(cfg.db_path), client_factory=MockAioTiebaClient
             )
 
             async def _run():
@@ -708,11 +708,11 @@ class TestL05CacheCommandGuards(unittest.TestCase):
     def test_mutually_exclusive_flags(self) -> None:
         from click.testing import CliRunner
 
-        from tieba_scholar.cli import main as cli_main
+        from tieba_analytics.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = str(Path(tmp) / "cli.db")
-            db = ScholarDatabase(db_path)
+            db = AnalyticsDatabase(db_path)
             db.put_cache("k1", "user", {})
             result = CliRunner().invoke(
                 cli_main, ["--db", db_path, "db", "cache", "--clear", "--delete", "k1"]
@@ -727,11 +727,11 @@ class TestL06ExportWriteFailure(unittest.TestCase):
     def test_out_dir_is_a_file(self) -> None:
         from click.testing import CliRunner
 
-        from tieba_scholar.cli import main as cli_main
+        from tieba_analytics.cli import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "cli.db"
-            db = ScholarDatabase(db_path)
+            db = AnalyticsDatabase(db_path)
             meta = ForumSnapshotMeta(
                 "snap1", "吧", sampling_strategy="member_list", level_to_valid=1,
                 total_sampled_users=1, valid_users=1,
@@ -806,7 +806,7 @@ class TestUserDatasetIdentityConsistency(unittest.TestCase):
 
     def test_dataset_profile_and_ai_key_follow_resolved_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "d1.db")
+            db = AnalyticsDatabase(Path(tmp) / "d1.db")
             db.upsert_user(UserProfile(
                 user_id=1001, portrait="tb.1.strong_abc", user_name="zhangsan"
             ))
@@ -891,7 +891,7 @@ class TestR16H01BannedMemberNotFailing(unittest.TestCase):
 
     def test_small_forum_with_banned_member_completes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "r16h01.db")
+            db = AnalyticsDatabase(Path(tmp) / "r16h01.db")
 
             async def _run():
                 async with TiebaGateway(
@@ -972,7 +972,7 @@ class TestR16H02ScanExhaustedSkipsRescan(unittest.TestCase):
 
     def test_exhausted_scan_is_not_redone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "r16h02.db")
+            db = AnalyticsDatabase(Path(tmp) / "r16h02.db")
             client = _ScanClient(total_page=1)
 
             async def _first():
@@ -1020,7 +1020,7 @@ class TestR16M01JunkIdentityNotCounted(unittest.TestCase):
 
     def test_junk_members_are_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "r16m01.db")
+            db = AnalyticsDatabase(Path(tmp) / "r16m01.db")
 
             class _JunkClient(_ScanClient):
                 async def get_threads(self, fname, pn=1, rn=30, sort=1):
@@ -1068,7 +1068,7 @@ class TestR16M02RetriedEventsPersisted(unittest.TestCase):
 
     def test_retry_flush_survives_sampling_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "r16m02.db")
+            db = AnalyticsDatabase(Path(tmp) / "r16m02.db")
             client = _ScanClient(total_page=1)
             client.fail_reply = True
 
@@ -1150,7 +1150,7 @@ class TestR16M05AcloseOrder(unittest.TestCase):
 
     def test_drain_runs_before_gateway_exit(self) -> None:
         from tests.mock_aiotieba import MockAioTiebaClient
-        from tieba_scholar.api.app import _CollectionRuntime
+        from tieba_analytics.api.app import _CollectionRuntime
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
@@ -1160,7 +1160,7 @@ class TestR16M05AcloseOrder(unittest.TestCase):
                 output_dir=Path(tmp),
             )
             runtime = _CollectionRuntime(
-                cfg, ScholarDatabase(cfg.db_path), client_factory=MockAioTiebaClient
+                cfg, AnalyticsDatabase(cfg.db_path), client_factory=MockAioTiebaClient
             )
             order: list[str] = []
 
@@ -1221,7 +1221,7 @@ class TestR16ZeroEventRetryClearsCursor(unittest.TestCase):
                 )
 
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "zeroevent.db")
+            db = AnalyticsDatabase(Path(tmp) / "zeroevent.db")
             client = _OldReplyClient(total_page=1)
             client.fail_reply = True
 

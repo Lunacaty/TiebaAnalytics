@@ -18,22 +18,22 @@ if str(_ROOT) not in sys.path:
 
 import httpx
 
-from tieba_scholar.api.app import create_app
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.gateway import TiebaGateway, _PermanentUpstreamError
-from tieba_scholar.collector.history_collector import ForumHistoryCollector
-from tieba_scholar.collector.user_collector import UserCollector
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.models import (
+from tieba_analytics.api.app import create_app
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.gateway import TiebaGateway, _PermanentUpstreamError
+from tieba_analytics.collector.history_collector import ForumHistoryCollector
+from tieba_analytics.collector.user_collector import UserCollector
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.models import (
     ForumMemberSample,
     UserDataset,
     UserPostRecord,
     UserProfile,
     UserRelationRecord,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.mock_aiotieba import MockAioTiebaClient
 
@@ -43,7 +43,7 @@ PERIODS = [ActivityPeriod("P", NOW - 7 * 86400, NOW)]
 
 def _tmp_db(name: str):
     tmp = tempfile.TemporaryDirectory()
-    return tmp, ScholarDatabase(Path(tmp.name) / name)
+    return tmp, AnalyticsDatabase(Path(tmp.name) / name)
 
 
 class _BannedClient:
@@ -694,7 +694,7 @@ class TestR301CloseQuietlyCancellation(unittest.TestCase):
         return _Runtime()
 
     def test_cancel_is_reraised_after_all_closed(self) -> None:
-        from tieba_scholar.api.app import _close_quietly
+        from tieba_analytics.api.app import _close_quietly
 
         log: list[str] = []
         first = self._item(log, "first", asyncio.CancelledError())
@@ -709,7 +709,7 @@ class TestR301CloseQuietlyCancellation(unittest.TestCase):
         self.assertEqual(log, ["first", "second"])
 
     def test_plain_error_is_logged_not_raised(self) -> None:
-        from tieba_scholar.api.app import _close_quietly
+        from tieba_analytics.api.app import _close_quietly
 
         log: list[str] = []
         first = self._item(log, "first", RuntimeError("boom"))
@@ -722,7 +722,7 @@ class TestR301CloseQuietlyCancellation(unittest.TestCase):
         self.assertEqual(log, ["first", "second"])
 
     def test_empty_list_is_noop(self) -> None:
-        from tieba_scholar.api.app import _close_quietly
+        from tieba_analytics.api.app import _close_quietly
 
         async def _run():
             await _close_quietly([])

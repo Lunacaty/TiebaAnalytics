@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import unittest
 
-from tieba_scholar.collector.cache import (
+from tieba_analytics.collector.cache import (
     CollectionService,
     _lock_key,
     _rekey_dataset_items,
 )
-from tieba_scholar.collector.activity_history import ActivityPeriod
-from tieba_scholar.models import (
+from tieba_analytics.collector.activity_history import ActivityPeriod
+from tieba_analytics.models import (
     UserProfile,
     FollowForumRecord,
     UserDataset,

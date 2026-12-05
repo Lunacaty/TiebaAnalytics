@@ -17,12 +17,12 @@ if str(_ROOT) not in sys.path:
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from tieba_scholar.api import app as app_module
-from tieba_scholar.api.app import create_app
-from tieba_scholar.cli import main as cli_main
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.api import app as app_module
+from tieba_analytics.api.app import create_app
+from tieba_analytics.cli import main as cli_main
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.mock_aiotieba import MockAioTiebaClient
 
@@ -167,7 +167,7 @@ class TestUpstreamErrors(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_upstream_collection_error_is_runtime_error_subclass(self) -> None:
-        from tieba_scholar.collector.gateway import UpstreamCollectionError
+        from tieba_analytics.collector.gateway import UpstreamCollectionError
 
         self.assertTrue(issubclass(UpstreamCollectionError, RuntimeError))
 
@@ -186,8 +186,8 @@ class TestUpstreamErrors(unittest.TestCase):
         self.assertIn("上游采集失败", res.json()["detail"])
 
     def test_cli_turns_upstream_error_into_click_exception(self) -> None:
-        from tieba_scholar.collector.gateway import UpstreamCollectionError
-        from tieba_scholar.cli import _run_async
+        from tieba_analytics.collector.gateway import UpstreamCollectionError
+        from tieba_analytics.cli import _run_async
 
         async def _boom() -> None:
             raise UpstreamCollectionError("上游接口返回错误: 风控")
@@ -210,7 +210,7 @@ class TestClearRunDropsPartialCache(unittest.TestCase):
 
     def test_partial_cache_entry_is_removed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "c.db")
+            db = AnalyticsDatabase(Path(tmp) / "c.db")
             run_key = "run:member_history:显卡|c8"
             partial_key = "partial:" + run_key
             db.start_run(run_key, "member_history", {"forum": "显卡"})
@@ -247,7 +247,7 @@ class TestSqliteIntegerBounds(unittest.TestCase):
         self.assertNotEqual(res.status_code, 500)
 
     def test_page_clamps_offset_to_sqlite_range(self) -> None:
-        db = ScholarDatabase(self.tmp / "page.db")
+        db = AnalyticsDatabase(self.tmp / "page.db")
         self.assertEqual(db._page(10, 10**20), (10, (1 << 63) - 1))
         self.assertEqual(db._page(10, -5), (10, 0))
 
@@ -327,11 +327,11 @@ class TestCsvExportKeepsBom(unittest.TestCase):
 
     def test_csv_body_starts_with_bom(self) -> None:
         from tests.test_audit5 import _sample
-        from tieba_scholar.models import ForumSnapshotMeta
+        from tieba_analytics.models import ForumSnapshotMeta
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))
-            db = ScholarDatabase(cfg.db_path)
+            db = AnalyticsDatabase(cfg.db_path)
             meta = ForumSnapshotMeta(
                 snapshot_id="snap_bom",
                 forum_name="显卡",
@@ -435,7 +435,7 @@ class TestCliValidation(unittest.TestCase):
         self.assertNotEqual(res.exit_code, 0)
 
     def test_serve_loopback_detection(self) -> None:
-        from tieba_scholar.cli import _is_loopback
+        from tieba_analytics.cli import _is_loopback
 
         self.assertTrue(_is_loopback("127.0.0.1"))
         self.assertTrue(_is_loopback("localhost"))
@@ -449,7 +449,7 @@ class TestPragmaWhitelist(unittest.TestCase):
 
     def test_database_list_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "p.db")
+            db = AnalyticsDatabase(Path(tmp) / "p.db")
             with self.assertRaises(ValueError) as ctx:
                 db.run_readonly_query("PRAGMA database_list")
             self.assertIn("PRAGMA", str(ctx.exception))

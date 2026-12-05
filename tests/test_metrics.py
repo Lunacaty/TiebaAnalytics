@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import unittest
 
-from tieba_scholar.analytics.metrics import (
+from tieba_analytics.analytics.metrics import (
     benjamini_hochberg_fdr,
     burstiness_index,
     chi2_two_proportions,

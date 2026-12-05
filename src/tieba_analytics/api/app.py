@@ -1,4 +1,4 @@
-"""FastAPI REST service for TiebaScholar.
+"""FastAPI REST service for Tieba Analytics.
 
 Every CLI capability is exposed here; the only web surface is the OpenAPI
 documentation at ``/docs`` (Swagger UI) and ``/redoc``. There is deliberately no
@@ -40,7 +40,7 @@ from ..collector.cache import CollectionService
 from ..collector.forum_collector import ForumCollector
 from ..collector.gateway import TiebaGateway, UpstreamCollectionError
 from ..config import AppConfig
-from ..storage.database import ScholarDatabase
+from ..storage.database import AnalyticsDatabase
 
 logger = logging.getLogger(__name__)
 MAX_SQLITE_INT = (1 << 63) - 1
@@ -191,7 +191,7 @@ class _CollectionRuntime:
     def __init__(
         self,
         config: AppConfig,
-        db: ScholarDatabase,
+        db: AnalyticsDatabase,
         client_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._config = config
@@ -335,7 +335,7 @@ def create_app(
     client_factory: Callable[[], Any] | None = None,
 ) -> FastAPI:
     cfg = config or AppConfig.from_env()
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     profiler = AIProfiler(cfg.llm)
     lazy: dict[str, Any] = {"runtime": None, "loop": None, "refs": {}}
 
@@ -487,7 +487,7 @@ def create_app(
             )
 
     app = FastAPI(
-        title="TiebaScholar Analytics API",
+        title="Tieba Analytics API",
         version="2.0.0",
         lifespan=lifespan,
         description=(
@@ -496,7 +496,7 @@ def create_app(
             "`history` → `/api/v1/collect/history/member-order`，`activity` → `/api/v1/collect/history/activity`，"
             "`user` → `/api/v1/collect/user`，`drilldown`/`compare`/`export` → `/api/v1/snapshots/...`，"
             "`db *` → `/api/v1/archive/...` 与 `/api/v1/maintenance/...`。\n\n"
-            "鉴权：服务端设置 `TIEBA_SCHOLAR_API_TOKEN` 后，除 `/health`、`/`、`/docs`、`/openapi.json`、"
+            "鉴权：服务端设置 `TIEBA_ANALYTICS_API_TOKEN` 后，除 `/health`、`/`、`/docs`、`/openapi.json`、"
             "`/redoc` 外所有接口需 `Authorization: Bearer <token>`。"
         ),
         openapi_tags=TAGS,
@@ -539,7 +539,7 @@ def create_app(
     @app.get("/", tags=["meta"], summary="服务信息（API 索引）")
     def index() -> dict[str, Any]:
         return {
-            "name": "TiebaScholar Analytics API",
+            "name": "Tieba Analytics API",
             "version": "2.0.0",
             "docs": "/docs",
             "openapi": "/openapi.json",

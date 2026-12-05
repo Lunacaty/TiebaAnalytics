@@ -20,3 +20,7 @@ outputs/
 reports/
 .DS_Store
 .tmp_*
+node_modules/
+.diskreport/
+磁盘报告_*/
+.rollback_*/

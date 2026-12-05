@@ -16,19 +16,19 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tieba_scholar.analytics.affinity import CompositionTable, centrifugality
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
-from tieba_scholar.analytics.metrics import gini_coefficient, herfindahl_index, shannon_entropy
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError, _PermanentUpstreamError
-from tieba_scholar.collector.history_collector import ForumHistoryCollector
-from tieba_scholar.collector.user_collector import UserCollector
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.ai.profiler import _validate_forum_result
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.models import (
+from tieba_analytics.analytics.affinity import CompositionTable, centrifugality
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
+from tieba_analytics.analytics.metrics import gini_coefficient, herfindahl_index, shannon_entropy
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.gateway import TiebaGateway, UpstreamCollectionError, _PermanentUpstreamError
+from tieba_analytics.collector.history_collector import ForumHistoryCollector
+from tieba_analytics.collector.user_collector import UserCollector
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.ai.profiler import _validate_forum_result
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
@@ -36,13 +36,13 @@ from tieba_scholar.models import (
     UserProfile,
     UserThreadRecord,
 )
-from tieba_scholar.reporting.report_generator import _md_block, generate_forum_html_report
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.reporting.report_generator import _md_block, generate_forum_html_report
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
-def _tmp_db() -> tuple[tempfile.TemporaryDirectory, ScholarDatabase]:
+def _tmp_db() -> tuple[tempfile.TemporaryDirectory, AnalyticsDatabase]:
     tmp = tempfile.TemporaryDirectory()
-    return tmp, ScholarDatabase(Path(tmp.name) / "audit14.db")
+    return tmp, AnalyticsDatabase(Path(tmp.name) / "audit14.db")
 
 
 def _profile(uid: int = 1) -> UserProfile:
@@ -143,7 +143,7 @@ class TestH04CoverageRangesMigration(unittest.TestCase):
         raw.commit()
         raw.close()
         try:
-            db = ScholarDatabase(db_path)
+            db = AnalyticsDatabase(db_path)
             db.set_activity_coverage("foo", "reply", 0, 10, max_users=5, weight_window=2.0)
             raw = sqlite3.connect(db.db_path)
             try:
@@ -170,12 +170,12 @@ class TestM01MergeKeepsFetchedFlag(unittest.TestCase):
     def test_fetched_profile_not_rehidden(self) -> None:
         p = UserProfile(user_id=5, user_name="bob")
         p.follow_forums_fetched = True
-        merged = ScholarDatabase._merge_user_fields(p, self._row())
+        merged = AnalyticsDatabase._merge_user_fields(p, self._row())
         self.assertFalse(merged.follow_forums_hidden)
 
     def test_unfetched_profile_stays_hidden(self) -> None:
         p = UserProfile(user_id=5, user_name="bob")
-        merged = ScholarDatabase._merge_user_fields(p, self._row())
+        merged = AnalyticsDatabase._merge_user_fields(p, self._row())
         self.assertTrue(merged.follow_forums_hidden)
 
 
@@ -542,7 +542,7 @@ class TestL05GexfControlChars(unittest.TestCase):
     """L-05: XML 1.0-illegal control chars are stripped; output stays parseable."""
 
     def test_forum_name_with_control_char(self) -> None:
-        from tieba_scholar.analytics.forum_stats import export_cooccurrence_gexf
+        from tieba_analytics.analytics.forum_stats import export_cooccurrence_gexf
 
         meta = ForumSnapshotMeta("s1", "测试吧", sampling_strategy="member_list", level_to_valid=1,
                                  total_sampled_users=1, valid_users=1)
@@ -601,7 +601,7 @@ class TestL12WwwAuthenticate(unittest.TestCase):
 
     def test_401_header(self) -> None:
         from fastapi.testclient import TestClient
-        from tieba_scholar.api.app import create_app
+        from tieba_analytics.api.app import create_app
 
         tmp = tempfile.TemporaryDirectory()
         try:
@@ -625,7 +625,7 @@ class TestM14ApiKBound(unittest.TestCase):
     def test_huge_k_rejected(self) -> None:
         from pydantic import ValidationError
 
-        from tieba_scholar.api.app import FamilyAnalyzeRequest
+        from tieba_analytics.api.app import FamilyAnalyzeRequest
 
         with self.assertRaises(ValidationError):
             FamilyAnalyzeRequest(center_forum="A", centrifugality_k=1.7e308)

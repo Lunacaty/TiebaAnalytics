@@ -3,14 +3,14 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tieba-scholar"
+name = "tieba-analytics"
 version = "2.0.0"
 description = "Baidu Tieba community composition, user history, and AI-assisted profiling platform built on aiotieba."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }
 requires-python = ">=3.11"
 authors = [
-    { name = "TiebaScholar Contributors (refactored from lunacaty/tiebachengfen)" }
+    { name = "Tieba Analytics Contributors (refactored from lunacaty/tiebachengfen)" }
 ]
 keywords = ["tieba", "aiotieba", "computational-social-science", "user-profiling", "analytics", "llm"]
 dependencies = [
@@ -32,7 +32,7 @@ nlp = ["jieba>=0.42.1"]
 dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "ruff>=0.4.0"]
 
 [project.scripts]
-tieba-scholar = "tieba_scholar.cli:main"
+tieba-analytics = "tieba_analytics.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

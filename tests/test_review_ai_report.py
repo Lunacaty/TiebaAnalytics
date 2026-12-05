@@ -9,19 +9,19 @@ import unittest
 import numpy as np
 from pathlib import Path
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.analytics.metrics import descriptive_stats
-from tieba_scholar.analytics.forum_stats import (
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.analytics.metrics import descriptive_stats
+from tieba_analytics.analytics.forum_stats import (
     analyze_forum_snapshot,
     discover_related_candidates,
 )
-from tieba_scholar.models import (
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,
 )
-from tieba_scholar.reporting.report_generator import (
+from tieba_analytics.reporting.report_generator import (
     generate_forum_html_report,
     generate_forum_markdown_report,
 )
@@ -140,8 +140,8 @@ class TestBug05AffinityOverflow(unittest.TestCase):
 
     def test_jsd_hellinger_proportions_stay_exact(self) -> None:
         import numpy as np
-        from tieba_scholar.analytics.affinity import _hellinger, _jsd
-        from tieba_scholar.analytics.affinity import CompositionTable, _clr_rows
+        from tieba_analytics.analytics.affinity import _hellinger, _jsd
+        from tieba_analytics.analytics.affinity import CompositionTable, _clr_rows
 
         p = np.array([1e308, 1e308, 0.0])
         q = np.array([1e308, 0.0, 1e308])
@@ -162,7 +162,7 @@ class TestBug05AffinityOverflow(unittest.TestCase):
 
     def test_correspondence_analysis_no_overflow(self) -> None:
         # 补丁审计: CA 同源上溢——total = n.sum() 为 inf 时坐标退化 [0, 0]。
-        from tieba_scholar.analytics.affinity import CompositionTable, correspondence_analysis
+        from tieba_analytics.analytics.affinity import CompositionTable, correspondence_analysis
         table = CompositionTable(
             forums=["F1", "F2"], contexts=["X", "Y", "Z"],
             counts=np.array([[1e308, 1e308, 0.0], [1e308, 0.0, 1e308]]),

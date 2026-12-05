@@ -6,14 +6,14 @@ import asyncio
 import unittest
 from dataclasses import dataclass, field
 
-from tieba_scholar.analytics.history_stats import analyze_history
-from tieba_scholar.collector.activity_history import (
+from tieba_analytics.analytics.history_stats import analyze_history
+from tieba_analytics.collector.activity_history import (
     ActivityPeriod,
     ForumActivityHistoryCollector,
     build_periods,
 )
-from tieba_scholar.collector.gateway import TiebaGateway
-from tieba_scholar.config import TiebaConfig
+from tieba_analytics.collector.gateway import TiebaGateway
+from tieba_analytics.config import TiebaConfig
 
 
 T0 = 1700000000

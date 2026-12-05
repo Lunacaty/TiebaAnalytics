@@ -31,7 +31,7 @@ from typing import Any
 from ..analytics.history_stats import CohortData
 from ..config import DEFAULT_SAMPLE_CAP
 from ..models import ForumMemberSample
-from ..storage.database import ScholarDatabase
+from ..storage.database import AnalyticsDatabase
 from .activity_history import (
     ActivityHistoryDataset,
     ActivityPeriod,
@@ -56,7 +56,7 @@ class _PartialSampleBuffer:
 
     def __init__(
         self,
-        db: ScholarDatabase,
+        db: AnalyticsDatabase,
         run_key: str,
         batch_size: int | None = None,
     ) -> None:
@@ -181,7 +181,7 @@ def _serialized(method):
 
 
 class CollectionService:
-    def __init__(self, db: ScholarDatabase, gateway: TiebaGateway) -> None:
+    def __init__(self, db: AnalyticsDatabase, gateway: TiebaGateway) -> None:
         self.db = db
         self.gateway = gateway
         self._locks: dict[tuple[Any, ...], list[Any]] = {}
@@ -190,7 +190,7 @@ class CollectionService:
     async def _off_loop(fn, *args, **kwargs):
         """Run a blocking SQLite call on a worker thread.
 
-        Every ScholarDatabase method opens its own connection, so moving the
+        Every AnalyticsDatabase method opens its own connection, so moving the
         multi-second snapshot/profile writes off the event loop is safe and keeps
         concurrent aiotieba requests (and cancellation) responsive.
         """

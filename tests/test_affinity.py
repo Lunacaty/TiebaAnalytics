@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from tieba_scholar.analytics.affinity import (
+from tieba_analytics.analytics.affinity import (
     analyze_affinity,
     build_composition_table,
     correspondence_analysis,
@@ -12,7 +12,7 @@ from tieba_scholar.analytics.affinity import (
     distance_matrix,
     pairwise_affinity,
 )
-from tieba_scholar.models import FollowForumRecord, ForumMemberSample, UserProfile
+from tieba_analytics.models import FollowForumRecord, ForumMemberSample, UserProfile
 
 
 def _sample(uid: int, follows: dict[str, int], hidden: bool = False) -> ForumMemberSample:
@@ -87,7 +87,7 @@ class TestAffinity(unittest.TestCase):
 
     def test_communities_and_center(self) -> None:
         table = build_composition_table(_dataset(), level_to_valid=1)
-        from tieba_scholar.analytics.affinity import affinity_matrix
+        from tieba_analytics.analytics.affinity import affinity_matrix
 
         aff = affinity_matrix(table)
         labels = detect_communities(aff, threshold=0.3)
@@ -137,7 +137,7 @@ class TestAffinity(unittest.TestCase):
         self.assertAlmostEqual(report.axis_coordinates["C"][0], 1.0)
 
     def test_default_dimension_filter_scales_with_circle(self) -> None:
-        from tieba_scholar.analytics.affinity import filter_top_components
+        from tieba_analytics.analytics.affinity import filter_top_components
 
         table = build_composition_table(_dataset(), level_to_valid=1)
         filtered = filter_top_components(table, 3, priority_forums=table.forums)

@@ -1,4 +1,4 @@
-"""Modern Click + Rich CLI for TiebaScholar."""
+"""Modern Click + Rich CLI for Tieba Analytics."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from .reporting.report_generator import (
     generate_user_html_report,
     generate_user_markdown_report,
 )
-from .storage.database import ScholarDatabase
+from .storage.database import AnalyticsDatabase
 
 console = Console()
 
@@ -150,7 +150,7 @@ def _print_forum_table(report: Any, top_n: int = 15) -> None:
 @click.option("--db", default=None, help="SQLite 数据库路径（默认读取 TIEBA_DB_PATH）")
 @click.pass_context
 def main(ctx: click.Context, db: str | None) -> None:
-    """TiebaScholar: 基于 aiotieba 的贴吧数据分析与 AI 画像工具。"""
+    """Tieba Analytics: 基于 aiotieba 的贴吧数据分析与 AI 画像工具。"""
     try:
         cfg = AppConfig.from_env()
     except ValueError as exc:
@@ -192,7 +192,7 @@ def forum(
     forum_name = _required_name(forum_name, "吧名")
 
     async def _run() -> None:
-        db = ScholarDatabase(cfg.db_path)
+        db = AnalyticsDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(db, gw)
             meta, samples = await service.forum_composition(
@@ -232,7 +232,7 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
     """基于已有快照对某关联吧人群执行交叉成分二次下钻（离线零请求）。"""
     snapshot_id = _required_name(snapshot_id, "快照 ID")
     sub_forum_name = _required_name(sub_forum_name, "关联吧名")
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     try:
         parent_meta, parent_samples = db.load_forum_snapshot(snapshot_id)
     except KeyError as exc:
@@ -281,7 +281,7 @@ def user(
         ident = number
 
     async def _run() -> None:
-        db = ScholarDatabase(cfg.db_path)
+        db = AnalyticsDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(db, gw)
             dataset = await service.user_dataset(
@@ -318,7 +318,7 @@ def user(
 @click.pass_obj
 def compare(cfg: AppConfig, snapshot_a: str, snapshot_b: str) -> None:
     """对两个贴吧快照执行卡方检验 + Benjamini-Hochberg FDR 多重校正对比。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     try:
         rep_a = analyze_forum_snapshot(*db.load_forum_snapshot(snapshot_a))
         rep_b = analyze_forum_snapshot(*db.load_forum_snapshot(snapshot_b))
@@ -356,7 +356,7 @@ def compare(cfg: AppConfig, snapshot_a: str, snapshot_b: str) -> None:
 @click.pass_obj
 def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
     """导出快照为 CSV 二分边表、JSON 统计汇总与 Gephi GEXF 网络文件。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     try:
         meta, samples = db.load_forum_snapshot(snapshot_id)
     except KeyError as exc:
@@ -382,7 +382,7 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.argument("center_forum")
 @click.option("--forums", default="", help="逗号分隔的其他吧名")
 @click.option("--discover", "discover_n", default=0, type=click.IntRange(0, 30), show_default=True, help="从中心吧成分中自动选取 Top N 关联吧加入家族（上限 30，与 REST API 一致）")
-@click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 邦多利）")
+@click.option("--match", default="", help="discover 时只保留名字包含该子串的关联吧（如 硬件）")
 @click.option("--pages", default=3, type=click.IntRange(1, 500), show_default=True, help="每个吧采集的成员列表页数")
 @click.option("--sample", "sample_per_forum", default=7000, type=click.IntRange(0, 12000), show_default=True, help="每个吧最多分析的成员数（0=不限；超出均匀抽样）")
 @click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
@@ -446,7 +446,7 @@ def family(
                 "至少需要 2 个贴吧（中心吧 + 成员吧），或用 --discover 自动发现"
             )
         async with TiebaGateway(cfg.tieba) as gw:
-            service = CollectionService(ScholarDatabase(cfg.db_path), gw)
+            service = CollectionService(AnalyticsDatabase(cfg.db_path), gw)
 
             async def _collect(name: str):
                 _, samples = await service.forum_composition(
@@ -622,7 +622,7 @@ def history(
     """按成员加入顺序（新→旧）近似还原吧的成分发展历史。"""
     forum_name = _required_name(forum_name, "吧名")
     async def _run() -> None:
-        db = ScholarDatabase(cfg.db_path)
+        db = AnalyticsDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(db, gw)
             dataset = await service.member_history(
@@ -730,7 +730,7 @@ def activity(
         raise click.BadParameter(str(exc)) from exc
 
     async def _run() -> None:
-        db = ScholarDatabase(cfg.db_path)
+        db = AnalyticsDatabase(cfg.db_path)
         async with TiebaGateway(cfg.tieba) as gw:
             service = CollectionService(db, gw)
             dataset = await service.activity_history(
@@ -812,7 +812,7 @@ def db_group() -> None:
 @click.pass_obj
 def db_stats(cfg: AppConfig) -> None:
     """查看归档总量统计。"""
-    stats = ScholarDatabase(cfg.db_path).archive_stats()
+    stats = AnalyticsDatabase(cfg.db_path).archive_stats()
     table = Table(title="归档统计")
     table.add_column("项目")
     table.add_column("数值", justify="right")
@@ -829,7 +829,7 @@ def db_stats(cfg: AppConfig) -> None:
 @click.pass_obj
 def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bool) -> None:
     """检索已建档的贴吧。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     total = db.count_forums(keyword)
     rows = db.search_forums(keyword, limit=limit, offset=offset)
     if as_json:
@@ -856,7 +856,7 @@ def db_forums(cfg: AppConfig, keyword: str, limit: int, offset: int, as_json: bo
 @click.pass_obj
 def db_users(cfg: AppConfig, keyword: str, gender: str, ip: str, min_post: int, order: str, limit: int, offset: int, as_json: bool) -> None:
     """检索已建档的用户。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     total = db.count_users(keyword, gender, ip, min_post)
     rows = db.search_users(keyword, gender=gender, ip=ip, min_post=min_post, order=order, limit=limit, offset=offset)
     if as_json:
@@ -878,7 +878,7 @@ def db_users(cfg: AppConfig, keyword: str, gender: str, ip: str, min_post: int, 
 @click.pass_obj
 def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
     """查看单个用户档案详情。"""
-    detail = ScholarDatabase(cfg.db_path).get_user_detail(user_key)
+    detail = AnalyticsDatabase(cfg.db_path).get_user_detail(user_key)
     if detail is None:
         raise click.ClickException(f"未找到用户档案: {user_key}")
     if as_json:
@@ -902,7 +902,7 @@ def db_user(cfg: AppConfig, user_key: str, as_json: bool) -> None:
 @click.pass_obj
 def db_search(cfg: AppConfig, kind: str, keyword: str, limit: int, offset: int, as_json: bool) -> None:
     """全文检索用户 / 主题帖 / 回复（FTS5 trigram，中文可子串匹配）。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     total = db.count_content(kind, keyword)
     rows = db.search_content(kind, keyword, limit=limit, offset=offset)
     if as_json:
@@ -922,7 +922,7 @@ def db_search(cfg: AppConfig, kind: str, keyword: str, limit: int, offset: int, 
 @click.pass_obj
 def db_rebuild_fts(cfg: AppConfig) -> None:
     """重建全文索引。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     if not getattr(db, "_fts_enabled", False):
         raise click.ClickException("当前 SQLite 不支持 FTS5/trigram，已降级为 LIKE 检索。")
     try:
@@ -941,7 +941,7 @@ def db_rebuild_fts(cfg: AppConfig) -> None:
 @click.pass_obj
 def db_snapshots(cfg: AppConfig, forum: str, strategy: str, limit: int, offset: int, as_json: bool) -> None:
     """检索快照。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     total = db.count_snapshots(forum=forum, strategy=strategy)
     rows = db.search_snapshots(forum=forum, strategy=strategy, limit=limit, offset=offset)
     if as_json:
@@ -962,7 +962,7 @@ def db_snapshots(cfg: AppConfig, forum: str, strategy: str, limit: int, offset: 
 @click.pass_obj
 def db_snapshot(cfg: AppConfig, snapshot_id: str, as_json: bool) -> None:
     """查看单个快照详情。"""
-    detail = ScholarDatabase(cfg.db_path).get_snapshot_detail(snapshot_id)
+    detail = AnalyticsDatabase(cfg.db_path).get_snapshot_detail(snapshot_id)
     if detail is None:
         raise click.ClickException(f"未找到快照: {snapshot_id}")
     if as_json:
@@ -1003,7 +1003,7 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
     if max(start_ts, end_ts) > (1 << 63) - 1:
         raise click.BadParameter("时间戳超出 64 位整数范围")
 
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     total = db.count_activity_events(forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts)
     rows = db.query_activity_events(
         forum=forum, user_key=user_key, start_ts=start_ts, end_ts=end_ts,
@@ -1022,7 +1022,7 @@ def db_events(cfg: AppConfig, forum: str, user_key: str, start: str, end: str, l
 @click.pass_obj
 def db_runs(cfg: AppConfig, kind: str, include_done: bool) -> None:
     """查看未完成的采集断点（可续采）。"""
-    rows = ScholarDatabase(cfg.db_path).list_runs(kind, include_done=include_done)
+    rows = AnalyticsDatabase(cfg.db_path).list_runs(kind, include_done=include_done)
     _print_rows(
         rows,
         [("run_key", "run_key"), ("kind", "类型"), ("stage", "阶段"),
@@ -1036,7 +1036,7 @@ def db_runs(cfg: AppConfig, kind: str, include_done: bool) -> None:
 @click.pass_obj
 def db_clear_run(cfg: AppConfig, run_key: str) -> None:
     """清除一个采集断点（下次将从零开始）。"""
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     if db.get_run(run_key) is None:
         raise click.ClickException(f"未找到断点: {run_key}（可用 `db runs` 查看）")
     db.clear_run(run_key)
@@ -1055,7 +1055,7 @@ def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str
     # 同时传入时 --clear 被静默忽略。
     if clear and delete_key:
         raise click.UsageError("--clear 与 --delete 不能同时使用")
-    db = ScholarDatabase(cfg.db_path)
+    db = AnalyticsDatabase(cfg.db_path)
     if delete_key:
         ok = db.delete_cache_entry(delete_key)
         if not ok:
@@ -1077,7 +1077,7 @@ def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str
 def db_sql(cfg: AppConfig, sql: str, limit: int) -> None:
     """执行只读 SQL（SELECT / WITH / PRAGMA）。"""
     try:
-        rows = ScholarDatabase(cfg.db_path).run_readonly_query(sql, limit=limit)
+        rows = AnalyticsDatabase(cfg.db_path).run_readonly_query(sql, limit=limit)
     except (ValueError, Exception) as exc:  # noqa: BLE001
         raise click.ClickException(str(exc)) from exc
     if not rows:
@@ -1099,7 +1099,7 @@ def db_delete_user(cfg: AppConfig, user_key: str, yes: bool) -> None:
     """删除一个用户档案（连同其发帖/关注/活动事件）。"""
     if not yes:
         raise click.ClickException(f"未确认删除用户 {user_key}；请加 --yes")
-    ok = ScholarDatabase(cfg.db_path).delete_user(user_key)
+    ok = AnalyticsDatabase(cfg.db_path).delete_user(user_key)
     if not ok:
         raise click.ClickException(f"未找到用户档案: {user_key}")
     console.print(f"[green]已删除[/green] {escape(str(user_key))}")
@@ -1113,7 +1113,7 @@ def db_delete_forum(cfg: AppConfig, forum_name: str, yes: bool) -> None:
     """删除一个吧的归档（快照/活动事件/覆盖/缓存）。"""
     if not yes:
         raise click.ClickException(f"未确认删除贴吧 {forum_name}；请加 --yes")
-    counts = ScholarDatabase(cfg.db_path).delete_forum(forum_name)
+    counts = AnalyticsDatabase(cfg.db_path).delete_forum(forum_name)
     if not counts or sum(int(v) for v in counts.values()) == 0:
         raise click.ClickException(f"未找到贴吧归档: {forum_name}")
     console.print(f"[green]已删除[/green] {escape(str(forum_name))}：{counts}")
@@ -1124,7 +1124,7 @@ def db_delete_forum(cfg: AppConfig, forum_name: str, yes: bool) -> None:
 def db_vacuum(cfg: AppConfig) -> None:
     """压缩数据库文件。"""
     try:
-        ScholarDatabase(cfg.db_path).vacuum()
+        AnalyticsDatabase(cfg.db_path).vacuum()
     except sqlite3.OperationalError as exc:
         raise click.ClickException(f"数据库忙，无法执行 VACUUM: {exc}") from exc
     console.print("[green]VACUUM 完成[/green]")
@@ -1142,10 +1142,10 @@ def serve(cfg: AppConfig, host: str, port: int) -> None:
 
     if not cfg.api_token and not _is_loopback(host):
         console.print(
-            f"[bold red]安全警告:[/bold red] 未设置 TIEBA_SCHOLAR_API_TOKEN，"
+            f"[bold red]安全警告:[/bold red] 未设置 TIEBA_ANALYTICS_API_TOKEN，"
             f"却绑定了非回环地址 {escape(host)}。"
             "所有接口（含 /api/v1/maintenance/* 的删除与只读 SQL）将对网络内任何客户端开放。"
-            "请设置 TIEBA_SCHOLAR_API_TOKEN 启用 Bearer 鉴权，或改回 --host 127.0.0.1。"
+            "请设置 TIEBA_ANALYTICS_API_TOKEN 启用 Bearer 鉴权，或改回 --host 127.0.0.1。"
         )
     # An IPv6 literal must be bracketed in a URL: http://::1:8000 is unparseable.
     shown = f"[{host}]" if ":" in host and not host.startswith("[") else host

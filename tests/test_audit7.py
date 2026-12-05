@@ -6,17 +6,17 @@ import asyncio
 import unittest
 from dataclasses import dataclass, field
 
-from tieba_scholar.collector.activity_history import (
+from tieba_analytics.collector.activity_history import (
     ActivityPeriod,
     ForumActivityHistoryCollector,
     temporal_activity_weight,
 )
-from tieba_scholar.collector.cache import _lock_key
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.concurrency import fetch_pages, has_page_error
-from tieba_scholar.collector.forum_collector import ForumCollector
-from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError
-from tieba_scholar.config import TiebaConfig
+from tieba_analytics.collector.cache import _lock_key
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.concurrency import fetch_pages, has_page_error
+from tieba_analytics.collector.forum_collector import ForumCollector
+from tieba_analytics.collector.gateway import TiebaGateway, UpstreamCollectionError
+from tieba_analytics.config import TiebaConfig
 
 from tests.test_activity_history import T0, FakeActivityClient
 
@@ -237,11 +237,11 @@ class TestSoftErrorPages(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from tieba_scholar.storage.database import ScholarDatabase
+        from tieba_analytics.storage.database import AnalyticsDatabase
 
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "a.db")
+            db = AnalyticsDatabase(Path(tmp) / "a.db")
 
             async def _run():
                 async with TiebaGateway(cfg, client_factory=SoftErrClient) as gw:
@@ -322,9 +322,9 @@ class TestPartialSampleBuffer(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from tieba_scholar.collector.cache import _PartialSampleBuffer
-        from tieba_scholar.models import FollowForumRecord, ForumMemberSample, UserProfile
-        from tieba_scholar.storage.database import ScholarDatabase
+        from tieba_analytics.collector.cache import _PartialSampleBuffer
+        from tieba_analytics.models import FollowForumRecord, ForumMemberSample, UserProfile
+        from tieba_analytics.storage.database import AnalyticsDatabase
 
         samples = []
         for i in range(5):
@@ -342,7 +342,7 @@ class TestPartialSampleBuffer(unittest.TestCase):
             )
 
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "b.db")
+            db = AnalyticsDatabase(Path(tmp) / "b.db")
             # Reference: one batch write.
             db.add_partial_samples("run:ref", samples)
             ref = db.load_partial_samples("run:ref")
@@ -366,9 +366,9 @@ class TestPartialSampleBuffer(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from tieba_scholar.collector.cache import _PartialSampleBuffer
-        from tieba_scholar.models import ForumMemberSample, UserProfile
-        from tieba_scholar.storage.database import ScholarDatabase
+        from tieba_analytics.collector.cache import _PartialSampleBuffer
+        from tieba_analytics.models import ForumMemberSample, UserProfile
+        from tieba_analytics.storage.database import AnalyticsDatabase
 
         def _sample(i: int) -> ForumMemberSample:
             return ForumMemberSample(
@@ -377,7 +377,7 @@ class TestPartialSampleBuffer(unittest.TestCase):
             )
 
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "p.db")
+            db = AnalyticsDatabase(Path(tmp) / "p.db")
             buf = _PartialSampleBuffer(db, "run:p", batch_size=2)
             buf.add(_sample(0), 0)
             buf.add(_sample(1), 1)

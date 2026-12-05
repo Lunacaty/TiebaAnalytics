@@ -13,9 +13,9 @@ if str(_ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from tieba_scholar.api.app import create_app
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.api.app import create_app
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.test_archive import _seed
 
@@ -30,7 +30,7 @@ class TestArchiveApi(unittest.TestCase):
             db_path=tmp / "api.db",
             output_dir=tmp / "out",
         )
-        _seed(ScholarDatabase(self.cfg.db_path))
+        _seed(AnalyticsDatabase(self.cfg.db_path))
         self.client = TestClient(create_app(self.cfg))
 
     def tearDown(self) -> None:

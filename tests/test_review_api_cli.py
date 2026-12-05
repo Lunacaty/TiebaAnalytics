@@ -16,10 +16,10 @@ if str(_ROOT) not in sys.path:
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-import tieba_scholar.api.app as api_app
-from tieba_scholar import cli as cli_mod
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.storage.database import ScholarDatabase
+import tieba_analytics.api.app as api_app
+from tieba_analytics import cli as cli_mod
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.mock_aiotieba import MockAioTiebaClient
 
@@ -39,7 +39,7 @@ class TestBug09Api(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app = api_app.create_app(_cfg(Path(tmp)), client_factory=MockAioTiebaClient)
             with TestClient(app) as client:
-                with mock.patch.object(ScholarDatabase, "vacuum",
+                with mock.patch.object(AnalyticsDatabase, "vacuum",
                                        side_effect=sqlite3.OperationalError("database is locked")):
                     res = client.post("/api/v1/maintenance/vacuum")
             self.assertEqual(res.status_code, 503)
@@ -51,7 +51,7 @@ class TestBug09Api(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app = api_app.create_app(_cfg(Path(tmp)), client_factory=MockAioTiebaClient)
             with TestClient(app) as client:
-                with mock.patch.object(ScholarDatabase, "rebuild_fts",
+                with mock.patch.object(AnalyticsDatabase, "rebuild_fts",
                                        side_effect=sqlite3.OperationalError("database is locked")):
                     res = client.post("/api/v1/maintenance/fts/rebuild")
             # Either 503 (locked) or 409 (FTS unavailable in this interpreter);
@@ -84,7 +84,7 @@ class TestBug08GlobalBusyHandler(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app = api_app.create_app(_cfg(Path(tmp)), client_factory=MockAioTiebaClient)
             with TestClient(app) as client:
-                with mock.patch.object(ScholarDatabase, "delete_user",
+                with mock.patch.object(AnalyticsDatabase, "delete_user",
                                        side_effect=sqlite3.OperationalError("database is locked")):
                     res = client.delete("/api/v1/maintenance/users/tb.1.x")
             self.assertEqual(res.status_code, 503)  # 不再裸 500
@@ -95,7 +95,7 @@ class TestBug09Cli(unittest.TestCase):
     def test_vacuum_locked_is_click_exception(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))
-            with mock.patch.object(cli_mod, "ScholarDatabase") as db_cls:
+            with mock.patch.object(cli_mod, "AnalyticsDatabase") as db_cls:
                 db_cls.return_value.vacuum.side_effect = sqlite3.OperationalError("database is locked")
                 result = CliRunner().invoke(cli_mod.db_vacuum, obj=cfg)
         self.assertNotEqual(result.exit_code, 0)
@@ -104,7 +104,7 @@ class TestBug09Cli(unittest.TestCase):
     def test_rebuild_fts_locked_is_click_exception(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))
-            with mock.patch.object(cli_mod, "ScholarDatabase") as db_cls:
+            with mock.patch.object(cli_mod, "AnalyticsDatabase") as db_cls:
                 db_cls.return_value._fts_enabled = True
                 db_cls.return_value.rebuild_fts.side_effect = sqlite3.OperationalError("database is locked")
                 result = CliRunner().invoke(cli_mod.db_rebuild_fts, obj=cfg)

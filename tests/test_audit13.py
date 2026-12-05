@@ -17,23 +17,23 @@ if str(_ROOT) not in sys.path:
 
 import numpy as np
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.analytics.affinity import CompositionTable, classical_mds, correspondence_analysis
-from tieba_scholar.analytics.metrics import pielou_evenness, wilson_ci
-from tieba_scholar.cli import _is_loopback
-from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
-from tieba_scholar.collector.forum_collector import FAILURE_ABORT_RATIO
-from tieba_scholar.collector.gateway import UpstreamCollectionError
-from tieba_scholar.collector.history_collector import ForumHistoryDataset
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.models import FollowForumRecord, UserProfile
-from tieba_scholar.reporting.report_generator import _md_block
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.analytics.affinity import CompositionTable, classical_mds, correspondence_analysis
+from tieba_analytics.analytics.metrics import pielou_evenness, wilson_ci
+from tieba_analytics.cli import _is_loopback
+from tieba_analytics.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
+from tieba_analytics.collector.forum_collector import FAILURE_ABORT_RATIO
+from tieba_analytics.collector.gateway import UpstreamCollectionError
+from tieba_analytics.collector.history_collector import ForumHistoryDataset
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.models import FollowForumRecord, UserProfile
+from tieba_analytics.reporting.report_generator import _md_block
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
-def _tmp_db() -> tuple[tempfile.TemporaryDirectory, ScholarDatabase]:
+def _tmp_db() -> tuple[tempfile.TemporaryDirectory, AnalyticsDatabase]:
     tmp = tempfile.TemporaryDirectory()
-    return tmp, ScholarDatabase(Path(tmp.name) / "audit12.db")
+    return tmp, AnalyticsDatabase(Path(tmp.name) / "audit12.db")
 
 
 class TestDb03Fts5Readable(unittest.TestCase):
@@ -106,7 +106,7 @@ class TestApi01AuthBytes(unittest.TestCase):
     def test_raw_utf8_header_is_401(self) -> None:
         from fastapi.testclient import TestClient
 
-        from tieba_scholar.api.app import create_app
+        from tieba_analytics.api.app import create_app
         from tests.mock_aiotieba import MockAioTiebaClient
 
         tmp = tempfile.TemporaryDirectory()
@@ -171,7 +171,7 @@ class TestCol02RemapCoversStoredKey(unittest.TestCase):
     def test_build_path_is_importable(self) -> None:
         import inspect
 
-        from tieba_scholar.collector import activity_history as ah
+        from tieba_analytics.collector import activity_history as ah
 
         source = inspect.getsource(ah)
         self.assertIn('entry.get("user_key")', source)
@@ -191,7 +191,7 @@ class TestCol07CheckpointKept(unittest.TestCase):
     def test_incomplete_run_keeps_partial_cache(self) -> None:
         import inspect
 
-        from tieba_scholar.collector import cache as cache_mod
+        from tieba_analytics.collector import cache as cache_mod
 
         source = inspect.getsource(cache_mod.CollectionService.member_history)
         self.assertIn("if not incomplete:", source)
@@ -210,7 +210,7 @@ class TestCol10GatewayRetry(unittest.TestCase):
     """COL-10: local programming errors are never retried."""
 
     def test_type_error_is_not_wrapped_as_upstream(self) -> None:
-        from tieba_scholar.collector.gateway import TiebaGateway
+        from tieba_analytics.collector.gateway import TiebaGateway
 
         async def run() -> None:
             gateway = TiebaGateway(TiebaConfig(max_retries=2))
@@ -225,7 +225,7 @@ class TestCol10GatewayRetry(unittest.TestCase):
         asyncio.run(run())
 
     def test_permanent_error_is_not_retried(self) -> None:
-        from tieba_scholar.collector.gateway import TiebaGateway
+        from tieba_analytics.collector.gateway import TiebaGateway
 
         calls = {"n": 0}
 
@@ -268,9 +268,9 @@ class TestAi03Quota(unittest.TestCase):
     """AI-03: replies keep a floor of the sample quota."""
 
     def test_threads_do_not_starve_posts(self) -> None:
-        from tieba_scholar.ai.profiler import AIProfiler
-        from tieba_scholar.analytics.user_stats import analyze_user_dataset
-        from tieba_scholar.models import UserDataset, UserPostRecord, UserThreadRecord
+        from tieba_analytics.ai.profiler import AIProfiler
+        from tieba_analytics.analytics.user_stats import analyze_user_dataset
+        from tieba_analytics.models import UserDataset, UserPostRecord, UserThreadRecord
 
         dataset = UserDataset(profile=UserProfile(portrait="tb.1.a", user_name="a"))
         dataset.threads = [

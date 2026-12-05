@@ -9,17 +9,17 @@ from pathlib import Path
 
 import numpy as np
 
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.models import (
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserDataset,
     UserProfile,
 )
-from tieba_scholar.reporting import charts
-from tieba_scholar.reporting.report_generator import (
+from tieba_analytics.reporting import charts
+from tieba_analytics.reporting.report_generator import (
     generate_forum_markdown_report,
     generate_user_markdown_report,
 )

@@ -12,9 +12,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
-from tieba_scholar.collector.forum_collector import ForumCollector
-from tieba_scholar.models import (
+from tieba_analytics.collector.activity_history import ForumActivityHistoryCollector
+from tieba_analytics.collector.forum_collector import ForumCollector
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
@@ -23,12 +23,12 @@ from tieba_scholar.models import (
     UserProfile,
     UserThreadRecord,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 def _tmp_db(name: str = "review_storage.db"):
     tmp = tempfile.TemporaryDirectory()
-    return tmp, ScholarDatabase(Path(tmp.name) / name)
+    return tmp, AnalyticsDatabase(Path(tmp.name) / name)
 
 
 class TestBug01StrongRowWins(unittest.TestCase):
@@ -361,7 +361,7 @@ class TestPatchAuditPartialPayloadMerge(unittest.TestCase):
 
     def test_payload_values_survive_when_users_row_field_empty(self) -> None:
         tmp, db = _tmp_db("review_storage_ps2.db")
-        orig = ScholarDatabase._absorb_legacy_users
+        orig = AnalyticsDatabase._absorb_legacy_users
         try:
             weak = UserProfile(user_id=100, user_name="alice")
             db.upsert_user(weak)
@@ -374,7 +374,7 @@ class TestPatchAuditPartialPayloadMerge(unittest.TestCase):
             def _drift(self, conn, key, legacy_keys):
                 conn.execute("UPDATE users SET user_name = '' WHERE user_key = ?", (key,))
                 return orig(self, conn, key, legacy_keys)
-            ScholarDatabase._absorb_legacy_users = _drift
+            AnalyticsDatabase._absorb_legacy_users = _drift
             db.upsert_user(UserProfile(portrait="tb.1.ddd", user_id=100, user_name="alice"))
 
             samples = db.load_partial_samples("run-2")
@@ -384,7 +384,7 @@ class TestPatchAuditPartialPayloadMerge(unittest.TestCase):
             self.assertEqual(samples[0].profile.user_name, "alice")
             self.assertEqual(samples[0].profile.portrait, "tb.1.ddd")
         finally:
-            ScholarDatabase._absorb_legacy_users = orig
+            AnalyticsDatabase._absorb_legacy_users = orig
             tmp.cleanup()
 
 

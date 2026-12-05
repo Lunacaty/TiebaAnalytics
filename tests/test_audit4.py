@@ -9,18 +9,18 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from tieba_scholar.analytics.affinity import analyze_affinity, axis_projection, build_composition_table
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
-from tieba_scholar.analytics.metrics import (
+from tieba_analytics.analytics.affinity import analyze_affinity, axis_projection, build_composition_table
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
+from tieba_analytics.analytics.metrics import (
     descriptive_stats,
     gini_coefficient,
     herfindahl_index,
     pielou_evenness,
 )
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.api.app import create_app
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.models import (
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.api.app import create_app
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
@@ -149,7 +149,7 @@ class TestReplyTruncation(unittest.TestCase):
         import asyncio
         from types import SimpleNamespace
 
-        from tieba_scholar.collector.activity_history import (
+        from tieba_analytics.collector.activity_history import (
             ActivityPeriod,
             ForumActivityHistoryCollector,
         )

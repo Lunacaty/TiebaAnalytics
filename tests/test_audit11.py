@@ -16,23 +16,23 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.analytics.affinity import (
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.analytics.affinity import (
     CompositionTable,
     _aitchison,
     _aitchison_ceiling,
     correspondence_analysis,
 )
-from tieba_scholar.cli import _is_loopback
-from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.forum_collector import _level_of
-from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError
-from tieba_scholar.collector.history_collector import ForumHistoryDataset
-from tieba_scholar.collector.serialization import sample_from_dict
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig
-from tieba_scholar.reporting.report_generator import _md_block
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.cli import _is_loopback
+from tieba_analytics.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.forum_collector import _level_of
+from tieba_analytics.collector.gateway import TiebaGateway, UpstreamCollectionError
+from tieba_analytics.collector.history_collector import ForumHistoryDataset
+from tieba_analytics.collector.serialization import sample_from_dict
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig
+from tieba_analytics.reporting.report_generator import _md_block
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.mock_aiotieba import MockAioTiebaClient
 
@@ -61,7 +61,7 @@ class TestBug01SoftErrors(unittest.TestCase):
     """BUG-01: privacy-hidden / missing users must not be retried as network errors."""
 
     def test_user_collector_passes_allow_soft_errors(self) -> None:
-        from tieba_scholar.collector import user_collector as uc
+        from tieba_analytics.collector import user_collector as uc
 
         source = inspect.getsource(uc)
         for needle in (
@@ -92,7 +92,7 @@ class TestBug01SoftErrors(unittest.TestCase):
 
     def test_hidden_user_resolves_to_empty_profile(self) -> None:
         """A hidden user must not surface as a transient network error."""
-        from tieba_scholar.collector.user_collector import UserCollector
+        from tieba_analytics.collector.user_collector import UserCollector
 
         async def run() -> None:
             gateway = TiebaGateway(TiebaConfig(max_retries=0))
@@ -115,7 +115,7 @@ class TestBug02Bug03AliasUpgrades(unittest.TestCase):
     """BUG-02/03: multi-hop alias upgrades must land on the final canonical key."""
 
     def test_alias_upgrade_overwrites_instead_of_setdefault(self) -> None:
-        from tieba_scholar.collector import activity_history as ah
+        from tieba_analytics.collector import activity_history as ah
 
         source = inspect.getsource(ah)
         self.assertNotIn("self._alias_upgrades.setdefault(alias, canonical)", source)
@@ -210,7 +210,7 @@ class TestBug05PragmaTableFunctions(unittest.TestCase):
 
     def test_select_from_pragma_table_function_is_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "p.db")
+            db = AnalyticsDatabase(Path(tmp) / "p.db")
             for sql in (
                 "SELECT * FROM pragma_database_list",
                 "WITH x AS (SELECT * FROM pragma_database_list) SELECT * FROM x",
@@ -221,13 +221,13 @@ class TestBug05PragmaTableFunctions(unittest.TestCase):
 
     def test_whitelisted_queries_still_work(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "p.db")
+            db = AnalyticsDatabase(Path(tmp) / "p.db")
             self.assertTrue(db.run_readonly_query("PRAGMA table_info(users)"))
             self.assertEqual(db.run_readonly_query("SELECT 1 AS x"), [{"x": 1}])
             self.assertEqual(db.run_readonly_query("SELECT forum_name FROM forum_snapshots"), [])
 
     def test_authorizer_denies_non_whitelisted_pragma(self) -> None:
-        from tieba_scholar.storage.database import _readonly_authorizer
+        from tieba_analytics.storage.database import _readonly_authorizer
 
         deny = _readonly_authorizer(sqlite3.SQLITE_PRAGMA, "database_list", None, "main", None)
         allow = _readonly_authorizer(sqlite3.SQLITE_PRAGMA, "table_info", None, "main", None)
@@ -259,7 +259,7 @@ class TestBug07IntBounds(unittest.TestCase):
     """BUG-07: sample_per_period must respect the SQLite int64 bound."""
 
     def test_api_schema_uses_int64_bound(self) -> None:
-        from tieba_scholar.api import app as app_module
+        from tieba_analytics.api import app as app_module
 
         schema = app_module.ActivityHistoryRequest.model_json_schema()
         self.assertEqual(
@@ -269,7 +269,7 @@ class TestBug07IntBounds(unittest.TestCase):
     def test_cli_rejects_above_int64(self) -> None:
         from click.testing import CliRunner
 
-        from tieba_scholar.cli import main as cli_main
+        from tieba_analytics.cli import main as cli_main
 
         runner = CliRunner()
         result = runner.invoke(
@@ -293,7 +293,7 @@ class TestBug08RuntimeCleanup(unittest.TestCase):
     """BUG-08: a failed _astart must not leak the collection thread."""
 
     def test_failed_start_closes_thread_and_loop(self) -> None:
-        from tieba_scholar.api.app import _CollectionRuntime
+        from tieba_analytics.api.app import _CollectionRuntime
 
         async def boom(self) -> None:
             raise RuntimeError("boom")
@@ -301,7 +301,7 @@ class TestBug08RuntimeCleanup(unittest.TestCase):
         async def run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 cfg = _cfg(Path(tmp))
-                db = ScholarDatabase(cfg.db_path)
+                db = AnalyticsDatabase(cfg.db_path)
                 runtime = _CollectionRuntime(cfg, db, client_factory=MockAioTiebaClient)
                 original = _CollectionRuntime._astart
                 _CollectionRuntime._astart = boom
@@ -357,12 +357,12 @@ class TestBug10CacheTypeGuards(unittest.TestCase):
 
     def test_service_survives_corrupt_cache_entry(self) -> None:
         """A cache row holding JSON null must not crash the run."""
-        from tieba_scholar.collector.history_collector import ForumHistoryCollector
-        from tieba_scholar.collector.user_collector import UserCollector
+        from tieba_analytics.collector.history_collector import ForumHistoryCollector
+        from tieba_analytics.collector.user_collector import UserCollector
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))
-            db = ScholarDatabase(cfg.db_path)
+            db = AnalyticsDatabase(cfg.db_path)
             db.put_cache("hist", "forum_history", {"forum_name": "显卡"})
             self.assertIsNotNone(db.get_cache("hist"))
             # Corner the corrupted payload directly: valid JSON, not an object.
@@ -427,7 +427,7 @@ class TestBug13CallbackSignature(unittest.TestCase):
     """BUG-13: on_cohort is invoked with (cohort, failed)."""
 
     def test_on_cohort_annotation_matches_call_site(self) -> None:
-        from tieba_scholar.collector import history_collector as hc
+        from tieba_analytics.collector import history_collector as hc
 
         source = inspect.getsource(hc)
         self.assertIn("on_cohort: Callable[[CohortData, int], None] | None = None", source)

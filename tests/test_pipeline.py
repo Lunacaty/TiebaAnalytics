@@ -12,24 +12,24 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from tieba_scholar.ai.profiler import AIProfiler
-from tieba_scholar.analytics.forum_stats import (
+from tieba_analytics.ai.profiler import AIProfiler
+from tieba_analytics.analytics.forum_stats import (
     analyze_forum_snapshot,
     compare_forum_snapshots,
     export_cooccurrence_gexf,
 )
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.collector.forum_collector import ForumCollector
-from tieba_scholar.collector.gateway import TiebaGateway
-from tieba_scholar.collector.user_collector import UserCollector
-from tieba_scholar.config import LLMConfig, TiebaConfig
-from tieba_scholar.reporting.report_generator import (
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.collector.forum_collector import ForumCollector
+from tieba_analytics.collector.gateway import TiebaGateway
+from tieba_analytics.collector.user_collector import UserCollector
+from tieba_analytics.config import LLMConfig, TiebaConfig
+from tieba_analytics.reporting.report_generator import (
     generate_forum_html_report,
     generate_forum_markdown_report,
     generate_user_html_report,
     generate_user_markdown_report,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.mock_aiotieba import MockAioTiebaClient
 
@@ -41,7 +41,7 @@ class TestEndToEndPipeline(unittest.TestCase):
     async def _run_async(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            db = ScholarDatabase(tmp_path / "scholar.db")
+            db = AnalyticsDatabase(tmp_path / "analytics.db")
             tb_cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=200.0)
             profiler = AIProfiler(LLMConfig(provider="offline"))
 

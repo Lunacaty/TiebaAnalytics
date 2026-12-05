@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,25 @@ def _env_str(name: str, default: str = "") -> str:
         return default
     value = value.strip()
     return value if value else default
+
+
+# Renamed from TIEBA_SCHOLAR_API_TOKEN; the old name still works but warns.
+LEGACY_API_TOKEN_ENV = "TIEBA_SCHOLAR_API_TOKEN"
+
+
+def _env_str_deprecated(name: str, legacy: str, default: str = "") -> str:
+    """Read ``name``, falling back to the deprecated ``legacy`` variable."""
+    value = _env_str(name, "")
+    if value:
+        return value
+    legacy_value = _env_str(legacy, "")
+    if legacy_value:
+        warnings.warn(
+            f"{legacy} 已弃用，请改用 {name}；旧名称将在后续版本移除。",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    return legacy_value or default
 
 
 def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
@@ -235,7 +255,7 @@ class LLMConfig:
 class AppConfig:
     tieba: TiebaConfig = field(default_factory=TiebaConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
-    db_path: Path = Path("data/tieba_scholar.db")
+    db_path: Path = Path("data/tieba_analytics.db")
     output_dir: Path = Path("outputs")
     api_token: str = field(default="", repr=False)
 
@@ -282,7 +302,9 @@ class AppConfig:
                 temperature=_env_float("LLM_TEMPERATURE", 0.2),
                 timeout=_env_float("LLM_TIMEOUT", 60.0),
             ),
-            db_path=Path(_env_str("TIEBA_DB_PATH", "data/tieba_scholar.db")),
+            db_path=Path(_env_str("TIEBA_DB_PATH", "data/tieba_analytics.db")),
             output_dir=Path(_env_str("TIEBA_OUTPUT_DIR", "outputs")),
-            api_token=_env_str("TIEBA_SCHOLAR_API_TOKEN"),
+            api_token=_env_str_deprecated(
+                "TIEBA_ANALYTICS_API_TOKEN", LEGACY_API_TOKEN_ENV
+            ),
         )

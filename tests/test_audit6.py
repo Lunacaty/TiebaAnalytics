@@ -6,27 +6,27 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tieba_scholar.analytics.affinity import (
+from tieba_analytics.analytics.affinity import (
     analyze_affinity,
     build_composition_table,
     centrifugality,
     pairwise_affinity,
 )
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot
-from tieba_scholar.collector.activity_history import ActivityPeriod
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.forum_collector import ForumCollector
-from tieba_scholar.models import (
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot
+from tieba_analytics.collector.activity_history import ActivityPeriod
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.forum_collector import ForumCollector
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,
 )
-from tieba_scholar.reporting.report_generator import (
+from tieba_analytics.reporting.report_generator import (
     _normalize_forum_ai,
     generate_forum_markdown_report,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 def _sample(idx: int, follows: dict[str, int]) -> ForumMemberSample:
@@ -44,7 +44,7 @@ def _sample(idx: int, follows: dict[str, int]) -> ForumMemberSample:
 class TestCacheMissingProfile(unittest.TestCase):
     def test_missing_user_does_not_crash(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "c.db")
+            db = AnalyticsDatabase(Path(tmp) / "c.db")
             p = UserProfile(user_id=1, portrait="tb.1.u1", user_name="u1")
             db.save_profile_and_follows(p, [FollowForumRecord(user_key="tb.1.u1", fname="X", level=8)])
             db.add_activity_events(

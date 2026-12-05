@@ -6,11 +6,11 @@ import asyncio
 import json
 import unittest
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.ai.profiler import AIProfiler, _wrap_untrusted
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.config import LLMConfig
-from tieba_scholar.models import UserDataset, UserProfile
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.ai.profiler import AIProfiler, _wrap_untrusted
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.config import LLMConfig
+from tieba_analytics.models import UserDataset, UserProfile
 
 
 class TestLLMConfigDefaults(unittest.TestCase):

@@ -13,11 +13,11 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from tieba_scholar.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.gateway import TiebaGateway
-from tieba_scholar.config import TiebaConfig
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.collector.activity_history import ActivityPeriod, ForumActivityHistoryCollector
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.gateway import TiebaGateway
+from tieba_analytics.config import TiebaConfig
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 from tests.test_activity_history import T0, FakeActivityClient
 from tests.test_history import FakePagedClient
@@ -47,7 +47,7 @@ class TestCollectionCache(unittest.TestCase):
     def test_forum_composition_reuse(self) -> None:
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "cache.db")
+            db = AnalyticsDatabase(Path(tmp) / "cache.db")
             client = CountingPagedClient()
 
             async def _run():
@@ -72,7 +72,7 @@ class TestCollectionCache(unittest.TestCase):
     def test_forum_refresh_forces_recollect(self) -> None:
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "cache.db")
+            db = AnalyticsDatabase(Path(tmp) / "cache.db")
             client = CountingPagedClient()
 
             async def _run():
@@ -91,7 +91,7 @@ class TestCollectionCache(unittest.TestCase):
     def test_activity_archive_reuse(self) -> None:
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "cache.db")
+            db = AnalyticsDatabase(Path(tmp) / "cache.db")
             client = CountingActivityClient()
             periods = [
                 ActivityPeriod("P1", T0, T0 + 1000),
@@ -125,7 +125,7 @@ class TestCollectionCache(unittest.TestCase):
     def test_non_contiguous_periods_not_cached_as_continuous(self) -> None:
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "cache.db")
+            db = AnalyticsDatabase(Path(tmp) / "cache.db")
             client = CountingActivityClient()
             periods = [
                 ActivityPeriod("P1", T0, T0 + 1000),
@@ -167,7 +167,7 @@ class TestMemberHistoryResume(unittest.TestCase):
     def test_resume_keeps_truncated_and_skips_cache(self) -> None:
         cfg = TiebaConfig(max_concurrency=4, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "cache.db")
+            db = AnalyticsDatabase(Path(tmp) / "cache.db")
             client = FailingFollowClient()
 
             # Cohort 1 = oldest five = hist010..hist014 (uids 70010..70014).
@@ -215,7 +215,7 @@ class TestMemberHistoryResume(unittest.TestCase):
         """BUG-10: a max_pages cut-off is normal coverage, so caching is allowed."""
         cfg = TiebaConfig(max_concurrency=4, rate_limit_per_sec=500.0)
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "cache.db")
+            db = AnalyticsDatabase(Path(tmp) / "cache.db")
 
             async def _run():
                 client = FakePagedClient(total_pages=600, per_page=5)
@@ -236,7 +236,7 @@ class TestMemberHistoryResume(unittest.TestCase):
 
 class TestGeometricCenter(unittest.TestCase):
     def test_center_is_nearest_to_centroid(self) -> None:
-        from tieba_scholar.analytics.affinity import geometric_center
+        from tieba_analytics.analytics.affinity import geometric_center
 
         coords = {"A": [0.0, 0.0], "B": [1.0, 0.0], "C": [10.0, 10.0]}
         # centroid ≈ (3.67, 3.33); B is nearest among A/B/C

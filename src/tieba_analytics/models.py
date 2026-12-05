@@ -1,4 +1,4 @@
-"""Core domain dataclasses for TiebaScholar."""
+"""Core domain dataclasses for Tieba Analytics."""
 
 from __future__ import annotations
 

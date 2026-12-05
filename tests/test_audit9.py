@@ -11,19 +11,19 @@ from pathlib import Path
 
 import numpy as np
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.analytics.affinity import CompositionTable, analyze_affinity, distance_matrix
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.config import LLMConfig, TiebaConfig, load_dotenv
-from tieba_scholar.models import (
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.analytics.affinity import CompositionTable, analyze_affinity, distance_matrix
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot, compare_forum_snapshots
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.config import LLMConfig, TiebaConfig, load_dotenv
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserDataset,
     UserProfile,
 )
-from tieba_scholar.reporting.report_generator import (
+from tieba_analytics.reporting.report_generator import (
     _md_block,
     generate_user_markdown_report,
 )

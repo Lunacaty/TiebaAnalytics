@@ -11,18 +11,18 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.analytics.history_stats import CohortData, analyze_history
-from tieba_scholar.collector.activity_history import ActivityPeriod
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.config import AppConfig
-from tieba_scholar.models import (
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.analytics.history_stats import CohortData, analyze_history
+from tieba_analytics.collector.activity_history import ActivityPeriod
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.config import AppConfig
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
     UserProfile,
 )
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 
 def _profile(key: str, *, hidden: bool = False) -> UserProfile:
@@ -37,7 +37,7 @@ def _profile(key: str, *, hidden: bool = False) -> UserProfile:
 class TestDatabaseAudit2(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.db = ScholarDatabase(Path(self._tmp.name) / "a.db")
+        self.db = AnalyticsDatabase(Path(self._tmp.name) / "a.db")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -106,7 +106,7 @@ class TestDatabaseAudit2(unittest.TestCase):
 class TestEventRemap(unittest.TestCase):
     def test_event_with_resolved_key_loads_profile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "e.db")
+            db = AnalyticsDatabase(Path(tmp) / "e.db")
             p = _profile("tb.1.resolved")
             db.save_profile_and_follows(p, [FollowForumRecord(user_key=p.canonical_key, fname="X", level=6)])
             # Event carries the resolved user_key but an empty portrait.
@@ -162,7 +162,7 @@ class TestOllamaDefault(unittest.TestCase):
 
 class TestTemporalWeight(unittest.TestCase):
     def test_burst_damped_vs_spread(self) -> None:
-        from tieba_scholar.collector.activity_history import temporal_activity_weight
+        from tieba_analytics.collector.activity_history import temporal_activity_weight
 
         base = 1_700_000_000
         window = 8 * 3600
@@ -180,10 +180,10 @@ class TestSampleCaps(unittest.TestCase):
     def test_defaults_are_7000_and_member_cap_12000(self) -> None:
         import inspect
 
-        from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
-        from tieba_scholar.collector.forum_collector import ForumCollector
-        from tieba_scholar.collector.history_collector import ForumHistoryCollector
-        from tieba_scholar.config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_SAMPLES
+        from tieba_analytics.collector.activity_history import ForumActivityHistoryCollector
+        from tieba_analytics.collector.forum_collector import ForumCollector
+        from tieba_analytics.collector.history_collector import ForumHistoryCollector
+        from tieba_analytics.config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_SAMPLES
 
         self.assertEqual(DEFAULT_SAMPLE_CAP, 7000)
         self.assertEqual(MAX_MEMBER_SAMPLES, 12000)
@@ -205,9 +205,9 @@ class TestSampleCaps(unittest.TestCase):
     def test_member_cap_samples_uniformly(self) -> None:
         import asyncio
 
-        from tieba_scholar.collector.forum_collector import ForumCollector
-        from tieba_scholar.collector.gateway import TiebaGateway
-        from tieba_scholar.config import TiebaConfig
+        from tieba_analytics.collector.forum_collector import ForumCollector
+        from tieba_analytics.collector.gateway import TiebaGateway
+        from tieba_analytics.config import TiebaConfig
         from tests.mock_aiotieba import MockAioTiebaClient
 
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)
@@ -227,7 +227,7 @@ class TestSampleCaps(unittest.TestCase):
 class TestResumeCheckpoints(unittest.TestCase):
     def test_run_and_partial_samples(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "r.db")
+            db = AnalyticsDatabase(Path(tmp) / "r.db")
             db.start_run("run:test", "forum_composition", {"a": 1})
             p = _profile("tb.1.u1")
             sample = ForumMemberSample(
@@ -252,9 +252,9 @@ class TestResumeCheckpoints(unittest.TestCase):
     def test_forum_collector_resumes_and_skips_existing(self) -> None:
         import asyncio
 
-        from tieba_scholar.collector.forum_collector import ForumCollector
-        from tieba_scholar.collector.gateway import TiebaGateway
-        from tieba_scholar.config import TiebaConfig
+        from tieba_analytics.collector.forum_collector import ForumCollector
+        from tieba_analytics.collector.gateway import TiebaGateway
+        from tieba_analytics.config import TiebaConfig
         from tests.mock_aiotieba import MockAioTiebaClient
 
         cfg = TiebaConfig(max_concurrency=8, rate_limit_per_sec=500.0)

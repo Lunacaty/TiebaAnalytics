@@ -15,18 +15,18 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tieba_scholar.ai.llm_client import _extract_json_block
-from tieba_scholar.ai.profiler import _validate_forum_result, _validate_user_result, AIProfiler
-from tieba_scholar.analytics.affinity import centrality
-from tieba_scholar.analytics.forum_stats import analyze_forum_snapshot
-from tieba_scholar.analytics.metrics import shannon_entropy
-from tieba_scholar.analytics.user_stats import analyze_user_dataset
-from tieba_scholar.collector.cache import CollectionService
-from tieba_scholar.collector.concurrency import run_bounded
-from tieba_scholar.collector.gateway import TiebaGateway, _PermanentUpstreamError
-from tieba_scholar.collector.user_collector import UserCollector
-from tieba_scholar.config import AppConfig, LLMConfig, TiebaConfig, load_dotenv
-from tieba_scholar.models import (
+from tieba_analytics.ai.llm_client import _extract_json_block
+from tieba_analytics.ai.profiler import _validate_forum_result, _validate_user_result, AIProfiler
+from tieba_analytics.analytics.affinity import centrality
+from tieba_analytics.analytics.forum_stats import analyze_forum_snapshot
+from tieba_analytics.analytics.metrics import shannon_entropy
+from tieba_analytics.analytics.user_stats import analyze_user_dataset
+from tieba_analytics.collector.cache import CollectionService
+from tieba_analytics.collector.concurrency import run_bounded
+from tieba_analytics.collector.gateway import TiebaGateway, _PermanentUpstreamError
+from tieba_analytics.collector.user_collector import UserCollector
+from tieba_analytics.config import AppConfig, LLMConfig, TiebaConfig, load_dotenv
+from tieba_analytics.models import (
     FollowForumRecord,
     ForumMemberSample,
     ForumSnapshotMeta,
@@ -35,20 +35,20 @@ from tieba_scholar.models import (
     UserRelationRecord,
     UserThreadRecord,
 )
-from tieba_scholar.reporting.report_generator import _md_block
-from tieba_scholar.reporting.charts import plot_forum_level_distribution
-from tieba_scholar.cli import _safe_name
-from tieba_scholar.reporting.report_generator import _md_block
-from tieba_scholar.reporting.charts import plot_forum_level_distribution
-from tieba_scholar.cli import _safe_name
-from tieba_scholar.storage.database import ScholarDatabase
+from tieba_analytics.reporting.report_generator import _md_block
+from tieba_analytics.reporting.charts import plot_forum_level_distribution
+from tieba_analytics.cli import _safe_name
+from tieba_analytics.reporting.report_generator import _md_block
+from tieba_analytics.reporting.charts import plot_forum_level_distribution
+from tieba_analytics.cli import _safe_name
+from tieba_analytics.storage.database import AnalyticsDatabase
 
 FENCE = chr(96) * 3
 
 
-def _tmp_db() -> tuple[tempfile.TemporaryDirectory, ScholarDatabase]:
+def _tmp_db() -> tuple[tempfile.TemporaryDirectory, AnalyticsDatabase]:
     tmp = tempfile.TemporaryDirectory()
-    return tmp, ScholarDatabase(Path(tmp.name) / "audit15.db")
+    return tmp, AnalyticsDatabase(Path(tmp.name) / "audit15.db")
 
 
 def _profile(uid: int = 1) -> UserProfile:
@@ -104,7 +104,7 @@ class TestC02RetryBatchReplacement(unittest.TestCase):
 
     def test_resume_replaces_and_never_skips(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ScholarDatabase(Path(tmp) / "c02.db")
+            db = AnalyticsDatabase(Path(tmp) / "c02.db")
             client = _FlakyHistoryClient()
             key = "member_history:断层吧|c3|s5|p10|f1"
             partial_key = "partial:run:" + key
@@ -384,10 +384,10 @@ class TestM10FtsEqualLengthDrift(unittest.TestCase):
             finally:
                 raw.close()
             # _FTS_CHECKED 是进程级缓存：清除以模拟新进程首次打开。
-            from tieba_scholar.storage import database as _db_mod
+            from tieba_analytics.storage import database as _db_mod
 
             _db_mod._FTS_CHECKED.clear()
-            db2 = ScholarDatabase(db.db_path)
+            db2 = AnalyticsDatabase(db.db_path)
             rows = db2.run_readonly_query("SELECT user_key FROM users_fts WHERE users_fts MATCH 'BBB'")
             self.assertEqual(len(rows), 1)
         finally:

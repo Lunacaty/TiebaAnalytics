@@ -126,14 +126,14 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
         if name == "activity_window_hours":
             value = float(value)
         # BUG-06: 锁键与采集层钳制口径一致（_lock_key 读的是原始入参）。
-        if name == "rn":
+        if name == "rn" and value is not None:
             value = max(2, min(30, int(value)))
-        if name == "comment_limit":
+        if name == "comment_limit" and value is not None:
             value = max(1, min(50, int(value)))
-        if name == "max_reply_pages":
+        if name == "max_reply_pages" and value is not None:
             value = max(1, int(value))
-        if name == "activity_window_hours":
-            value = min(max(value, 1.0), 87600.0)
+        if name == "activity_window_hours" and value is not None:
+            value = min(max(float(value), 1.0), 87600.0)
         if name in ("identifier",) and value is not None:
             value = str(value)
         if name == "periods" and isinstance(value, (list, tuple)):

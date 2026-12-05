@@ -104,11 +104,6 @@ def _top_level_json_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-#: A complete reasoning block (<think ...> ... </think>); removal is only safe
-#: when it does not sit inside a JSON object (see _strip_think_outside_json).
-_THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
-
-
 def _strip_think_outside_json(text: str) -> tuple[str, bool]:
     """Remove complete think blocks that sit OUTSIDE every top-level JSON object.
 

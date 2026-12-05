@@ -135,28 +135,56 @@ def descriptive_stats(values: Sequence[float]) -> dict[str, float]:
             "p90": 0.0,
             "max": 0.0,
         }
-    q25, med, q75, p90 = np.percentile(arr, [25, 50, 75, 90])
-    # M-08: 大有限浮点（如 1e200）直接求 mean/std 会上溢为 inf，破坏
-    # json.dumps(allow_nan=False)。按 max(|x|) 缩放后再乘回，真值不变。
+    # M-08: 大有限浮点（如 1e200）直接求 mean/std/分位数会上溢为 inf，破坏
+    # json.dumps(allow_nan=False)。整体按 max(|x|) 缩放后在缩放域计算，再乘回：
+    # 真值不变，且分位数也必须在缩放域求，否则线性插值里的 (b - a) 先溢出。
     scale = float(np.max(np.abs(arr))) if arr.size else 0.0
     scaled = arr / scale if scale > 0 else arr
+    q25_s, med_s, q75_s, p90_s = np.percentile(scaled, [25, 50, 75, 90])
+    iqr_s = float(q75_s - q25_s)
+    if scale > 0:
+        q25, med, q75, p90, iqr = (
+            float(q25_s) * scale,
+            float(med_s) * scale,
+            float(q75_s) * scale,
+            float(p90_s) * scale,
+            iqr_s * scale,
+        )
+    else:
+        q25, med, q75, p90, iqr = (
+            float(q25_s),
+            float(med_s),
+            float(q75_s),
+            float(p90_s),
+            iqr_s,
+        )
     mean = float(np.mean(scaled)) * scale if scale > 0 else float(np.mean(arr))
     std = (
         float(np.std(scaled, ddof=1)) * scale
         if arr.size > 1 and scale > 0
         else (float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0)
     )
+    # 有限性兜底：极值下 q75-q25 等真值仍可能超出 float 范围，钳到有限上界，
+    # 保证调用方 json.dumps(..., allow_nan=False) 不抛异常。
+    max_finite = 1.7976931348623157e308
+
+    def _fin(value: float) -> float:
+        value = float(value)
+        if not math.isfinite(value):
+            return math.copysign(max_finite, value)
+        return round(value, 4)
+
     return {
         "count": int(arr.size),
-        "mean": round(mean, 4),
-        "std": round(std, 4),
-        "min": round(float(np.min(arr)), 4),
-        "q25": round(float(q25), 4),
-        "median": round(float(med), 4),
-        "q75": round(float(q75), 4),
-        "iqr": round(float(q75 - q25), 4),
-        "p90": round(float(p90), 4),
-        "max": round(float(np.max(arr)), 4),
+        "mean": _fin(mean),
+        "std": _fin(std),
+        "min": _fin(float(np.min(arr))),
+        "q25": _fin(q25),
+        "median": _fin(med),
+        "q75": _fin(q75),
+        "iqr": _fin(iqr),
+        "p90": _fin(p90),
+        "max": _fin(float(np.max(arr))),
     }
 
 

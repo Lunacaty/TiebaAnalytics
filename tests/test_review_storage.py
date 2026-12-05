@@ -1,0 +1,131 @@
+"""Regression tests for the code-review findings in storage (BUG-01, BUG-04).
+
+BUG-01: _absorb_legacy_users used to let the legacy (weak-key) row overwrite the
+already-stored strong-key row, and flipped a public snapshot member to hidden via
+MAX(privacy_hidden). BUG-04: folding two snapshot_members rows left
+forum_snapshots.total_sampled_users stale.
+"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from tieba_scholar.models import (
+    FollowForumRecord,
+    ForumMemberSample,
+    ForumSnapshotMeta,
+    UserDataset,
+    UserPostRecord,
+    UserProfile,
+    UserThreadRecord,
+)
+from tieba_scholar.storage.database import ScholarDatabase
+
+
+def _tmp_db(name: str = "review_storage.db"):
+    tmp = tempfile.TemporaryDirectory()
+    return tmp, ScholarDatabase(Path(tmp.name) / name)
+
+
+class TestBug01StrongRowWins(unittest.TestCase):
+    def test_legacy_values_do_not_overwrite_strong_rows(self) -> None:
+        tmp, db = _tmp_db()
+        try:
+            db.save_user_dataset(UserDataset(
+                profile=UserProfile(portrait="tb.1.strong", user_name="strong"),
+                threads=[UserThreadRecord(user_key="tb.1.strong", tid=500,
+                                          title="NEW_TITLE", text="NEW_TEXT", create_time=2000)],
+                posts=[UserPostRecord(user_key="tb.1.strong", pid=900, tid=500,
+                                      thread_title="NEW_TT", text="NEW_BODY", create_time=2000)],
+                followed_forums=[FollowForumRecord(user_key="tb.1.strong", fname="X",
+                                                   fid=77, source="follow_forums")],
+            ))
+            # Weak identity row with older / different values under uid:10.
+            db.save_user_dataset(UserDataset(
+                profile=UserProfile(user_id=10, user_name="weak"),
+                threads=[UserThreadRecord(user_key="uid:10", tid=500,
+                                          title="OLD_TITLE", text="OLD_TEXT", create_time=1000)],
+                posts=[UserPostRecord(user_key="uid:10", pid=900, tid=0,
+                                      thread_title="OLD_TT", text="OLD_BODY", create_time=1000)],
+                followed_forums=[FollowForumRecord(user_key="uid:10", fname="X",
+                                                   fid=5, source="old_source")],
+            ))
+            # Identity upgrade folds uid:10 into tb.1.strong.
+            db.upsert_user(UserProfile(portrait="tb.1.strong", user_id=10, user_name="strong"))
+
+            thread = db.run_readonly_query(
+                "SELECT title, text, create_time FROM user_threads WHERE tid = 500")[0]
+            self.assertEqual(thread["title"], "NEW_TITLE")
+            self.assertEqual(thread["text"], "NEW_TEXT")
+            self.assertEqual(thread["create_time"], 2000)
+
+            post = db.run_readonly_query(
+                "SELECT thread_title, text, fid FROM user_posts WHERE pid = 900")[0]
+            self.assertEqual(post["thread_title"], "NEW_TT")
+            self.assertEqual(post["text"], "NEW_BODY")
+
+            follow = db.run_readonly_query(
+                "SELECT fid, source FROM user_follow_forums "
+                "WHERE fname = 'X' AND user_key = 'tb.1.strong'")[0]
+            self.assertEqual(follow["fid"], 77)
+            self.assertEqual(follow["source"], "follow_forums")
+        finally:
+            tmp.cleanup()
+
+    def test_public_snapshot_member_stays_public(self) -> None:
+        tmp, db = _tmp_db("review_storage_priv.db")
+        try:
+            meta = ForumSnapshotMeta(snapshot_id="snap-p", forum_name="X",
+                                     level_to_valid=1, total_sampled_users=2, valid_users=1)
+            db.save_forum_snapshot(meta, [
+                ForumMemberSample(profile=UserProfile(user_id=10),
+                                  target_forum_level=6, privacy_hidden=True),
+                ForumMemberSample(profile=UserProfile(portrait="tb.1.aaa"),
+                                  target_forum_level=6, privacy_hidden=False),
+            ])
+            keys = {r["user_key"] for r in db.run_readonly_query(
+                "SELECT user_key FROM snapshot_members WHERE snapshot_id = 'snap-p'")}
+            self.assertEqual(keys, {"uid:10", "tb.1.aaa"})
+
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=10, user_name="a"))
+
+            rows = db.run_readonly_query(
+                "SELECT user_key, privacy_hidden FROM snapshot_members WHERE snapshot_id = 'snap-p'")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["user_key"], "tb.1.aaa")
+            self.assertEqual(rows[0]["privacy_hidden"], 0)
+        finally:
+            tmp.cleanup()
+
+
+class TestBug04SnapshotCountsRecomputed(unittest.TestCase):
+    def test_total_sampled_recomputed_after_fold(self) -> None:
+        tmp, db = _tmp_db("review_storage_counts.db")
+        try:
+            meta = ForumSnapshotMeta(snapshot_id="snap-c", forum_name="X",
+                                     level_to_valid=1, total_sampled_users=2, valid_users=1)
+            db.save_forum_snapshot(meta, [
+                ForumMemberSample(profile=UserProfile(user_id=10), target_forum_level=6,
+                                  privacy_hidden=False,
+                                  followed_forums=[FollowForumRecord(user_key="uid:10", fname="Y", level=8)]),
+                ForumMemberSample(profile=UserProfile(portrait="tb.1.bbb"), target_forum_level=6,
+                                  privacy_hidden=False,
+                                  followed_forums=[FollowForumRecord(user_key="tb.1.bbb", fname="Y", level=8)]),
+            ])
+            before = db.run_readonly_query(
+                "SELECT total_sampled_users FROM forum_snapshots WHERE snapshot_id = 'snap-c'")[0]
+            self.assertEqual(before["total_sampled_users"], 2)
+
+            db.upsert_user(UserProfile(portrait="tb.1.bbb", user_id=10, user_name="b"))
+
+            snap_meta, samples = db.load_forum_snapshot("snap-c")
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(snap_meta.total_sampled_users, 1)
+            self.assertEqual(snap_meta.hidden_users, 0)
+        finally:
+            tmp.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()

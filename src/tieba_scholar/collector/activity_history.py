@@ -304,7 +304,7 @@ class ForumActivityHistoryCollector:
         keys = self._identity_keys(entry)
         if not keys:
             return "", set()
-        portrait = str(entry.get("portrait") or "")
+        portrait = str(entry.get("portrait") or "").strip()
         old_roots = {self._resolve_identity(k) for k in keys if k in self._identity}
         candidates = old_roots | set(keys)
         primary = portrait or min(candidates, key=self._key_rank)
@@ -709,7 +709,7 @@ class ForumActivityHistoryCollector:
             # entities and re-fetched the same profile several times.
             canonical, _ = self._merge_identity(
                 {
-                    "portrait": str(event.get("portrait") or ""),
+                    "portrait": str(event.get("portrait") or "").strip(),
                     "user_id": int(event.get("user_id", 0) or 0),
                     "user_name": str(event.get("user_name") or ""),
                 }

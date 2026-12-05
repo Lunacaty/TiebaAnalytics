@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -932,7 +933,10 @@ def db_rebuild_fts(cfg: AppConfig) -> None:
     db = ScholarDatabase(cfg.db_path)
     if not getattr(db, "_fts_enabled", False):
         raise click.ClickException("当前 SQLite 不支持 FTS5/trigram，已降级为 LIKE 检索。")
-    db.rebuild_fts()
+    try:
+        db.rebuild_fts()
+    except sqlite3.OperationalError as exc:
+        raise click.ClickException(f"数据库忙，无法重建全文索引: {exc}") from exc
     console.print("[green]FTS 索引已重建[/green]")
 
 
@@ -1127,7 +1131,10 @@ def db_delete_forum(cfg: AppConfig, forum_name: str, yes: bool) -> None:
 @click.pass_obj
 def db_vacuum(cfg: AppConfig) -> None:
     """压缩数据库文件。"""
-    ScholarDatabase(cfg.db_path).vacuum()
+    try:
+        ScholarDatabase(cfg.db_path).vacuum()
+    except sqlite3.OperationalError as exc:
+        raise click.ClickException(f"数据库忙，无法执行 VACUUM: {exc}") from exc
     console.print("[green]VACUUM 完成[/green]")
 
 

@@ -79,6 +79,25 @@ class _PartialSampleBuffer:
         self._count = 0
 
 
+def _rekey_dataset_items(dataset: Any, resolved_key: str) -> None:
+    """BUG-10.2: point every in-memory child item at the resolved (strong) key.
+
+    A reverse identity merge re-keys the rows in SQLite, but the items already in
+    the returned UserDataset still carry the old weak key; callers that look them
+    up by item.user_key would miss.
+    """
+    for items in (
+        dataset.followed_forums,
+        dataset.threads,
+        dataset.posts,
+        dataset.followings,
+        dataset.followers,
+    ):
+        for item in items:
+            if getattr(item, "user_key", None) != resolved_key:
+                item.user_key = resolved_key
+
+
 def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
     """Canonical single-flight key from the bound signature.
 
@@ -97,6 +116,10 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
     for name, value in sorted(params.items()):
         if name in controlled:
             continue
+        # BUG-10.1: max_members / sample_per_cohort 的 0 与 None 语义相同（都表示
+        # 不限），锁键必须归一，否则并发调用拿不到同一把单飞锁。
+        if name in ("max_members", "sample_per_cohort") and value == 0:
+            value = None
         if name in ("identifier",) and value is not None:
             value = str(value)
         if name == "periods" and isinstance(value, (list, tuple)):
@@ -215,6 +238,9 @@ class CollectionService:
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
+        # BUG-10.1: 0 与 None 都表示不限成员，归一后再派生 key/run_key。
+        if max_members == 0:
+            max_members = None
         key = f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}|v{level_to_valid}|m{max_members}"
         run_key = f"run:forum:{key}"
         if restart:
@@ -366,6 +392,7 @@ class CollectionService:
                 # follow_forums_hidden 以库内合并后的值为准。
                 stored.follow_forums_fetched = dataset.profile.follow_forums_fetched
                 dataset.profile = stored
+            _rekey_dataset_items(dataset, resolved_key)
             self.db.update_run(
                 run_key, cursor={"completed": completed, "user_key": resolved_key}
             )
@@ -397,6 +424,9 @@ class CollectionService:
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ForumHistoryDataset:
+        # BUG-10.1: 0 与 None 都表示不限样本，归一后再派生 key/run_key。
+        if sample_per_cohort == 0:
+            sample_per_cohort = None
         key = f"member_history:{forum_name}|c{cohorts}|s{sample_per_cohort}|p{max_pages}|f{follow_forum_pages}"
         run_key = f"run:{key}"
         partial_key = f"partial:{run_key}"
@@ -670,7 +700,7 @@ class CollectionService:
 
         note = "复用已归档的活动事件（未重新爬取网络）。"
         if missing:
-            note += f" 其中 {missing} 名用户缺少已归档资料，已标记为隐私隐藏（不计入有效分母）。"
+            note += f" 其中 {missing} 名用户缺少已归档资料，已从样本中排除（不计入有效分母）。"
         return ActivityHistoryDataset(
             forum_name=forum_name,
             periods=periods,

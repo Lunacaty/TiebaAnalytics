@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -1104,7 +1105,12 @@ def create_app(
             raise HTTPException(
                 status_code=409, detail="当前 SQLite 不支持 FTS5/trigram，已降级为 LIKE 检索"
             )
-        db.rebuild_fts()
+        try:
+            db.rebuild_fts()
+        except sqlite3.OperationalError as exc:
+            raise HTTPException(
+                status_code=503, detail=f"数据库忙，无法重建全文索引: {exc}"
+            ) from exc
         return {"rebuilt": True}
 
     @app.post("/api/v1/maintenance/sql", tags=["maintenance"], summary="执行只读 SQL")
@@ -1141,7 +1147,12 @@ def create_app(
 
     @app.post("/api/v1/maintenance/vacuum", tags=["maintenance"], summary="压缩数据库")
     def vacuum() -> dict[str, Any]:
-        db.vacuum()
+        try:
+            db.vacuum()
+        except sqlite3.OperationalError as exc:
+            raise HTTPException(
+                status_code=503, detail=f"数据库忙，无法执行 VACUUM: {exc}"
+            ) from exc
         return {"vacuumed": True, "at": int(time.time())}
 
     # ------------------------------------------------------------------ #

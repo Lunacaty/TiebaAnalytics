@@ -747,6 +747,43 @@ class ScholarDatabase:
             overrides["fetched_at"] = row["fetched_at"]
         return replace(p, **overrides) if overrides else p
 
+    def _recount_snapshot_stats(self, conn: sqlite3.Connection, snapshot_id: int) -> None:
+        """Recompute a snapshot's aggregate counters from its current member rows.
+
+        Kept in one place so delete_user and _absorb_legacy_users cannot drift:
+        folding two member rows into one, or deleting a user, both change the
+        same three counters.
+        """
+        snap_meta = conn.execute(
+            "SELECT forum_name, level_to_valid, scoped_follows FROM forum_snapshots WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        if snap_meta is None:
+            return
+        # L-01: level_to_valid 允许 NULL，直接 int() 会抛 TypeError 并回滚整个事务；
+        # scoped 判定需兼容旧库标志位为 0 但 snapshot_member_follows 已有数据的情况。
+        ltv = snap_meta["level_to_valid"] if snap_meta["level_to_valid"] is not None else 1
+        scoped = bool(snap_meta["scoped_follows"]) or conn.execute(
+            "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1",
+            (snapshot_id,),
+        ).fetchone() is not None
+        follow_table = "snapshot_member_follows" if scoped else "user_follow_forums"
+        scope_clause = "AND f.snapshot_id = sm.snapshot_id" if scoped else ""
+        valid_sql = (
+            "SELECT COUNT(*) FROM snapshot_members sm "
+            "WHERE sm.snapshot_id = ? AND sm.privacy_hidden = 0 AND EXISTS ("
+            f"SELECT 1 FROM {follow_table} f WHERE f.user_key = sm.user_key "
+            f"AND f.fname != ? AND f.level >= ? {scope_clause})"
+        )
+        valid = conn.execute(valid_sql, (snapshot_id, snap_meta["forum_name"], int(ltv))).fetchone()[0]
+        conn.execute(
+            "UPDATE forum_snapshots SET "
+            "total_sampled_users = (SELECT COUNT(*) FROM snapshot_members WHERE snapshot_id = ?), "
+            "hidden_users = (SELECT COUNT(*) FROM snapshot_members WHERE snapshot_id = ? AND privacy_hidden = 1), "
+            "valid_users = ? WHERE snapshot_id = ?",
+            (snapshot_id, snapshot_id, int(valid), snapshot_id),
+        )
+
     def _absorb_legacy_users(
         self, conn: sqlite3.Connection, key: str, legacy_keys: list[str]
     ) -> None:
@@ -759,6 +796,17 @@ class ScholarDatabase:
         before it is deleted or re-keyed; the historical AI analyses and
         collection caches follow the identity upgrade as well.
         """
+        # BUG-04: folding two snapshot_members rows (weak + strong key) into one
+        # changes the snapshot headline counters; record every affected snapshot
+        # before the rows move so they can be recomputed at the end.
+        affected_snapshots = {
+            r["snapshot_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT snapshot_id FROM snapshot_members WHERE user_key IN ("
+                + ",".join("?" * (1 + len(legacy_keys))) + ")",
+                (key, *legacy_keys),
+            ).fetchall()
+        }
         for old in legacy_keys:
             if self._fts_enabled:
                 for table, fts_table in (
@@ -784,10 +832,10 @@ class ScholarDatabase:
                 INSERT INTO user_follow_forums (user_key, fname, fid, level, exp, source)
                 SELECT ?, fname, fid, level, exp, source FROM user_follow_forums WHERE user_key = ?
                 ON CONFLICT(user_key, fname) DO UPDATE SET
-                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                    fid = CASE WHEN user_follow_forums.fid > 0 THEN user_follow_forums.fid ELSE excluded.fid END,
                     level = MAX(user_follow_forums.level, excluded.level),
                     exp = MAX(user_follow_forums.exp, excluded.exp),
-                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
+                    source = CASE WHEN user_follow_forums.source != '' THEN user_follow_forums.source ELSE excluded.source END
                 """,
                 (key, old),
             )
@@ -796,10 +844,10 @@ class ScholarDatabase:
                 INSERT INTO snapshot_member_follows (snapshot_id, user_key, fname, fid, level, exp, source)
                 SELECT snapshot_id, ?, fname, fid, level, exp, source FROM snapshot_member_follows WHERE user_key = ?
                 ON CONFLICT(snapshot_id, user_key, fname) DO UPDATE SET
-                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE snapshot_member_follows.fid END,
+                    fid = CASE WHEN snapshot_member_follows.fid > 0 THEN snapshot_member_follows.fid ELSE excluded.fid END,
                     level = MAX(snapshot_member_follows.level, excluded.level),
                     exp = MAX(snapshot_member_follows.exp, excluded.exp),
-                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE snapshot_member_follows.source END
+                    source = CASE WHEN snapshot_member_follows.source != '' THEN snapshot_member_follows.source ELSE excluded.source END
                 """,
                 (key, old),
             )
@@ -812,11 +860,11 @@ class ScholarDatabase:
                     view_num, reply_num, share_num, agree, disagree,
                     image_count, emoji_count, at_count, create_time FROM user_threads WHERE user_key = ?
                 ON CONFLICT(user_key, tid) DO UPDATE SET
-                    pid = CASE WHEN excluded.pid > 0 THEN excluded.pid ELSE user_threads.pid END,
-                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_threads.fid END,
-                    fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_threads.fname END,
-                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE user_threads.title END,
-                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_threads.text END,
+                    pid = CASE WHEN user_threads.pid > 0 THEN user_threads.pid ELSE excluded.pid END,
+                    fid = CASE WHEN user_threads.fid > 0 THEN user_threads.fid ELSE excluded.fid END,
+                    fname = CASE WHEN user_threads.fname != '' THEN user_threads.fname ELSE excluded.fname END,
+                    title = CASE WHEN user_threads.title != '' THEN user_threads.title ELSE excluded.title END,
+                    text = CASE WHEN user_threads.text != '' THEN user_threads.text ELSE excluded.text END,
                     view_num = MAX(user_threads.view_num, excluded.view_num),
                     reply_num = MAX(user_threads.reply_num, excluded.reply_num),
                     share_num = MAX(user_threads.share_num, excluded.share_num),
@@ -825,7 +873,7 @@ class ScholarDatabase:
                     image_count = MAX(user_threads.image_count, excluded.image_count),
                     emoji_count = MAX(user_threads.emoji_count, excluded.emoji_count),
                     at_count = MAX(user_threads.at_count, excluded.at_count),
-                    create_time = CASE WHEN excluded.create_time > 0 THEN excluded.create_time ELSE user_threads.create_time END
+                    create_time = CASE WHEN user_threads.create_time > 0 THEN user_threads.create_time ELSE excluded.create_time END
                 """,
                 (key, old),
             )
@@ -838,15 +886,15 @@ class ScholarDatabase:
                 SELECT ?, pid, tid, fid, fname, thread_title, text,
                     is_comment, image_count, at_count, create_time FROM user_posts WHERE user_key = ?
                 ON CONFLICT(user_key, pid) DO UPDATE SET
-                    tid = CASE WHEN excluded.tid > 0 THEN excluded.tid ELSE user_posts.tid END,
-                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_posts.fid END,
-                    fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_posts.fname END,
-                    thread_title = CASE WHEN excluded.thread_title != '' THEN excluded.thread_title ELSE user_posts.thread_title END,
-                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_posts.text END,
+                    tid = CASE WHEN user_posts.tid > 0 THEN user_posts.tid ELSE excluded.tid END,
+                    fid = CASE WHEN user_posts.fid > 0 THEN user_posts.fid ELSE excluded.fid END,
+                    fname = CASE WHEN user_posts.fname != '' THEN user_posts.fname ELSE excluded.fname END,
+                    thread_title = CASE WHEN user_posts.thread_title != '' THEN user_posts.thread_title ELSE excluded.thread_title END,
+                    text = CASE WHEN user_posts.text != '' THEN user_posts.text ELSE excluded.text END,
                     is_comment = MAX(user_posts.is_comment, excluded.is_comment),
                     image_count = MAX(user_posts.image_count, excluded.image_count),
                     at_count = MAX(user_posts.at_count, excluded.at_count),
-                    create_time = CASE WHEN excluded.create_time > 0 THEN excluded.create_time ELSE user_posts.create_time END
+                    create_time = CASE WHEN user_posts.create_time > 0 THEN user_posts.create_time ELSE excluded.create_time END
                 """,
                 (key, old),
             )
@@ -856,7 +904,7 @@ class ScholarDatabase:
                 SELECT snapshot_id, ?, target_forum_level, privacy_hidden, weight FROM snapshot_members WHERE user_key = ?
                 ON CONFLICT(snapshot_id, user_key) DO UPDATE SET
                     target_forum_level = MAX(snapshot_members.target_forum_level, excluded.target_forum_level),
-                    privacy_hidden = MAX(snapshot_members.privacy_hidden, excluded.privacy_hidden),
+                    privacy_hidden = MIN(snapshot_members.privacy_hidden, excluded.privacy_hidden),
                     weight = MAX(snapshot_members.weight, excluded.weight)
                 """,
                 (key, old),
@@ -898,6 +946,8 @@ class ScholarDatabase:
                 "UPDATE collection_cache SET ref_id = ? WHERE kind = 'user' AND ref_id = ?",
                 (key, old),
             )
+        for sid in affected_snapshots:
+            self._recount_snapshot_stats(conn, sid)
 
     def _upsert_user_cur(self, conn: sqlite3.Connection, p: UserProfile) -> str:
         # A user first stored without a portrait lands under "uid:<id>"; once the
@@ -2683,39 +2733,7 @@ class ScholarDatabase:
             cur = conn.execute("DELETE FROM users WHERE user_key = ?", (user_key,))
             # Keep snapshot counters consistent with the remaining member rows.
             for sid in snap_ids:
-                snap_meta = conn.execute(
-                    "SELECT forum_name, level_to_valid, scoped_follows FROM forum_snapshots WHERE snapshot_id = ?",
-                    (sid,),
-                ).fetchone()
-                if snap_meta is None:
-                    continue
-                # L-01: level_to_valid 允许 NULL，直接 int() 会抛 TypeError 并
-                # 回滚整个删人事务；scoped 判定需兼容旧库标志位为 0 但
-                # snapshot_member_follows 已有数据的情况（与 load_forum_snapshot
-                # 的 has_scoped 判定保持一致）。
-                ltv = snap_meta["level_to_valid"] if snap_meta["level_to_valid"] is not None else 1
-                scoped = bool(snap_meta["scoped_follows"]) or conn.execute(
-                    "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1",
-                    (sid,),
-                ).fetchone() is not None
-                follow_table = "snapshot_member_follows" if scoped else "user_follow_forums"
-                scope_clause = "AND f.snapshot_id = sm.snapshot_id" if scoped else ""
-                valid_sql = (
-                    "SELECT COUNT(*) FROM snapshot_members sm "
-                    "WHERE sm.snapshot_id = ? AND sm.privacy_hidden = 0 AND EXISTS ("
-                    f"SELECT 1 FROM {follow_table} f WHERE f.user_key = sm.user_key "
-                    f"AND f.fname != ? AND f.level >= ? {scope_clause})"
-                )
-                valid = conn.execute(
-                    valid_sql, (sid, snap_meta["forum_name"], int(ltv))
-                ).fetchone()[0]
-                conn.execute(
-                    "UPDATE forum_snapshots SET "
-                    "total_sampled_users = (SELECT COUNT(*) FROM snapshot_members WHERE snapshot_id = ?), "
-                    "hidden_users = (SELECT COUNT(*) FROM snapshot_members WHERE snapshot_id = ? AND privacy_hidden = 1), "
-                    "valid_users = ? WHERE snapshot_id = ?",
-                    (sid, sid, int(valid), sid),
-                )
+                self._recount_snapshot_stats(conn, sid)
             return cur.rowcount > 0
 
     def delete_forum(self, forum_name: str) -> dict[str, int]:

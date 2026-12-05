@@ -1,0 +1,98 @@
+"""Regression tests for code-review findings in the collector package.
+
+BUG-02: JSONDecodeError (a ValueError subclass) skipped retries.
+BUG-05: _extract_profile left blank portrait / negative user_id unnormalized.
+BUG-06: _merge_identity did not strip portrait before picking the canonical key.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+from types import SimpleNamespace
+
+from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError
+from tieba_scholar.collector.user_collector import UserCollector, _extract_profile
+from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
+from tieba_scholar.config import TiebaConfig
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+class TestBug02JsonDecodeRetried(unittest.TestCase):
+    def test_transient_json_decode_error_is_retried(self) -> None:
+        cfg = TiebaConfig(max_retries=1, rate_limit_per_sec=10000.0, request_timeout=5.0)
+        calls = {"n": 0}
+
+        async def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise json.JSONDecodeError("truncated upstream body", "", 0)
+            return SimpleNamespace(err=None, ok="ok")
+
+        async def run():
+            async with TiebaGateway(cfg, client_factory=lambda: SimpleNamespace()) as gw:
+                return await gw.call(flaky)
+
+        res = _run(run())
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(res.ok, "ok")
+
+    def test_exhausted_json_error_wrapped_as_upstream(self) -> None:
+        cfg = TiebaConfig(max_retries=0, rate_limit_per_sec=10000.0, request_timeout=5.0)
+
+        async def always_bad():
+            raise json.JSONDecodeError("still truncated", "", 0)
+
+        async def run():
+            async with TiebaGateway(cfg, client_factory=lambda: SimpleNamespace()) as gw:
+                return await gw.call(always_bad)
+
+        with self.assertRaises(UpstreamCollectionError):
+            _run(run())
+
+
+class TestBug05ProfileNormalization(unittest.TestCase):
+    def test_extract_profile_strips_and_clamps(self) -> None:
+        p = _extract_profile(SimpleNamespace(user_id=-1, portrait="   ", user_name=" alice "))
+        self.assertEqual(p.user_id, 0)
+        self.assertEqual(p.portrait, "")
+        self.assertEqual(p.user_name, "alice")
+
+    def test_blank_homepage_triggers_fallback(self) -> None:
+        class FakeClient:
+            async def get_homepage(self, identifier, pn=1, allow_soft_errors=False):
+                return SimpleNamespace(user=SimpleNamespace(portrait="   ", user_id=-1, user_name=""))
+
+            async def get_user_info(self, identifier, allow_soft_errors=False):
+                return SimpleNamespace(portrait="tb.1.real", user_id=12345, user_name="real")
+
+            async def tieba_uid2user_info(self, uid, allow_soft_errors=False):
+                return SimpleNamespace(portrait="should-not-be-used", user_id=9, user_name="x")
+
+        class FakeGw:
+            def __init__(self) -> None:
+                self.client = FakeClient()
+
+            async def call(self, fn, *a, **k):
+                return await fn(*a, **k)
+
+        profile = _run(UserCollector(FakeGw()).resolve_profile("12345"))
+        self.assertEqual(profile.portrait, "tb.1.real")
+        self.assertEqual(profile.user_id, 12345)
+        self.assertTrue(profile.has_identity)
+
+
+class TestBug06MergeIdentityStrip(unittest.TestCase):
+    def test_blank_portrait_does_not_become_key(self) -> None:
+        collector = ForumActivityHistoryCollector(SimpleNamespace(max_concurrency=2))
+        canonical, _ = collector._merge_identity(
+            {"portrait": "   ", "user_id": 100, "user_name": "alice"}
+        )
+        self.assertEqual(canonical, "uid:100")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -27,23 +27,28 @@ def _parse_gender(raw: Any) -> str:
     return "unknown"
 
 
-def _extract_profile(uinfo: Any, fallback_id: str | int = "") -> UserProfile:
-    """Normalize any aiotieba UserInfo / Homepage.user dataclass into UserProfile."""
+def _extract_profile(uinfo: Any) -> UserProfile:
+    """Normalize any aiotieba UserInfo / Homepage.user dataclass into UserProfile.
+
+    BUG-05: text fields are stripped and ids clamped to >= 0 here, so a blank
+    portrait or a negative user_id cannot pass the truthiness guards in
+    resolve_profile / the collectors and silently skip every fallback endpoint.
+    """
     return UserProfile(
-        user_id=int(getattr(uinfo, "user_id", 0) or 0),
-        portrait=str(getattr(uinfo, "portrait", "") or ""),
-        user_name=str(getattr(uinfo, "user_name", "") or ""),
+        user_id=max(0, int(getattr(uinfo, "user_id", 0) or 0)),
+        portrait=str(getattr(uinfo, "portrait", "") or "").strip(),
+        user_name=str(getattr(uinfo, "user_name", "") or "").strip(),
         nick_name=str(
             getattr(uinfo, "nick_name_new", "")
             or getattr(uinfo, "nick_name", "")
             or getattr(uinfo, "show_name", "")
             or ""
-        ),
-        tieba_uid=int(getattr(uinfo, "tieba_uid", 0) or 0),
+        ).strip(),
+        tieba_uid=max(0, int(getattr(uinfo, "tieba_uid", 0) or 0)),
         gender=_parse_gender(getattr(uinfo, "gender", "unknown")),
         age=float(getattr(uinfo, "age", 0.0) or 0.0),
-        ip_location=str(getattr(uinfo, "ip", "") or ""),
-        sign=str(getattr(uinfo, "sign", "") or ""),
+        ip_location=str(getattr(uinfo, "ip", "") or "").strip(),
+        sign=str(getattr(uinfo, "sign", "") or "").strip(),
         post_num=int(getattr(uinfo, "post_num", 0) or 0),
         thread_num=int(getattr(uinfo, "thread_num", 0) or 0),
         fan_num=int(getattr(uinfo, "fan_num", 0) or 0),
@@ -83,7 +88,7 @@ class UserCollector:
             )
             user_obj = getattr(homepage, "user", None)
             if user_obj is not None:
-                profile = _extract_profile(user_obj, identifier)
+                profile = _extract_profile(user_obj)
         except Exception as exc:  # noqa: BLE001
             logger.debug("get_homepage failed for %s: %s", identifier, exc)
             network_errors.append(exc)
@@ -94,7 +99,7 @@ class UserCollector:
                 uinfo = await self.gateway.call(
                     client.get_user_info, identifier, allow_soft_errors=True
                 )
-                candidate = _extract_profile(uinfo, identifier)
+                candidate = _extract_profile(uinfo)
                 if candidate.portrait or candidate.user_id:
                     profile = candidate
             except Exception as exc:  # noqa: BLE001
@@ -111,7 +116,7 @@ class UserCollector:
                 uinfo = await self.gateway.call(
                     client.tieba_uid2user_info, int(identifier), allow_soft_errors=True
                 )
-                candidate = _extract_profile(uinfo, identifier)
+                candidate = _extract_profile(uinfo)
                 if candidate.portrait or candidate.user_id:
                     profile = candidate
             except Exception as exc:  # noqa: BLE001

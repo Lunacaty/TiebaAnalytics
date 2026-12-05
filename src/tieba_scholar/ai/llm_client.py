@@ -94,6 +94,52 @@ def _strip_outer_fence(text: str) -> str:
     return "\n".join(lines[1:-1]).strip()
 
 
+def _top_level_json_spans(text: str) -> list[tuple[int, int]]:
+    """Return [(start, end)] of every complete top-level JSON object in text."""
+    decoder = json.JSONDecoder()
+    spans: list[tuple[int, int]] = []
+    index = text.find("{")
+    while index != -1:
+        try:
+            _, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            index = text.find("{", index + 1)
+            continue
+        spans.append((index, end))
+        index = text.find("{", end)
+    return spans
+
+
+#: A complete reasoning block (<think ...> ... </think>); removal is only safe
+#: when it does not sit inside a JSON object (see _strip_think_outside_json).
+_THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_think_outside_json(text: str) -> tuple[str, bool]:
+    """Remove complete think blocks that sit OUTSIDE every top-level JSON object.
+
+    BUG-03: the old whole-text regex was blind to JSON string context, so a post
+    that merely quoted a think tag (a very plausible evidence_quotes value) was
+    silently truncated, and a pair of tags split across two fields could swallow
+    every key in between. A match that falls inside a complete top-level object
+    is quoted content and must be kept verbatim.
+    """
+    spans = _top_level_json_spans(text)
+    pieces: list[str] = []
+    last = 0
+    removed = False
+    for match in _THINK_BLOCK.finditer(text):
+        if any(start < match.start() and match.end() <= end for start, end in spans):
+            continue  # inside a JSON object: quoted content, keep it
+        pieces.append(text[last:match.start()])
+        last = match.end()
+        removed = True
+    if not removed:
+        return text, False
+    pieces.append(text[last:])
+    return "".join(pieces), True
+
+
 def _extract_json_block(text: str) -> dict[str, Any]:
     """Extract the intended JSON object from an LLM response.
 
@@ -127,9 +173,7 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     if _unclosed_think_error(text):
         raise ValueError("LLM 推理块未闭合（可能被 max_tokens 截断）")
 
-    cleaned, explicit = re.subn(
-        r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.DOTALL | re.IGNORECASE
-    )
+    cleaned, explicit = _strip_think_outside_json(text)
     if explicit:
         # 显式思考块已整体移除；正文里残留的 "</think>" 属于内容，不能再截断。
         candidates = [cleaned]

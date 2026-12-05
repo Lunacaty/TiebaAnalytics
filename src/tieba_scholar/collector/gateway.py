@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -154,6 +155,14 @@ class TiebaGateway:
                     return res
                 except (_PermanentUpstreamError, asyncio.CancelledError):
                     raise
+                except json.JSONDecodeError as exc:
+                    # aiotieba surfaces a truncated / non-JSON upstream body
+                    # (rate-limit page, gateway 502, cut connection) as
+                    # JSONDecodeError. It subclasses ValueError, so without this
+                    # branch it fell into the local-bug clause below, skipped
+                    # every retry, and the resulting ValueError then marked the
+                    # checkpoint as a permanent failure. Treat it as transient.
+                    last_exc = exc
                 except (TypeError, AttributeError, KeyError, ValueError):
                     # Local programming errors: a retry cannot fix them and would
                     # only hide the traceback behind a wrapped 502.

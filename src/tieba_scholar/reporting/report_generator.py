@@ -59,7 +59,7 @@ FORUM_HTML_TEMPLATE = _HTML_ENV.from_string("""<!DOCTYPE html>
   </div>
 
   <div class="kpi-grid">
-    <div class="kpi"><div class="label">有效公开样本 / 总采样</div><div class="value">{{ report.valid_user_count }} / {{ report.meta.total_sampled_users }}</div></div>
+    <div class="kpi"><div class="label">有效公开样本 / 总采样</div><div class="value">{{ report.valid_user_count }} / {{ total_sampled_users }}</div></div>
     <div class="kpi"><div class="label">隐私隐藏率 (缺失诊断)</div><div class="value">{{ "%.1f"|format(report.privacy_hidden_rate * 100) }}%</div></div>
     <div class="kpi"><div class="label">跨吧兴趣 Shannon 熵</div><div class="value">{{ "%.2f"|format(report.shannon_entropy_bits) }} bits</div></div>
     <div class="kpi"><div class="label">Pielou 均匀度 / HHI</div><div class="value">{{ "%.3f"|format(report.pielou_evenness) }} / {{ "%.4f"|format(report.hhi_concentration) }}</div></div>
@@ -402,6 +402,10 @@ def generate_forum_html_report(
     html = FORUM_HTML_TEMPLATE.render(
         report=report,
         ai_analysis=ai_analysis,
+        # BUG-08: meta.total_sampled_users is caller-supplied and often left at 0;
+        # the report own user_tiers are what the analysis actually saw. Mirror
+        # ai/profiler.py so the header cannot disagree with the AI summary.
+        total_sampled_users=sum(report.user_tiers.values()) or report.meta.total_sampled_users,
         chart_composition=plot_forum_composition_ci(report),
         chart_levels=plot_forum_level_distribution(report),
     )
@@ -440,7 +444,7 @@ def generate_forum_markdown_report(
         "",
         f"- 快照 ID: {_md_code(report.meta.snapshot_id)}",
         f"- 采样策略: {_md_code(report.meta.sampling_strategy)}（准出 ≥ Lv.{report.meta.level_to_out}，准入 ≥ Lv.{report.meta.level_to_valid}）",
-        f"- 有效公开样本 / 总采样: **{report.valid_user_count} / {report.meta.total_sampled_users}**（隐私隐藏率 {report.privacy_hidden_rate:.1%}）",
+        f"- 有效公开样本 / 总采样: **{report.valid_user_count} / {sum(report.user_tiers.values()) or report.meta.total_sampled_users}**（隐私隐藏率 {report.privacy_hidden_rate:.1%}）",
         f"- 信息论与集中度: Shannon 熵 `{report.shannon_entropy_bits:.3f} bits`，Pielou 均匀度 `{report.pielou_evenness:.3f}`，HHI `{report.hhi_concentration:.4f}`，目标吧等级 Gini `{report.target_level_gini:.3f}`",
         "",
     ]

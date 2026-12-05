@@ -28,6 +28,14 @@ class TestBug101LockKeyNormalization(unittest.TestCase):
         d = _lock_key(CollectionService.member_history, ("X",), {"sample_per_cohort": None})
         self.assertEqual(c, d)
 
+    def test_negative_and_none_are_same_lock(self) -> None:
+        a = _lock_key(CollectionService.forum_composition, ("X",), {"max_members": -1})
+        b = _lock_key(CollectionService.forum_composition, ("X",), {"max_members": None})
+        self.assertEqual(a, b)
+        c = _lock_key(CollectionService.member_history, ("X",), {"sample_per_cohort": -1})
+        d = _lock_key(CollectionService.member_history, ("X",), {"sample_per_cohort": None})
+        self.assertEqual(c, d)
+
 
 class TestBug102RekeySublists(unittest.TestCase):
     def test_all_sublists_point_at_resolved_key(self) -> None:

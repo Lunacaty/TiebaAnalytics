@@ -99,11 +99,9 @@ class ForumCollector:
             for res in page_results:
                 for m in getattr(res, "objs", []) or []:
                     lvl = _level_of(m)
-                    prof = UserProfile(
-                        portrait=str(getattr(m, "portrait", "") or ""),
-                        user_name=str(getattr(m, "user_name", "") or ""),
-                        nick_name=str(getattr(m, "nick_name", "") or getattr(m, "user_name", "") or ""),
-                    )
+                    # NEW-02: 与 _extract_profile 统一归一化——空白 portrait/负 id
+                    # 不再作为身份参与后续 id_arg 选择与 canonical_key。
+                    prof = _extract_profile(m)
                     _add(prof, lvl)
 
         elif strategy == "rank_list":
@@ -117,12 +115,7 @@ class ForumCollector:
             for res in page_results:
                 for m in getattr(res, "objs", []) or []:
                     lvl = _level_of(m)
-                    prof = UserProfile(
-                        user_id=int(getattr(m, "user_id", 0) or 0),
-                        portrait=str(getattr(m, "portrait", "") or ""),
-                        user_name=str(getattr(m, "user_name", "") or ""),
-                        nick_name=str(getattr(m, "nick_name", "") or getattr(m, "user_name", "") or ""),
-                    )
+                    prof = _extract_profile(m)
                     _add(prof, lvl)
 
         elif strategy == "active_threads":

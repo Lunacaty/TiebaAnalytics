@@ -127,5 +127,37 @@ class TestBug04SnapshotCountsRecomputed(unittest.TestCase):
             tmp.cleanup()
 
 
+class TestNew03DuplicateResolvedKeys(unittest.TestCase):
+    """NEW-03: 同一次 save_forum_snapshot 内两条样本反向碰撞到同一 user_key，
+    弱样本不得整体覆盖强样本，meta 计数必须按行重算。"""
+
+    def test_weak_sample_does_not_overwrite_strong(self) -> None:
+        tmp, db = _tmp_db("review_storage_new03.db")
+        try:
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=100, user_name="a"))
+            meta = ForumSnapshotMeta(snapshot_id="snap-n3", forum_name="X",
+                                     level_to_valid=1, total_sampled_users=2, valid_users=1)
+            db.save_forum_snapshot(meta, [
+                ForumMemberSample(
+                    profile=UserProfile(portrait="tb.1.aaa", user_id=100, user_name="a"),
+                    target_forum_level=8, privacy_hidden=False,
+                    followed_forums=[FollowForumRecord(user_key="tb.1.aaa", fname="Y", level=8)],
+                ),
+                ForumMemberSample(
+                    profile=UserProfile(user_id=100),  # 弱键，反向碰撞到 tb.1.aaa
+                    target_forum_level=5, privacy_hidden=True,
+                ),
+            ])
+            snap_meta, samples = db.load_forum_snapshot("snap-n3")
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(snap_meta.total_sampled_users, 1)  # 按行重算，不再沿用 caller 的 2
+            self.assertEqual(snap_meta.hidden_users, 0)
+            self.assertEqual(samples[0].privacy_hidden, False)  # 公开样本优先
+            self.assertEqual(samples[0].target_forum_level, 8)  # MAX 保留高等级
+            self.assertEqual(samples[0].profile.canonical_key, "tb.1.aaa")
+        finally:
+            tmp.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

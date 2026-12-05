@@ -747,7 +747,7 @@ class ScholarDatabase:
             overrides["fetched_at"] = row["fetched_at"]
         return replace(p, **overrides) if overrides else p
 
-    def _recount_snapshot_stats(self, conn: sqlite3.Connection, snapshot_id: int) -> None:
+    def _recount_snapshot_stats(self, conn: sqlite3.Connection, snapshot_id: str) -> None:
         """Recompute a snapshot's aggregate counters from its current member rows.
 
         Kept in one place so delete_user and _absorb_legacy_users cannot drift:
@@ -1092,9 +1092,13 @@ class ScholarDatabase:
                 resolved_keys.append(ukey)
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO snapshot_members (
+                    INSERT INTO snapshot_members (
                         snapshot_id, user_key, target_forum_level, privacy_hidden, weight
                     ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(snapshot_id, user_key) DO UPDATE SET
+                        target_forum_level = MAX(snapshot_members.target_forum_level, excluded.target_forum_level),
+                        privacy_hidden = MIN(snapshot_members.privacy_hidden, excluded.privacy_hidden),
+                        weight = MAX(snapshot_members.weight, excluded.weight)
                     """,
                     (meta.snapshot_id, ukey, sample.target_forum_level, int(sample.privacy_hidden), float(sample.weight)),
                 )
@@ -1125,6 +1129,10 @@ class ScholarDatabase:
                         """,
                         (meta.snapshot_id, ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                     )
+            # NEW-03: 反向身份碰撞把多条样本解析到同一个 user_key 时，snapshot_members
+            # 行数少于 meta 计数，按行重算三项统计，避免与实际成员脱节。
+            if len(set(resolved_keys)) < len(resolved_keys):
+                self._recount_snapshot_stats(conn, meta.snapshot_id)
             self._fts_refresh_users(conn, resolved_keys)
 
     def load_forum_snapshot(

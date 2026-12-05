@@ -43,6 +43,9 @@ class TestBug09Api(unittest.TestCase):
                                        side_effect=sqlite3.OperationalError("database is locked")):
                     res = client.post("/api/v1/maintenance/vacuum")
             self.assertEqual(res.status_code, 503)
+            # 次要项3：detail 脱敏，不携带原始异常细节。
+            self.assertEqual(res.json()["detail"], "数据库忙，请稍后重试")
+            self.assertNotIn("locked", res.json()["detail"])
 
     def test_rebuild_fts_locked_returns_503(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

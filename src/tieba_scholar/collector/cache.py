@@ -116,9 +116,9 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
     for name, value in sorted(params.items()):
         if name in controlled:
             continue
-        # BUG-10.1: max_members / sample_per_cohort 的 0 与 None 语义相同（都表示
-        # 不限），锁键必须归一，否则并发调用拿不到同一把单飞锁。
-        if name in ("max_members", "sample_per_cohort") and value == 0:
+        # BUG-10.1/二次审计: max_members / sample_per_cohort 的 <=0 与 None 语义
+        # 相同（下游均按不限/自动处理），锁键必须归一，否则拿不到同一把单飞锁。
+        if name in ("max_members", "sample_per_cohort") and value is not None and value <= 0:
             value = None
         if name in ("identifier",) and value is not None:
             value = str(value)
@@ -238,8 +238,8 @@ class CollectionService:
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ):
-        # BUG-10.1: 0 与 None 都表示不限成员，归一后再派生 key/run_key。
-        if max_members == 0:
+        # BUG-10.1/二次审计: <=0 与 None 都表示不限成员，归一后再派生 key/run_key。
+        if max_members is not None and max_members <= 0:
             max_members = None
         key = f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}|v{level_to_valid}|m{max_members}"
         run_key = f"run:forum:{key}"
@@ -424,8 +424,8 @@ class CollectionService:
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> ForumHistoryDataset:
-        # BUG-10.1: 0 与 None 都表示不限样本，归一后再派生 key/run_key。
-        if sample_per_cohort == 0:
+        # BUG-10.1/二次审计: <=0 与 None 都表示不限样本，归一后再派生 key/run_key。
+        if sample_per_cohort is not None and sample_per_cohort <= 0:
             sample_per_cohort = None
         key = f"member_history:{forum_name}|c{cohorts}|s{sample_per_cohort}|p{max_pages}|f{follow_forum_pages}"
         run_key = f"run:{key}"

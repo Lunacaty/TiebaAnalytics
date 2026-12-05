@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from tieba_scholar.collector.gateway import TiebaGateway, UpstreamCollectionError
 from tieba_scholar.collector.user_collector import UserCollector, _extract_profile
 from tieba_scholar.collector.activity_history import ForumActivityHistoryCollector
+from tieba_scholar.collector.forum_collector import ForumCollector
 from tieba_scholar.config import TiebaConfig
 
 
@@ -83,6 +84,51 @@ class TestBug05ProfileNormalization(unittest.TestCase):
         self.assertEqual(profile.portrait, "tb.1.real")
         self.assertEqual(profile.user_id, 12345)
         self.assertTrue(profile.has_identity)
+
+
+class TestNew02MemberListNormalized(unittest.TestCase):
+    """NEW-02: member_list/rank_list 构造的 profile 必须与 _extract_profile 同样归一化。"""
+
+    class _MemberClient:
+        async def get_member_users(self, fname, pn=1):
+            return SimpleNamespace(
+                objs=[SimpleNamespace(portrait="   ", user_name="alice", nick_name="Alice", level=8)],
+                err=None, has_more=False,
+            )
+
+        async def get_rank_users(self, fname, pn=1):
+            return SimpleNamespace(
+                objs=[SimpleNamespace(user_id=-5, portrait="  ", user_name="bob", nick_name="Bob", level=9)],
+                err=None, has_more=False,
+            )
+
+    class _FakeGw:
+        def __init__(self, client) -> None:
+            self.client = client
+            self.config = SimpleNamespace(max_concurrency=8)
+
+        async def call(self, fn, *a, **k):
+            return await fn(*a, **k)
+
+    def test_member_list_blank_portrait_uses_user_name(self) -> None:
+        collector = ForumCollector(self._FakeGw(self._MemberClient()))
+        qualified, _ = _run(collector.sample_members("X", strategy="member_list", pages=1, level_to_out=1))
+        self.assertEqual(len(qualified), 1)
+        prof, lvl = qualified[0]
+        self.assertEqual(prof.portrait, "")
+        self.assertEqual(prof.user_name, "alice")
+        self.assertEqual(prof.canonical_key, "un:alice")
+        # _process_member 的 id_arg 选择必须拿到 "alice" 而不是 "   "。
+        self.assertEqual(prof.portrait or prof.user_id or prof.user_name, "alice")
+
+    def test_rank_list_negative_id_clamped(self) -> None:
+        collector = ForumCollector(self._FakeGw(self._MemberClient()))
+        qualified, _ = _run(collector.sample_members("X", strategy="rank_list", pages=1, level_to_out=1))
+        self.assertEqual(len(qualified), 1)
+        prof, _ = qualified[0]
+        self.assertEqual(prof.user_id, 0)
+        self.assertEqual(prof.portrait, "")
+        self.assertEqual(prof.canonical_key, "un:bob")
 
 
 class TestBug06MergeIdentityStrip(unittest.TestCase):

@@ -129,8 +129,11 @@ def _strip_think_outside_json(text: str) -> tuple[str, bool]:
     last = 0
     removed = False
     for match in _THINK_BLOCK.finditer(text):
-        if any(start < match.start() and match.end() <= end for start, end in spans):
-            continue  # inside a JSON object: quoted content, keep it
+        if any(start < match.start() < end for start, end in spans):
+            # 起点（开标签）落在某个完整顶层 JSON 对象内部：是字符串字段引用的
+            # 贴吧原文，必须整体保留。只要求起点在内即可——闭标签越出对象边界
+            # 时（NEW-01），JSON 本体已闭合，删掉这段仍会把右括号一并吞掉。
+            continue
         pieces.append(text[last:match.start()])
         last = match.end()
         removed = True

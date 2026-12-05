@@ -36,6 +36,18 @@ class TestBug03ThinkInsideJson(unittest.TestCase):
         self.assertIn("a", obj)
         self.assertIn("b", obj)
 
+    def test_think_starting_inside_json_survives_stray_close(self) -> None:
+        # NEW-01: 开标签在 JSON 内、闭标签在 JSON 外——起点在对象区间内即必须保留，
+        # 否则整段清理会把 JSON 右括号一并吞掉，合法响应被误判为无 JSON。
+        text = '前缀 {"quote": "<think>hello"} 后缀 </think>'
+        obj = _extract_json_block(text)
+        self.assertEqual(obj["quote"], "<think>hello")
+
+    def test_genuine_think_block_still_removed(self) -> None:
+        text = '思考<think>推理{"draft": 1}</think>\n{"a": 1}'
+        obj = _extract_json_block(text)
+        self.assertEqual(obj, {"a": 1})
+
 
 class TestBug07PercentileOverflow(unittest.TestCase):
     def test_extreme_values_stay_json_safe(self) -> None:

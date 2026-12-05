@@ -1108,9 +1108,9 @@ def create_app(
         try:
             db.rebuild_fts()
         except sqlite3.OperationalError as exc:
-            raise HTTPException(
-                status_code=503, detail=f"数据库忙，无法重建全文索引: {exc}"
-            ) from exc
+            # 次要项3: 响应不携带原始异常细节，仅记入日志。
+            logger.warning("rebuild_fts failed: %s", exc)
+            raise HTTPException(status_code=503, detail="数据库忙，请稍后重试") from exc
         return {"rebuilt": True}
 
     @app.post("/api/v1/maintenance/sql", tags=["maintenance"], summary="执行只读 SQL")
@@ -1150,9 +1150,8 @@ def create_app(
         try:
             db.vacuum()
         except sqlite3.OperationalError as exc:
-            raise HTTPException(
-                status_code=503, detail=f"数据库忙，无法执行 VACUUM: {exc}"
-            ) from exc
+            logger.warning("vacuum failed: %s", exc)
+            raise HTTPException(status_code=503, detail="数据库忙，请稍后重试") from exc
         return {"vacuumed": True, "at": int(time.time())}
 
     # ------------------------------------------------------------------ #

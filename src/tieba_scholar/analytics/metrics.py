@@ -106,6 +106,11 @@ def burstiness_index(timestamps: Sequence[int | float]) -> float:
     if len(ts) < 3:
         return 0.0
     iet = np.diff(ts)
+    # M-08: 间隔量级 >= 1e154 时 mean/std 直接上溢为 inf，B 退化为 nan。
+    # 先按最大间隔归一化（B 对整体缩放不变），再算均值与标准差。
+    scale = float(np.max(iet)) if iet.size else 0.0
+    if scale > 0:
+        iet = iet / scale
     mu = float(np.mean(iet))
     sigma = float(np.std(iet, ddof=1)) if len(iet) > 1 else 0.0
     denom = sigma + mu
@@ -131,10 +136,20 @@ def descriptive_stats(values: Sequence[float]) -> dict[str, float]:
             "max": 0.0,
         }
     q25, med, q75, p90 = np.percentile(arr, [25, 50, 75, 90])
+    # M-08: 大有限浮点（如 1e200）直接求 mean/std 会上溢为 inf，破坏
+    # json.dumps(allow_nan=False)。按 max(|x|) 缩放后再乘回，真值不变。
+    scale = float(np.max(np.abs(arr))) if arr.size else 0.0
+    scaled = arr / scale if scale > 0 else arr
+    mean = float(np.mean(scaled)) * scale if scale > 0 else float(np.mean(arr))
+    std = (
+        float(np.std(scaled, ddof=1)) * scale
+        if arr.size > 1 and scale > 0
+        else (float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0)
+    )
     return {
         "count": int(arr.size),
-        "mean": round(float(np.mean(arr)), 4),
-        "std": round(float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0, 4),
+        "mean": round(mean, 4),
+        "std": round(std, 4),
         "min": round(float(np.min(arr)), 4),
         "q25": round(float(q25), 4),
         "median": round(float(med), 4),

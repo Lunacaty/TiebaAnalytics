@@ -75,7 +75,9 @@ class ForumCollector:
 
         def _add(prof: UserProfile, lvl: int) -> None:
             nonlocal filtered_low
-            if not (prof.portrait or prof.user_id or prof.user_name):
+            # M-05: 用 has_identity 统一判定——空白 portrait / 负 user_id 都应
+            # 视为无效身份，否则 canonical_key 抛 ValueError 打崩整吧采集。
+            if not prof.has_identity:
                 return  # ignore anonymous/invalid identities
             key = prof.canonical_key
             if lvl < level_to_out:
@@ -226,9 +228,18 @@ class ForumCollector:
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Profile enrich failed for %s: %s", id_arg, exc)
 
-            follows, hidden = await self.user_collector.fetch_follow_forums(
-                prof.canonical_key, id_arg, max_pages=follow_forum_pages
-            )
+            try:
+                follows, hidden = await self.user_collector.fetch_follow_forums(
+                    prof.canonical_key, id_arg, max_pages=follow_forum_pages
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # H-05: 单个成员被封禁/注销/无权查看是用户级不可恢复错误。
+                # run_bounded 会穿透 _PermanentUpstreamError 中止整批，进而让
+                # 整吧采集失败并作废断点；这里按单成员失败隔离计数。
+                logger.debug("follow fetch failed for %s: %s", id_arg, exc)
+                return None
             prof.follow_forums_fetched = True
             prof.follow_forums_hidden = hidden
             return ForumMemberSample(

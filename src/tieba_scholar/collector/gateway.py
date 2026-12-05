@@ -134,7 +134,11 @@ class TiebaGateway:
                         # treat it as an upstream failure (never an empty page).
                         err_text = str(err).lower()
                         if allow_soft_errors and any(
-                            k in err_text for k in ("privacy", "hidden", "隐藏", "隐私", "不存在", "权限")
+                            k in err_text
+                            for k in (
+                                "privacy", "hidden", "隐藏", "隐私",
+                                "不存在", "权限", "无权", "not exist",
+                            )
                         ):
                             return res
                         if any(k in err_text for k in _PERMANENT_ERROR_HINTS):

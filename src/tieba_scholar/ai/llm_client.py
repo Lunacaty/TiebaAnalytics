@@ -29,7 +29,10 @@ def _unclosed_think_error(text: str) -> bool:
     top-level JSON object (quoted Tieba prose), which must not be rejected.
     """
     decoder = json.JSONDecoder()
-    first_obj_start: int | None = None
+    # M-07: 记录每一个顶层完整 JSON 对象的区间。只看第一个对象的起点会漏掉
+    # 「草稿对象之后又开启一段 think 并截断」的情形——那时的未闭合开标签
+    # 落在首个对象之外，仍必须判为截断。
+    spans: list[tuple[int, int]] = []
     index = text.find("{")
     while index != -1:
         try:
@@ -37,18 +40,27 @@ def _unclosed_think_error(text: str) -> bool:
         except json.JSONDecodeError:
             index = text.find("{", index + 1)
             continue
-        first_obj_start = index
-        break
+        spans.append((index, end))
+        index = text.find("{", end)
     for match in _THINK_OPEN.finditer(text):
         if re.search(r"</think\s*>", text[match.start():], flags=re.IGNORECASE):
             continue  # 该开标签有闭合：完整推理块，交给清理分支
-        if first_obj_start is None or match.start() < first_obj_start:
-            # 开标签位于任何完整 JSON 对象之前且无闭合：整个响应是截断的
-            # 思维链，其中的草稿 JSON 不得当作答案。
+        if not any(start < match.start() < end for start, end in spans):
+            # 开标签不在任何完整 JSON 对象内部且无闭合：响应是截断的思维链，
+            # 其中的草稿 JSON 不得当作答案。
             return True
         # 开标签落在完整对象内部（字符串字段引用贴吧原文）：引用，非截断。
     return False
 
+
+
+
+#: 行首围栏（可带 json 语言标签、行尾空白）。闭合围栏同样满足该模式，
+#: 扫描时靠「其后是否仅空白 + {」区分开合。
+_FENCE_LINE = re.compile(r"(?m)^[ \t]*```[ \t]*(?:json)?[ \t]*\r?$", re.IGNORECASE)
+#: JSON 之后必须紧跟独立成行的裸闭合围栏；下一块的开围栏带语言标签，
+#: 因此不会被误判为闭合。
+_FENCE_CLOSE_AFTER = re.compile("[ \t]*\r?\n[ \t]*```[ \t]*(?:\r?\n|$)")
 
 def _strip_outer_fence(text: str) -> str:
     """Remove one enclosing ``` / ```json fence, keeping the body intact."""
@@ -149,22 +161,35 @@ def _parse_json_candidate(chunk: str, *, strict: bool = False) -> dict[str, Any]
         if isinstance(obj, dict):
             return obj
 
-    # 3) 围栏感知提取（M-13）：非语法感知的 findall 会被字符串字段内部的
-    #    围栏提前截断；这里按行首围栏定位块，从块内首个 { 直接 raw_decode
-    #    （天然感知字符串转义与引号嵌套），并校验解码结束紧跟闭合围栏。
-    #    多个合法块时取最后一个（模型把最终答案放在末尾）。
+    # 3) 围栏感知提取（M-13/H-07）：顺序扫描行首围栏，只有「开围栏行 →
+    #    仅空白 → { → 完整 JSON → 独立成行的裸闭合围栏」这一条链成立才采纳，
+    #    采纳后跳至闭合围栏之后继续扫描。旧实现用正则同时匹配开/闭围栏、
+    #    用 find 跨正文搜 {，且把带语言标签的下一块开围栏当成闭合围栏，
+    #    结果正文里散落的 {...} 会覆盖真正的答案。
     decoder = json.JSONDecoder()
     fence_found: dict[str, Any] | None = None
-    for opening in re.finditer("(?m)^```(?:json)?[ \\t]*$", chunk, flags=re.IGNORECASE):
-        body_start = chunk.find("{", opening.end())
-        if body_start == -1:
+    pos = 0
+    while True:
+        opening = _FENCE_LINE.search(chunk, pos)
+        if opening is None:
+            break
+        lead = re.match(r"[ \t\r\n]*", chunk[opening.end():])
+        body_start = opening.end() + (lead.end() if lead else 0)
+        if body_start >= len(chunk) or chunk[body_start] != "{":
+            # 这是一个闭合围栏（或非 JSON 代码块）：跳过该行继续扫描。
+            pos = opening.end()
             continue
         try:
             obj, end = decoder.raw_decode(chunk, body_start)
         except json.JSONDecodeError:
+            pos = opening.end()
             continue
-        if isinstance(obj, dict) and re.match("\\s*```", chunk[end:]):
+        closing = _FENCE_CLOSE_AFTER.match(chunk[end:])
+        if isinstance(obj, dict) and closing is not None:
             fence_found = obj
+            pos = end + closing.end()
+            continue
+        pos = opening.end()
     if fence_found is not None:
         return fence_found
 
@@ -185,11 +210,18 @@ def _parse_json_candidate(chunk: str, *, strict: bool = False) -> dict[str, Any]
 
     # 4) Linear scan over raw text; return the last complete object.
     index = chunk.find("{")
+    first_index = index
     last: dict[str, Any] | None = None
     while index != -1:
         try:
             obj, end = decoder.raw_decode(chunk, index)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            # M-06: 顶层对象在起始处即解码失败、且错误可判定为「文本被截断」
+            # （错误点在末尾，或落在未闭合字符串里），向内推进只会捞到未闭合
+            # 外层对象里的内层子对象冒充顶层答案——直接判定截断，不向内扫描。
+            truncated_tail = exc.pos >= len(chunk) - 1 or "Unterminated string" in exc.msg
+            if index == first_index and truncated_tail:
+                return None
             index = chunk.find("{", index + 1)
             continue
         if isinstance(obj, dict):

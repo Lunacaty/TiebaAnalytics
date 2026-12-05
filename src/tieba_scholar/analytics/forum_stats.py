@@ -448,7 +448,15 @@ def compare_forum_snapshots(
 
 #: XML 1.0 合法字符之外的 C0 控制字符（含 \x0b/\x0c）；ET 不会过滤它们，
 #: 含异常字符的贴吧名会产出无法解析的 .gexf。
-_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_ILLEGAL = re.compile(
+    "["
+    "\x00-\x08"
+    "\x0b\x0c"
+    "\x0e-\x1f"
+    "\ud800-\udfff"
+    "\ufffe\uffff"
+    "]"
+)
 
 
 def export_cooccurrence_gexf(report: ForumAnalyticsReport, output_path: str | Path) -> Path:

@@ -351,14 +351,16 @@ class CollectionService:
         except BaseException as exc:
             self._mark_interrupted(run_key, exc)
             raise
-        self.db.save_user_dataset(dataset)
+        # 用落库后解析出的最终 user_key 作为 ref_id：反向身份冲突会把弱身份
+        # 合并到库内强键行，沿用 profile.canonical_key 会让缓存与 users 表失配。
+        resolved_key = self.db.save_user_dataset(dataset) or dataset.profile.canonical_key
         await self._off_loop(
             self.db.put_cache,
             key,
             "user",
             {"identifier": identifier, "thread_pages": thread_pages,
              "post_pages": post_pages, "follow_forum_pages": follow_forum_pages},
-            ref_id=dataset.profile.canonical_key,
+            ref_id=resolved_key,
             coverage_end_ts=int(time.time()),
         )
         self.db.finish_run(run_key)
@@ -467,10 +469,13 @@ class CollectionService:
 
         def _on_cohort(cohort: CohortData, failed: int = 0) -> None:
             # 按批次记录失败标记：成员抓取失败（failed > 0）的批次续采时重跑，
-            # 成功后清除；成员列表缩水（sampled == 0）属正常截断，不重跑。
+            # 成功后清除。H-06：成员列表缩水的空批次同样必须可重跑——旧实现
+            # 只把 failed > 0 计入 retry_cohorts，却仍在完结判定里把缩水批次算
+            # 作不完整，于是 resume_from 越过全部批次、成员列表恢复后也永不
+            # 重采，任务永久卡在 running 且每次白拉全量成员页。
             idx = _cohort_index(cohort)
             if idx >= 0:
-                if failed > 0:
+                if failed > 0 or (cohort.sampled == 0 and cohort.member_count > 0):
                     retry_cohorts.add(idx)
                 else:
                     retry_cohorts.discard(idx)

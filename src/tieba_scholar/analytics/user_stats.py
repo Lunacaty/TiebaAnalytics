@@ -243,10 +243,12 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
     avg_agree = sum(t.agree for t in dataset.threads) / n_th if n_th else 0.0
 
     def _relation_ids(r: Any) -> set[str]:
-        portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0]
+        # L-04: 与 UserProfile.has_identity 对齐——空白 portrait 不算身份，
+        # 非正 user_id 也不构成 key。
+        portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0].strip()
         uid = int(getattr(r, "target_user_id", 0) or 0)
         keys = {portrait} if portrait else set()
-        if uid:
+        if uid > 0:
             keys.add(f"uid:{uid}")
         return keys
 
@@ -258,13 +260,13 @@ def analyze_user_dataset(dataset: UserDataset, *, top_k_forums: int = 20) -> Use
             uid_to_portrait[uid] = portrait
 
     def _entity(r: Any) -> str:
-        portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0]
+        portrait = str(getattr(r, "target_portrait", "") or "").split("?")[0].strip()
         uid = int(getattr(r, "target_user_id", 0) or 0)
-        if uid and uid in uid_to_portrait:
+        if uid > 0 and uid in uid_to_portrait:
             return uid_to_portrait[uid]
         if portrait:
             return portrait
-        return f"uid:{uid}" if uid else ""
+        return f"uid:{uid}" if uid > 0 else ""
 
     following_entities: dict[str, set[str]] = {}
     for r in dataset.followings:

@@ -122,7 +122,9 @@ async def fetch_pages(
         while pn <= max_pages:
             try:
                 res = await fetch_page(pn)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, _PermanentUpstreamError):
+                # L-01: 永久错误必须穿透，否则只会在这一分支里多空跑两页，
+                # 最终向上抛出无 __cause__ 的 RuntimeError 被误标为 running。
                 raise
             except Exception as exc:  # noqa: BLE001 - skip this page, keep going
                 failed += 1

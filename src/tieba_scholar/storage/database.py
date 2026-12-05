@@ -812,8 +812,8 @@ class ScholarDatabase:
                     view_num, reply_num, share_num, agree, disagree,
                     image_count, emoji_count, at_count, create_time FROM user_threads WHERE user_key = ?
                 ON CONFLICT(user_key, tid) DO UPDATE SET
-                    pid = excluded.pid,
-                    fid = excluded.fid,
+                    pid = CASE WHEN excluded.pid > 0 THEN excluded.pid ELSE user_threads.pid END,
+                    fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_threads.fid END,
                     fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_threads.fname END,
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE user_threads.title END,
                     text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_threads.text END,
@@ -886,6 +886,12 @@ class ScholarDatabase:
         # （portrait 为空）再次写入，canonical_key 会落在 uid:/un: 上，与已有
         # 强键行不命中 ON CONFLICT(user_key)，users 表分裂为多行。先按
         # user_id / user_name 反查已存在的强键行并复用其 portrait。
+        # M-02: 身份字段先归一化——UserProfile.canonical_key 会 strip，但直接写入
+        # 的列值不会，"   " 会作为脏 portrait 落库并绕过下面的强键反查。
+        stripped_portrait = (p.portrait or "").strip()
+        stripped_name = (p.user_name or "").strip()
+        if stripped_portrait != (p.portrait or "") or stripped_name != (p.user_name or ""):
+            p = replace(p, portrait=stripped_portrait, user_name=stripped_name)
         if not p.portrait:
             row = conn.execute(
                 "SELECT * FROM users WHERE portrait != '' AND ("
@@ -893,6 +899,14 @@ class ScholarDatabase:
                 "ORDER BY fetched_at DESC LIMIT 1",
                 (p.user_id, p.user_id, p.user_name, p.user_name),
             ).fetchone()
+            if row is None and not p.user_id and p.user_name:
+                # 弱键对弱键：库中已有 uid:<id> 行且 user_name 相同（先以
+                # uid:200 入库、后仅带 user_name 再来），否则会分裂出 un:<name>。
+                row = conn.execute(
+                    "SELECT * FROM users WHERE portrait = '' AND user_id > 0 AND user_name = ? "
+                    "ORDER BY fetched_at DESC LIMIT 1",
+                    (p.user_name,),
+                ).fetchone()
             if row is not None:
                 p = self._merge_user_fields(p, row)
         legacy_keys = self._legacy_user_keys(conn, p)
@@ -990,9 +1004,13 @@ class ScholarDatabase:
                     meta.created_at,
                 ),
             )
+            # H-01: 反向身份冲突时 _upsert_user_cur 会把弱身份解析到库内已有强键行，
+            # 丢弃返回值会让 snapshot_members / user_follow_forums 引用不存在的
+            # users.user_key，在 foreign_keys=ON 下整次快照事务回滚。
+            resolved_keys: list[str] = []
             for sample in samples:
-                self._upsert_user_cur(conn, sample.profile)
-                ukey = sample.profile.canonical_key
+                ukey = self._upsert_user_cur(conn, sample.profile)
+                resolved_keys.append(ukey)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO snapshot_members (
@@ -1028,7 +1046,7 @@ class ScholarDatabase:
                         """,
                         (meta.snapshot_id, ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
                     )
-            self._fts_refresh_users(conn, [s.profile.canonical_key for s in samples])
+            self._fts_refresh_users(conn, resolved_keys)
 
     def load_forum_snapshot(
         self, snapshot_id: str
@@ -1141,7 +1159,7 @@ class ScholarDatabase:
                 for r in rows
             ]
 
-    def save_user_dataset(self, dataset: UserDataset) -> None:
+    def save_user_dataset(self, dataset: UserDataset) -> str:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             ukey = self._upsert_user_cur(conn, dataset.profile)
@@ -1169,8 +1187,8 @@ class ScholarDatabase:
                         image_count, emoji_count, at_count, create_time
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_key, tid) DO UPDATE SET
-                        pid = excluded.pid,
-                        fid = excluded.fid,
+                        pid = CASE WHEN excluded.pid > 0 THEN excluded.pid ELSE user_threads.pid END,
+                        fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_threads.fid END,
                         fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_threads.fname END,
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE user_threads.title END,
                         text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_threads.text END,
@@ -1211,8 +1229,8 @@ class ScholarDatabase:
                         is_comment, image_count, at_count, create_time
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_key, pid) DO UPDATE SET
-                        tid = excluded.tid,
-                        fid = excluded.fid,
+                        tid = CASE WHEN excluded.tid > 0 THEN excluded.tid ELSE user_posts.tid END,
+                        fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_posts.fid END,
                         fname = CASE WHEN excluded.fname != '' THEN excluded.fname ELSE user_posts.fname END,
                         thread_title = CASE WHEN excluded.thread_title != '' THEN excluded.thread_title ELSE user_posts.thread_title END,
                         text = CASE WHEN excluded.text != '' THEN excluded.text ELSE user_posts.text END,
@@ -1236,14 +1254,28 @@ class ScholarDatabase:
                     ),
                 )
             for rel in (*dataset.followings, *dataset.followers):
-                if rel.target_portrait and rel.target_user_id > 0:
-                    # M-07: 同一对象此前以弱形态(portrait='', uid)入库时，升级
-                    # 写入前先清理旧行，否则复合主键允许两行并存、关系边重复计数。
+                # M-01: 同一关注/粉丝对象只能有一条边。复合主键含
+                # (target_portrait, target_user_id)，弱形态与强形态会并存成两条：
+                # 强形态写入前先清理同一对象的弱形态旧行；弱形态写入若已存在
+                # 指向同一对象的强形态行则跳过（仅补全展示名交给下面的 UPSERT）。
+                rel_portrait = (rel.target_portrait or "").strip()
+                rel_uid = int(rel.target_user_id or 0)
+                if rel_portrait and rel_uid > 0:
                     conn.execute(
                         "DELETE FROM user_relations WHERE user_key = ? AND relation_type = ? "
-                        "AND target_portrait = '' AND target_user_id = ?",
-                        (ukey, rel.relation_type, rel.target_user_id),
+                        "AND ((target_portrait = '' AND target_user_id = ?) "
+                        "OR (target_portrait = ? AND target_user_id = 0))",
+                        (ukey, rel.relation_type, rel_uid, rel_portrait),
                     )
+                else:
+                    strong = conn.execute(
+                        "SELECT 1 FROM user_relations WHERE user_key = ? AND relation_type = ? "
+                        "AND target_portrait != '' AND ("
+                        "(? > 0 AND target_user_id = ?) OR (? != '' AND target_portrait = ?)) LIMIT 1",
+                        (ukey, rel.relation_type, rel_uid, rel_uid, rel_portrait, rel_portrait),
+                    ).fetchone()
+                    if strong is not None:
+                        continue
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO user_relations (
@@ -1259,6 +1291,9 @@ class ScholarDatabase:
                     ),
                 )
             self._fts_refresh_contents(conn, ukey)
+        # 返回最终解析出的 user_key：反向身份冲突时它与
+        # dataset.profile.canonical_key 不同，缓存层的 ref_id 必须跟随它。
+        return ukey
 
     def load_user_dataset(self, user_key: str) -> UserDataset:
         with self._connect() as conn:
@@ -1546,9 +1581,10 @@ class ScholarDatabase:
             for profile, followed_forums in items:
                 if not profile.has_identity:
                     continue
-                self._upsert_user_cur(conn, profile)
+                # H-02: 同 H-01，弱身份写入必须跟随解析后的强键，否则外键失败
+                # 或按弱键查 users 返回 None 而静默漏刷 FTS5。
+                ukey = self._upsert_user_cur(conn, profile)
                 saved += 1
-                ukey = profile.canonical_key
                 for ff in followed_forums:
                     conn.execute(
                         """

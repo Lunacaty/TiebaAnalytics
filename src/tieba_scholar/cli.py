@@ -360,12 +360,20 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
         raise click.ClickException(f"快照不存在: {snapshot_id}") from exc
     report = analyze_forum_snapshot(meta, samples)
     target_dir = Path(out_dir) if out_dir else cfg.output_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
     safe_sid = _safe_name(str(snapshot_id), "snapshot")
-    csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{safe_sid}_edges.csv")
-    json_path = target_dir / f"{safe_sid}_stats.json"
-    json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    gexf_path = export_cooccurrence_gexf(report, target_dir / f"{safe_sid}_network.gexf")
+    # L-06: 同步命令必须像 _run_async 一样把写盘 OSError 转成可读的 ClickException，
+    # 否则路径冲突/无权限时会直接倾倒原始 traceback。
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{safe_sid}_edges.csv")
+        json_path = target_dir / f"{safe_sid}_stats.json"
+        json_path.write_text(
+            json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
+        gexf_path = export_cooccurrence_gexf(report, target_dir / f"{safe_sid}_network.gexf")
+    except OSError as exc:
+        raise click.ClickException(f"导出失败: {exc}") from exc
     console.print(f"[green]已导出:[/green] {escape(str(csv_path))} | {escape(str(json_path))} | {escape(str(gexf_path))}")
 
 
@@ -1047,6 +1055,10 @@ def db_clear_run(cfg: AppConfig, run_key: str) -> None:
 @click.pass_obj
 def db_cache(cfg: AppConfig, kind: str, limit: int, clear: bool, delete_key: str) -> None:
     """查看 / 清理采集缓存。"""
+    # L-05: --clear 与 --delete 互斥；此前 --delete 分支先行 return，
+    # 同时传入时 --clear 被静默忽略。
+    if clear and delete_key:
+        raise click.UsageError("--clear 与 --delete 不能同时使用")
     db = ScholarDatabase(cfg.db_path)
     if delete_key:
         ok = db.delete_cache_entry(delete_key)

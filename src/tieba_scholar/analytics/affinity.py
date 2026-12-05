@@ -45,6 +45,16 @@ def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    # L-02: 权重可达 1e200，未缩放时 norm/dot 上溢为 inf/inf=nan，再被
+    # clip 静默折叠成 0.0。余弦相似度对整体缩放不变，先各自归一化再算。
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    scale_a = float(np.max(np.abs(a))) if a.size else 0.0
+    scale_b = float(np.max(np.abs(b))) if b.size else 0.0
+    if scale_a > 0.0:
+        a = a / scale_a
+    if scale_b > 0.0:
+        b = b / scale_b
     na = float(np.linalg.norm(a))
     nb = float(np.linalg.norm(b))
     if na <= 0.0 or nb <= 0.0:

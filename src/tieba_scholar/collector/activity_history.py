@@ -24,6 +24,7 @@ import random
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from ..analytics.history_stats import CohortData
@@ -614,15 +615,25 @@ class ForumActivityHistoryCollector:
         client = self.gateway.client
         thread_sort = _THREAD_SORT_CREATE
 
-        first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
-        if has_page_error(first):
-            # 软错误（权限不足 / 贴吧不存在）绝不能登记成「该时间段无活动」，
-            # activity_coverage_ranges 按设计永不过期，空覆盖会永久污染结果。
-            raise UpstreamCollectionError(
-                f"线程页 1 返回错误: {getattr(first, 'err', None)!r}"
-            )
-        total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
-        start_page = await self._locate_start_page(forum_name, max_end, total_page, max_pages, rn)
+        # H-04：先解析断点游标。扫描阶段已完成（stopped_by_time / scan_truncated）
+        # 时不能再拉主题页 1 并重新定位起始页——期间新增的帖子会把目标窗口推出
+        # max_pages，_locate_start_page 返回 None 后整个 dataset 被清空，
+        # cache 层随之 finish_run 把已采进度永久抹掉。
+        cursor = resume_cursor or {}
+        skip_scan = bool(cursor.get("stopped_by_time")) or bool(cursor.get("scan_truncated"))
+        if skip_scan:
+            total_page = int(cursor.get("total_page", 1) or 1)
+            start_page = int(cursor.get("start_page", 1) or 1)
+        else:
+            first = await self.gateway.call(client.get_threads, forum_name, pn=1, rn=rn, sort=thread_sort)
+            if has_page_error(first):
+                # 软错误（权限不足 / 贴吧不存在）绝不能登记成「该时间段无活动」，
+                # activity_coverage_ranges 按设计永不过期，空覆盖会永久污染结果。
+                raise UpstreamCollectionError(
+                    f"线程页 1 返回错误: {getattr(first, 'err', None)!r}"
+                )
+            total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
+            start_page = await self._locate_start_page(forum_name, max_end, total_page, max_pages, rn)
 
         notes = [
             "本模式按真实发帖时间（线程/回复/楼中楼 create_time）划分时间段，时间精度高于按成员顺序的近似模式；"
@@ -640,7 +651,7 @@ class ForumActivityHistoryCollector:
             truncated=False,
             note=" ".join(notes),
         )
-        if start_page is None:
+        if start_page is None and not skip_scan:
             if total_page > max_pages:
                 dataset.truncated = True
                 dataset.note += (
@@ -703,7 +714,25 @@ class ForumActivityHistoryCollector:
         cursor = resume_cursor or {}
         truncated = bool(cursor.get("scan_truncated", False))
         stopped_by_time = bool(cursor.get("stopped_by_time", False))
-        reply_failures = int(cursor.get("reply_failures", 0) or 0)
+        # H-03: 页级断点无法回到已扫描的页去重抓失败帖子，因此单独持久化
+        # 失败帖子的精简元数据，续采时补抓；失败数以其剩余条目数为准，
+        # 避免游标里的旧计数让任务永久停留在 running。
+        failed_threads: dict[int, dict[str, Any]] = {}
+        raw_failed_threads = cursor.get("failed_threads")
+        if isinstance(raw_failed_threads, list):
+            for item in raw_failed_threads:
+                if not isinstance(item, dict):
+                    continue
+                tid_item = int(item.get("tid", 0) or 0)
+                if tid_item <= 0:
+                    continue
+                failed_threads[tid_item] = {
+                    "tid": tid_item,
+                    "reply_num": int(item.get("reply_num", 0) or 0),
+                    "last_time": int(item.get("last_time", 0) or 0),
+                }
+        retry_tids = list(failed_threads)
+        reply_failures = len(failed_threads)
         sample_failures = int(cursor.get("sample_failures", 0) or 0)
         reply_truncated_any = bool(cursor.get("reply_truncated_any", False))
         last_page = min(total_page, max_pages)
@@ -717,6 +746,7 @@ class ForumActivityHistoryCollector:
                 "start_page": start_page,
                 "total_page": total_page,
                 "reply_failures": reply_failures,
+                "failed_threads": list(failed_threads.values()),
                 "reply_truncated_any": reply_truncated_any,
                 "sample_failures": sample_failures,
                 "scan_truncated": truncated,
@@ -777,8 +807,16 @@ class ForumActivityHistoryCollector:
                         dataset.posts_scanned += counted
                         if reply_truncated:
                             reply_truncated_any = True
+                        failed_threads.pop(int(getattr(thread, "tid", 0) or 0), None)
                     except Exception as exc:  # noqa: BLE001
-                        reply_failures += 1
+                        tid_failed = int(getattr(thread, "tid", 0) or 0)
+                        if tid_failed > 0:
+                            failed_threads[tid_failed] = {
+                                "tid": tid_failed,
+                                "reply_num": int(getattr(thread, "reply_num", 0) or 0),
+                                "last_time": int(getattr(thread, "last_time", 0) or 0),
+                            }
+                            reply_failures = len(failed_threads)
                         logger.warning("thread %s replies failed: %s", getattr(thread, "tid", "?"), exc)
                 if progress_cb is not None:
                     progress_cb(done_threads, max_threads)
@@ -788,6 +826,36 @@ class ForumActivityHistoryCollector:
                 break
             pn += 1
 
+        # H-03: 补抓上一轮失败的帖子回复。页级断点无法回到已扫描的页重扫，
+        # 因此单独重试这些帖子；成功后从集合中移除，失败数按剩余条目重算。
+        if retry_tids:
+            for tid_retry in retry_tids:
+                item = failed_threads.get(tid_retry)
+                if item is None:
+                    continue
+                stub = SimpleNamespace(
+                    tid=item["tid"],
+                    reply_num=item["reply_num"],
+                    last_time=item["last_time"],
+                )
+                try:
+                    counted, reply_truncated = await self._collect_thread_replies(
+                        stub,
+                        periods,
+                        stores,
+                        events,
+                        with_comments=with_comments,
+                        comment_limit=comment_limit,
+                        max_reply_pages=max_reply_pages,
+                        rn=rn,
+                    )
+                    dataset.posts_scanned += counted
+                    if reply_truncated:
+                        reply_truncated_any = True
+                    failed_threads.pop(tid_retry, None)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("retry thread %s replies failed: %s", tid_retry, exc)
+            reply_failures = len(failed_threads)
         # M-01: 预算恰好用满（done_threads == max_threads）不算截断——循环内
         # 只有在准备处理第 max_threads+1 个线程时才置位 truncated 并随游标
         # 持久化，这里的旧置位会把“刚好完整扫完”误标为不完整。
@@ -936,6 +1004,9 @@ class ForumActivityHistoryCollector:
                     if resolved and self._key_rank(resolved) < self._key_rank(canonical):
                         continue
                     remap.setdefault(alias, s.profile)
+                    # M-04: 同步登记升级关系，否则下面的 _normalize_alias_upgrades
+                    # 看不到这条别名，最终事件重映射会停留在中间键。
+                    self._alias_upgrades[alias] = canonical
                 self._identity.setdefault(canonical, canonical)
             entries = sorted(
                 (
@@ -1043,6 +1114,22 @@ class ForumActivityHistoryCollector:
                     "portrait": final if final.startswith("tb.") else "",
                     "user_name": "",
                 }
+        # M-04: 把事件重映射表统一归一到最终目标键。否则 SQLite 会先按
+        # (uid:100 -> tb.1.aaa) 迁走并删除 uid:100，再把 (un:alice -> uid:100)
+        # 迁入刚被清空的 uid:100，事件永久滞留孤立中间键。
+        if dataset.event_remap:
+            normalized_remap: dict[str, dict[str, Any]] = {}
+            for old_key, entry in dataset.event_remap.items():
+                final_key = self._resolve_identity(str(entry.get("user_key") or old_key))
+                if not final_key or final_key == old_key:
+                    continue
+                resolved_entry = dict(entry)
+                resolved_entry["user_key"] = final_key
+                if not resolved_entry.get("portrait") and final_key.startswith("tb."):
+                    resolved_entry["portrait"] = final_key
+                normalized_remap[old_key] = resolved_entry
+            dataset.event_remap = normalized_remap
+
         for event in events:
             event["user_key"] = self._resolve_identity(event["user_key"])
         # Final pass: key unification above may collapse two formerly distinct

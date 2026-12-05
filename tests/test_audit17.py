@@ -680,5 +680,54 @@ class TestN04RemapMergesOnConflict(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+class TestR301CloseQuietlyCancellation(unittest.TestCase):
+    """R3-01: 清理必须做完，但 CancelledError 必须在结束后重新抛出。"""
+
+    @staticmethod
+    def _item(log: list[str], name: str, exc: BaseException | None = None):
+        class _Runtime:
+            async def aclose(self) -> None:
+                log.append(name)
+                if exc is not None:
+                    raise exc
+
+        return _Runtime()
+
+    def test_cancel_is_reraised_after_all_closed(self) -> None:
+        from tieba_scholar.api.app import _close_quietly
+
+        log: list[str] = []
+        first = self._item(log, "first", asyncio.CancelledError())
+        second = self._item(log, "second")
+
+        async def _run():
+            await _close_quietly([first, second])
+
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(_run())
+        # 取消不得跳过后续清理
+        self.assertEqual(log, ["first", "second"])
+
+    def test_plain_error_is_logged_not_raised(self) -> None:
+        from tieba_scholar.api.app import _close_quietly
+
+        log: list[str] = []
+        first = self._item(log, "first", RuntimeError("boom"))
+        second = self._item(log, "second")
+
+        async def _run():
+            await _close_quietly([first, second])
+
+        asyncio.run(_run())  # 不得抛出
+        self.assertEqual(log, ["first", "second"])
+
+    def test_empty_list_is_noop(self) -> None:
+        from tieba_scholar.api.app import _close_quietly
+
+        async def _run():
+            await _close_quietly([])
+
+        asyncio.run(_run())
+
 if __name__ == "__main__":
     unittest.main()

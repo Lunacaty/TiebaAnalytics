@@ -307,6 +307,24 @@ class _CollectionRuntime:
                 logger.debug("collection loop already closed", exc_info=True)
 
 
+async def _close_quietly(items: list[_CollectionRuntime]) -> None:
+    """Close runtimes one by one; a failure or cancel must not skip the rest.
+
+    清理必须尽量做完，但 asyncio 的取消语义不能被吞掉：期间收到的
+    CancelledError 会在全部关闭尝试结束后重新抛出。若在 yield 之前吞掉它，
+    一个已被客户端取消的请求会继续发起完整的上游采集。
+    """
+    cancelled: BaseException | None = None
+    for item in items:
+        try:
+            await item.aclose()
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+        except Exception:  # noqa: BLE001 - 清理失败不得掩盖上游错误
+            logger.warning("failed to close collection runtime", exc_info=True)
+    if cancelled is not None:
+        raise cancelled
+
 # --------------------------------------------------------------------------- #
 # App factory
 # --------------------------------------------------------------------------- #
@@ -343,13 +361,7 @@ def create_app(
         entry = lazy["refs"].get(id(runtime))
         return entry[1] if entry is not None else 0
 
-    async def _close_quietly(items: list[_CollectionRuntime]) -> None:
-        """Close runtimes one by one; a failure or cancel must not skip the rest."""
-        for item in items:
-            try:
-                await item.aclose()
-            except BaseException:  # noqa: BLE001 - 清理失败不得掩盖取消/上游错误
-                logger.warning("failed to close collection runtime", exc_info=True)
+
     # M-16: 跨事件循环共享的 asyncio.Lock 存在跨线程唤醒竞态（循环 A 释放锁时
     # 直接唤醒循环 B 的 Future）；改用同步 threading.Lock 保护 lazy 字典的
     # 同步读写区间，所有 await 都在锁外进行。

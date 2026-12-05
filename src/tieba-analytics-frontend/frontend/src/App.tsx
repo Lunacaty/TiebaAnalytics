@@ -20,6 +20,7 @@ import {
   ActivityHeatmap7x24,
   CompareButterflyChart,
   CooccurrenceNetwork,
+  FamilyAxisPlot,
   FamilyEmbeddingPlot,
   HistoryTimelineChart,
   RelatedForumsChart,
@@ -80,7 +81,9 @@ export const App: React.FC = () => {
   const [famForums, setFamForums] = useState('图拉丁,装机,笔记本,游戏本,机械键盘');
   const [famMetric, setFamMetric] = useState<DistanceMetric>('hellinger');
   const [famWeight, setFamWeight] = useState<WeightMode>('tfidf');
-  const [famEmbed, setFamEmbed] = useState<EmbeddingMethod>('ca');
+  const [famEmbed, setFamEmbed] = useState<EmbeddingMethod>('mds');
+  const [famView, setFamView] = useState<'embed' | 'axes'>('embed');
+  const [famStopwords, setFamStopwords] = useState(true);
   const [famAxes, setFamAxes] = useState('图拉丁,装机,笔记本,游戏本');
   const [histMode, setHistMode] = useState<'activity' | 'member'>('activity');
   const [histForum, setHistForum] = useState('显卡');
@@ -322,37 +325,77 @@ export const App: React.FC = () => {
                 <div>
                   <label style={{ fontSize: 12 }}>距离 / 降维</label>
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <select className="input-field" value={famMetric} onChange={(e) => setFamMetric(e.target.value as DistanceMetric)}>
-                      <option value="hellinger">Hellinger</option><option value="jsd">JSD</option><option value="aitchison">Aitchison</option><option value="cosine">Cosine</option>
+                    <select className="input-field" value={famMetric} onChange={(e) => setFamMetric(e.target.value as DistanceMetric)} title="决定如何衡量两个贴吧的外部成分距离">
+                      <option value="hellinger">Hellinger（默认·稳健）</option>
+                      <option value="jsd">JSD（信息论对照）</option>
+                      <option value="aitchison">Aitchison（大样本倍率）</option>
+                      <option value="cosine">Cosine（头部方向）</option>
                     </select>
-                    <select className="input-field" value={famEmbed} onChange={(e) => setFamEmbed(e.target.value as EmbeddingMethod)}>
-                      <option value="ca">CA</option><option value="mds">MDS</option>
+                    <select className="input-field" value={famEmbed} onChange={(e) => setFamEmbed(e.target.value as EmbeddingMethod)} title="决定如何将高维关系投影到 2D 散点图">
+                      <option value="mds">MDS（对齐距离矩阵）</option>
+                      <option value="ca">CA（列联表卡方）</option>
                     </select>
                   </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 6 }}>
+                  <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={famStopwords} onChange={(e) => setFamStopwords(e.target.checked)} />
+                    过滤跨圈大吧黑名单
+                  </label>
                   <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => void runTask(async () => {
                     const res = await client.collectFamily({
                       center_forum: famCenter, forums: famForums.split(',').map((s) => s.trim()).filter(Boolean),
                       discover: 0, match: '', pages: 3, sample_per_forum: 7000, level_valid: 4,
                       distance_metric: famMetric, weight: famWeight, embedding_method: famEmbed,
                       cluster_threshold: 0.25, manual_center: '', axes: famAxes.split(',').map((s) => s.trim()).filter(Boolean),
-                      dims: 0, min_share: 0.02, min_count: 0, centrifugality_k: 3.0, refresh: false, restart: false, max_age_hours: 168,
+                      dims: 0, min_share: 0.02, min_count: 0, centrifugality_k: 3.0, exclude_stopwords: famStopwords, extra_stopwords: [], refresh: false, restart: false, max_age_hours: 168,
                     });
                     setFamilyData(res); notify('家族亲和与降维分析完成');
                   })}><span>分析家族图谱</span></button>
                 </div>
               </div>
               <div className="grid-2">
-                <div className="card"><h3 style={{ margin: '0 0 10px', fontSize: 16 }}>二维降维空间（中心：{familyData.center}）</h3><FamilyEmbeddingPlot report={familyData} palette={activeTheme.chartPalette} /></div>
                 <div className="card">
-                  <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>离心度检验（阈值 {familyData.centrifugality_threshold}）</h3>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                    <h3 style={{ margin: 0, fontSize: 16 }}>
+                      {famView === 'axes' && familyData.axes.length >= 2
+                        ? `自定义双轴立场（${familyData.axes[0]} vs ${familyData.axes[1]}）`
+                        : `二维降维空间（重心：${familyData.center}${familyData.cohesion_hub ? ` · 凝聚核：${familyData.cohesion_hub}` : ''}）`}
+                    </h3>
+                    {familyData.axes.length >= 2 && (
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => setFamView('embed')}>降维图</button>
+                        <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => setFamView('axes')}>双轴立场</button>
+                      </div>
+                    )}
+                  </div>
+                  {famView === 'axes' && familyData.axes.length >= 2
+                    ? <FamilyAxisPlot report={familyData} palette={activeTheme.chartPalette} />
+                    : <FamilyEmbeddingPlot report={familyData} palette={activeTheme.chartPalette} />}
+                </div>
+                <div className="card">
+                  <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>归属度与离心度检验（LOO 阈值 {familyData.centrifugality_threshold}）</h3>
                   <table className="data-table">
-                    <thead><tr><th>贴吧</th><th>质心距离</th><th>稳健得分</th><th>判定</th></tr></thead>
-                    <tbody>{familyData.centrifugality.map((c) => (<tr key={c.forum}><td>{c.forum}</td><td>{c.distance_to_centroid.toFixed(3)}</td><td>{c.score.toFixed(2)}</td><td><span className={c.is_outlier ? 't-grad-accent' : 't-grad-muted'}>{c.is_outlier ? '疑似离群' : '圈内成员'}</span></td></tr>))}</tbody>
+                    <thead><tr><th>贴吧</th><th>样本</th><th>归属度</th><th>质心距离</th><th>稳健得分</th><th>判定</th></tr></thead>
+                    <tbody>{familyData.centrifugality.map((c) => {
+                      const statusText = c.status === 'outsider' ? '疑似圈外人' : c.status === 'peripheral' ? '边缘成员' : c.is_outlier ? '疑似圈外人' : '圈内成员';
+                      return (<tr key={c.forum}><td>{c.forum}</td><td>{c.valid_members != null ? `${Math.round(c.valid_members)}${c.low_sample_warning ? ' ⚠' : ''}` : '—'}</td><td>{c.belongingness != null ? `${(c.belongingness * 100).toFixed(0)}%` : '—'}</td><td>{c.distance_to_centroid.toFixed(3)}</td><td>{c.score.toFixed(2)}</td><td><span className={c.is_outlier ? 't-grad-accent' : 't-grad-muted'}>{statusText}</span></td></tr>);
+                    })}</tbody>
                   </table>
                 </div>
               </div>
+              {familyData.internal_relations && familyData.internal_relations.length > 0 && (
+                <div className="card">
+                  <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>圈内互关与对立检验（基于内部有向关注矩阵）</h3>
+                  <table className="data-table">
+                    <thead><tr><th>吧 A</th><th>吧 B</th><th>A→B</th><th>B→A</th><th>外部相似</th><th>对立指数</th><th>关系判定</th></tr></thead>
+                    <tbody>{familyData.internal_relations.slice(0, 15).map((r) => {
+                      const label = r.relation === 'rivalry' ? '同源对立/互避' : r.relation === 'dependency' ? '单向依附' : r.relation === 'ally' ? '互关同盟' : '一般';
+                      return (<tr key={`${r.a}-${r.b}`}><td>{r.a}</td><td>{r.b}</td><td>{(r.a_to_b * 100).toFixed(1)}%</td><td>{(r.b_to_a * 100).toFixed(1)}%</td><td>{r.external_similarity.toFixed(3)}</td><td>{r.rivalry_score.toFixed(3)}</td><td><span className={r.relation === 'rivalry' ? 't-grad-accent' : 't-grad-muted'}>{label}</span></td></tr>);
+                    })}</tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
 

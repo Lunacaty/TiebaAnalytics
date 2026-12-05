@@ -388,14 +388,16 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
 @click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--distance", "distance_metric", type=click.Choice(["hellinger", "jsd", "aitchison", "cosine"]), default="hellinger", show_default=True)
 @click.option("--weight", type=click.Choice(["tfidf", "count", "proportion", "binary"]), default="tfidf", show_default=True)
-@click.option("--embedding", "embedding_method", type=click.Choice(["ca", "mds"]), default="ca", show_default=True)
+@click.option("--embedding", "embedding_method", type=click.Choice(["mds", "ca"]), default="mds", show_default=True, help="二维降维方式：mds=严格对齐所选距离矩阵（推荐），ca=列联表卡方视角")
 @click.option("--cluster-threshold", default=0.25, type=click.FloatRange(0.0, 1.0), show_default=True)
-@click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按距离空间重心自动判定）")
+@click.option("--center", "manual_center", default="", help="手动指定中心吧（留空则按全维距离 Medoid 自动判定）")
 @click.option("--axes", default="", help="降维坐标轴，逗号分隔，如 A吧,B吧（可任意多个）")
-@click.option("--dims", default=0, type=click.IntRange(min=0), show_default=True, help="非降维时保留的维度数（0=按圈子规模自动：2×吧数）")
+@click.option("--dims", default=0, type=click.IntRange(min=0), show_default=True, help="保留的外部成分维度数（0=次线性自动 20~60 维）")
 @click.option("--min-share", default=0.02, type=click.FloatRange(0.0, 1.0), show_default=True, help="成分覆盖率低于该比例视为噪声剔除（0 关闭）")
 @click.option("--min-count", default=0, type=click.IntRange(min=0), show_default=True, help="成分计数低于该值视为噪声剔除（0 关闭）")
 @click.option("--centrifugality-k", default=3.0, type=click.FloatRange(0.0, 1000.0), show_default=True, help="离心度阈值 k（median + k*1.4826*MAD，上限与 REST API 一致为 1000）")
+@click.option("--stopwords/--no-stopwords", "exclude_stopwords", default=True, show_default=True, help="是否过滤全站跨圈大吧黑名单（自动豁免成员吧与 --axes）")
+@click.option("--extra-stopwords", default="", help="额外过滤的自定义黑名单吧名，逗号分隔")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")
 @click.option("--max-age-hours", default=168, type=click.IntRange(min=0), show_default=True, help="当前数据的缓存有效期（小时）")
@@ -420,6 +422,8 @@ def family(
     min_share: float,
     min_count: int,
     centrifugality_k: float,
+    exclude_stopwords: bool,
+    extra_stopwords: str,
     refresh: bool,
     restart: bool,
     max_age_hours: int,
@@ -516,18 +520,30 @@ def family(
             min_component_share=max(0.0, float(min_share)),
             min_component_count=max(0, int(min_count)),
             centrifugality_k=float(centrifugality_k),
+            exclude_stopwords=bool(exclude_stopwords),
+            extra_stopwords=[x.strip() for x in extra_stopwords.split(",") if x.strip()],
         )
 
-        console.print(f"[bold]家族成员:[/bold] {', '.join(escape(str(x)) for x in report.forums)}")
-        method = "手动指定" if report.center_method == "manual" else "距离空间重心最近"
-        console.print(f"[bold]中心吧（{method}）:[/bold] [cyan]{escape(report.center)}[/cyan]")
+        console.print(f"[bold]家族成员:[/bold] {', '.join(escape(str(x)) for x in report.forums)}（外部特征 {report.selected_dimensions} 维）")
+        if report.excluded_stopwords:
+            console.print(f"[dim]已过滤跨圈黑名单吧 ({len(report.excluded_stopwords)}): {', '.join(escape(x) for x in report.excluded_stopwords)}[/dim]")
+        method = "手动指定" if report.center_method == "manual" else "全维距离 Medoid"
+        margin_note = f"（领先次优 {report.center_margin:.3f}）" if report.center_method != "manual" else ""
+        console.print(f"[bold]成分重心（{method}）:[/bold] [cyan]{escape(report.center)}[/cyan]{margin_note}")
+        if report.cohesion_hub:
+            hub_score = report.cohesion_scores.get(report.cohesion_hub, 0.0)
+            console.print(f"[bold]圈内凝聚核（互关入度最高）:[/bold] [green]{escape(report.cohesion_hub)}[/green]（均值被关注 {hub_score:.1%}）")
 
         if report.axes and report.axis_coordinates:
-            axis_table = Table(title="指定坐标轴投影（各吧覆盖率；Δ = 相对中心）")
+            axis_table = Table(title="指定坐标轴投影（自身轴 = 等级达标率；Δ = 相对中心）")
             axis_table.add_column("吧")
             for ax in report.axes:
                 axis_table.add_column(f"{escape(str(ax))} 覆盖", justify="right")
                 axis_table.add_column(f"Δ{escape(str(ax))}", justify="right")
+            has_polarity = len(report.axes) == 2 and bool(report.axis_polarity)
+            if has_polarity:
+                axis_table.add_column("净立场极化", justify="right")
+                axis_table.add_column("参与度", justify="right")
             for forum in report.forums:
                 vals = report.axis_coordinates.get(forum, [])
                 row = [escape(forum)]
@@ -535,19 +551,46 @@ def family(
                     value = vals[j] if j < len(vals) else 0.0
                     base = report.center_axis[j] if j < len(report.center_axis) else 0.0
                     row += [f"{value:.3f}", f"{value - base:+.3f}"]
+                if has_polarity:
+                    pol = report.axis_polarity.get(forum, {})
+                    row += [f"{pol.get('polarity', 0.0):+.2f}", f"{pol.get('participation', 0.0):.2f}"]
                 axis_table.add_row(*row)
             console.print(axis_table)
 
+        if report.internal_relations:
+            rel_labels = {"rivalry": "同源对立/互避", "dependency": "单向依附", "ally": "圈内互关同盟", "neutral": "一般"}
+            rel_table = Table(title="圈内互关与对立检验（基于内部有向关注矩阵）")
+            rel_table.add_column("吧 A")
+            rel_table.add_column("吧 B")
+            rel_table.add_column("A→B", justify="right")
+            rel_table.add_column("B→A", justify="right")
+            rel_table.add_column("外部相似", justify="right")
+            rel_table.add_column("对立指数", justify="right")
+            rel_table.add_column("关系判定")
+            for rel in report.internal_relations[:20]:
+                rel_table.add_row(
+                    escape(rel.a), escape(rel.b),
+                    f"{rel.a_to_b:.1%}", f"{rel.b_to_a:.1%}",
+                    f"{rel.external_similarity:.3f}", f"{rel.rivalry_score:.3f}",
+                    rel_labels.get(rel.relation, rel.relation),
+                )
+            console.print(rel_table)
+
         if report.centrifugality:
-            cent_table = Table(title=f"离心度（到组质心距离；阈值 {report.centrifugality_threshold:.3f}）")
+            status_labels = {"core": "圈内成员", "peripheral": "边缘/特色成员", "outsider": "疑似圈外人"}
+            cent_table = Table(title=f"归属度与离心度检验（LOO 质心；阈值 {report.centrifugality_threshold:.3f}）")
             cent_table.add_column("吧")
+            cent_table.add_column("有效样本", justify="right")
+            cent_table.add_column("归属度", justify="right")
             cent_table.add_column("离心距离", justify="right")
             cent_table.add_column("稳健分数", justify="right")
             cent_table.add_column("判定")
             for row in report.centrifugality:
+                sample_str = f"{int(round(row.valid_members))}" + (" ⚠" if row.low_sample_warning else "")
                 cent_table.add_row(
-                    escape(row.forum), f"{row.distance:.3f}", f"{row.score:+.2f}",
-                    "可能不属于圈子" if row.is_outlier else "",
+                    escape(row.forum), sample_str, f"{row.belongingness:.2f}",
+                    f"{row.distance:.3f}", f"{row.score:+.2f}",
+                    status_labels.get(row.status, row.status),
                 )
             console.print(cent_table)
 

@@ -2,7 +2,7 @@
 
 > **本文档用途**：记录圈子分析（`family` 命令 / `POST /api/v1/collect/family`）的现有算法行为、实测数据、以及待决策的设计选项。
 > **所有数字均来自真实代码运行实测**，不是推演。复现脚本见文末。
-> **状态**：待决策。决策者需在每个「决策点」选定方案，本文已列出各方案的实测代价。
+> **状态**：已决策并落地实现（2026-12-05）。
 
 ---
 
@@ -37,7 +37,7 @@
 ⑤ 度量：
    - pairwise_affinity：cosine（TF-IDF 向量）+ jsd_similarity + bhattacharyya（比例向量）
    - distance_matrix：hellinger（默认）/ jsd / aitchison / cosine
-   - 降维：CA（对应分析，默认）或 classical_mds，固定 2 维
+   - 降维：classical_mds（默认，与所选距离矩阵几何一致）或 CA（对应分析），固定 2 维
    - 社区发现：detect_communities（亲和度矩阵 + cluster_threshold）
    - 中心性：weighted_degree + eigenvector
    - 中心吧：geometric_center = CA 空间离质心最近的成员吧
@@ -454,12 +454,12 @@ print(axis_projection(ax, axes))          # 对角线恒 0，A/B 互为 0
 
 | 决策点 | 选定方案 | 决策者 | 日期 | 备注 |
 |---|---|---|---|---|
-| 1 成员吧入维度 | | | | |
-| 2 维度数缩放 | | | | |
-| 3 手动换中心语义 | | | | |
-| 4 `--axes` 对角线 | | | | |
-| 5 中心敏感性 | | | | |
-| 6 小吧噪声 | | | | |
+| 1 成员吧入维度 | **A（主表保持排除）** | 已定案 | 2026-12-05 | 外部主表排除成员吧；内部互关与对立由 `axis_table` 独立提取 `internal_follow_matrix` / `internal_relations` |
+| 2 维度数缩放 | **改进版 B（次线性 20~60 维）** | 已定案 | 2026-12-05 | `auto_dimension_count` = `clamp(round(12 + 12*ln(N)), 20, 60)`；`filter_top_components` 改用行归一化每吧 Top-m 保底 + 宏平均区分度排序 |
+| 3 手动换中心语义 | **B + 相对视角字段** | 已定案 | 2026-12-05 | 底层距离/降维矩阵不变；新增 `distance_to_center` 与 `axis_delta_from_center` |
+| 4 `--axes` 对角线 | **投影层自身达标率 + 内部矩阵 `null`** | 已定案 | 2026-12-05 | 不改 `axis_table` 分母、不影响任何非对角数值；`axis_projection` 自身轴用 `target_forum_level >= level_valid` 达标率，避免对立双吧叠在原点；双轴时输出 `axis_polarity` |
+| 5 中心敏感性 | **B + C（全维 Medoid + 边际 + 凝聚核）** | 已定案 | 2026-12-05 | 自动中心由 2D CA 质心改为全维距离 `medoid_center` 并输出 `center_margin`；同步输出内部互关入度最高的 `cohesion_hub`；CA 默认等行质量归一化 |
+| 6 小吧噪声 | **B + D（标注样本量 + 噪声底 + Hellinger）** | 已定案 | 2026-12-05 | `centrifugality` 升级为 LOO 质心，默认度量统一为 `hellinger`，输出 `valid_members` / `sampling_noise_floor` / `low_sample_warning` / `belongingness` / 三级 `status` |
 
 **决策后需同步修改的位置**：
 - `src/tieba_analytics/analytics/affinity.py`（核心算法）

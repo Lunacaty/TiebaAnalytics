@@ -47,6 +47,8 @@ export interface FamilyAnalyzeRequest {
   min_share: number;
   min_count: number;
   centrifugality_k: number;
+  exclude_stopwords?: boolean;
+  extra_stopwords?: string[];
   refresh: boolean;
   restart: boolean;
   max_age_hours: number;
@@ -220,16 +222,41 @@ export interface FamilyReport {
   }>;
   center: string;
   center_method: string;
+  center_margin?: number;
+  cohesion_hub?: string;
+  cohesion_scores?: Record<string, number>;
+  distance_to_center?: Record<string, number>;
   axes: string[];
   axis_coordinates: Record<string, number[]>;
   center_axis: number[];
+  axis_delta_from_center?: Record<string, number[]>;
+  axis_polarity?: Record<string, { polarity: number; participation: number; stance: string }>;
+  internal_follow_matrix?: Array<Array<number | null>>;
+  internal_relations?: Array<{
+    a: string;
+    b: string;
+    a_to_b: number;
+    b_to_a: number;
+    mutual: number;
+    asymmetry: number;
+    external_similarity: number;
+    rivalry_score: number;
+    relation: 'rivalry' | 'dependency' | 'ally' | 'neutral';
+  }>;
   centrifugality: Array<{
     forum: string;
     distance_to_centroid: number;
     score: number;
     is_outlier: boolean;
+    belongingness?: number;
+    valid_members?: number;
+    sampling_noise_floor?: number;
+    low_sample_warning?: boolean;
+    status?: 'core' | 'peripheral' | 'outsider';
   }>;
   centrifugality_threshold: number;
+  selected_dimensions?: number;
+  excluded_stopwords?: string[];
   skipped_forums?: string[];
 }
 

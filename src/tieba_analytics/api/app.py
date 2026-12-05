@@ -99,9 +99,9 @@ class FamilyAnalyzeRequest(BaseModel):
     level_valid: int = Field(4, ge=1, le=18)
     distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"
     weight: Literal["tfidf", "count", "proportion", "binary"] = "tfidf"
-    embedding_method: Literal["ca", "mds"] = "ca"
+    embedding_method: Literal["ca", "mds"] = "mds"
     cluster_threshold: float = Field(0.25, ge=0.0, le=1.0)
-    manual_center: str = Field("", description="手动指定中心吧（留空=几何重心）")
+    manual_center: str = Field("", description="手动指定中心吧（留空=全维距离 Medoid）")
     axes: list[str] = Field(default_factory=list, description="降维坐标轴，可任意多个")
 
     @field_validator("axes")
@@ -110,10 +110,12 @@ class FamilyAnalyzeRequest(BaseModel):
         # A whitespace-only entry became a real axis name and produced an empty
         # dimension in the report.
         return [item.strip() for item in value if isinstance(item, str) and item.strip()]
-    dims: int = Field(0, ge=0, description="非降维维度数，0=自动 2×吧数")
+    dims: int = Field(0, ge=0, description="保留的外部成分维度数，0=次线性自动 20~60 维")
     min_share: float = Field(0.02, ge=0.0, le=1.0, description="稀有成分剔除阈值")
     min_count: int = Field(0, ge=0)
     centrifugality_k: float = Field(3.0, ge=0.0, le=1000.0, description="离心度阈值 k")
+    exclude_stopwords: bool = Field(True, description="是否过滤全站跨圈大吧黑名单（自动豁免成员吧与 axes）")
+    extra_stopwords: list[str] = Field(default_factory=list, description="额外过滤的自定义黑名单吧名")
     refresh: bool = False
     restart: bool = False
     max_age_hours: int = Field(168, ge=0)
@@ -745,6 +747,8 @@ def create_app(
                 min_component_share=req.min_share,
                 min_component_count=req.min_count,
                 centrifugality_k=req.centrifugality_k,
+                exclude_stopwords=req.exclude_stopwords,
+                extra_stopwords=req.extra_stopwords,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

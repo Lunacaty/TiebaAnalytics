@@ -6,9 +6,13 @@ similar. This module turns a set of per-forum member samples into:
 
 * an **affinity matrix** (cosine / JSD / Bhattacharyya) — "家族亲和度";
 * a **distance matrix** (Hellinger / Aitchison / JSD distance) — "成分距离";
-* **correspondence-analysis coordinates** so forums can be plotted in 2-D;
-* **community labels** and **centrality** so a "中心吧 + 衍生吧" family can be
-  detected automatically.
+* **correspondence-analysis / MDS coordinates** so forums can be plotted in 2-D;
+* **community labels**, **centrality**, full-space **medoid center** (plus
+  stability margin) and **cohesion hub** (from internal mutual follows);
+* **internal mutual-follow relations** (rivalry / dependency / ally signals);
+* **axis projection** (with self-qualification rate on diagonal and 2-axis
+  net polarity) and **LOO centrifugality / belongingness** with small-sample
+  noise awareness.
 """
 
 from __future__ import annotations
@@ -21,6 +25,29 @@ from typing import Any, Sequence
 import numpy as np
 
 from ..models import ForumMemberSample
+
+
+# --------------------------------------------------------------------------- #
+# Cross-circle mega-forum stopwords (generic Tieba-wide background noise)
+# --------------------------------------------------------------------------- #
+# 仅收录全站通吃、跨圈普遍关注的平台/泛娱乐/综合水吧；
+# 不收录垂类核心大吧（如 Steam、原神、英雄联盟等），以免误伤垂类圈子信号。
+# 若某个停用词恰好是本次分析的成员吧或 --axes，会自动豁免。
+DEFAULT_STOPWORD_FORUMS: frozenset[str] = frozenset({
+    # 平台 / 官方 / 签到类
+    "百度贴吧", "贴吧", "百度", "贴吧意见反馈", "贴吧曝光台", "贴吧小助手",
+    "贴吧活动", "签到", "吧主",
+    # 全站泛娱乐 / 杂谈 / 情绪 / 日常类
+    "搞笑", "内涵段子", "滑稽", "弱智", "沙雕", "吐槽", "吃瓜",
+    "日常", "生活", "情感", "树洞", "心情", "故事", "小说",
+    "电影", "音乐", "美食", "旅游", "摄影", "壁纸", "头像", "表情包",
+    # 全站高泛流量综合 / 抽象 / 跨平台热议大吧
+    "孙笑川", "抗压背锅", "李毅", "帝吧", "百度李毅",
+    "知乎", "bilibili", "b站", "哔哩哔哩", "抖音", "微博", "小红书", "虎扑", "nga",
+    # 泛校园 / 求职 / 消费 / 薅羊毛类
+    "大学", "考研", "高考", "公务员", "职场", "兼职",
+    "租房", "二手", "闲鱼", "拼多多", "淘宝", "京东", "羊毛", "薅羊毛", "福利",
+})
 
 
 # --------------------------------------------------------------------------- #
@@ -117,6 +144,19 @@ class CompositionTable:
         denom = np.where(denom <= 0, 1.0, denom)
         return scaled / denom
 
+    def coverage_rates(self) -> np.ndarray:
+        """Per-forum member coverage rate (counts / valid_members), row-scale invariant."""
+        counts = np.asarray(self.counts, dtype=float)
+        if counts.size == 0 or counts.shape[1] == 0:
+            return counts
+        valid = np.asarray(self.valid_members, dtype=float).reshape(-1, 1)
+        row_max = np.max(np.abs(counts), axis=1, keepdims=True)
+        fallback = np.where(row_max > 0, row_max, 1.0)
+        denom = np.where(valid > 0, valid, fallback)
+        # Compute in scaled domain to avoid overflow on extreme finite weights.
+        scale = np.maximum(np.abs(denom), np.where(row_max > 0, row_max, 1.0))
+        return np.clip((counts / scale) / (denom / scale), 0.0, 1.0)
+
     def tfidf(self) -> np.ndarray:
         n = self.counts.shape[0]
         df = (self.counts > 0).sum(axis=0).astype(float)
@@ -210,6 +250,20 @@ def build_composition_table(
     )
 
 
+def auto_dimension_count(n_forums: int, n_available: int) -> int:
+    """Sublinear dimension cap with stability floor and noise ceiling.
+
+    Replaces the naive ``2 * n_forums`` rule: keeps enough dimensions on small
+    circles (floor 20) to prevent center instability while capping large
+    circles (ceiling 60) to avoid sparse-tail noise.
+    """
+    if n_available <= 0:
+        return 0
+    target = int(round(12.0 + 12.0 * math.log(max(2, int(n_forums)))))
+    target = max(20, min(60, target))
+    return max(2, min(n_available, target))
+
+
 def filter_top_components(
     table: CompositionTable,
     k: int,
@@ -217,26 +271,70 @@ def filter_top_components(
     priority_forums: Sequence[str] | None = None,
     must_keep: Sequence[str] | None = None,
 ) -> CompositionTable:
-    """Keep at most ``k`` context dimensions per analysis.
+    """Keep at most ``k`` context dimensions using scale-balanced selection.
 
-    Circle members and user-selected axes are prioritized, then the
-    highest-coverage external forums, so requested views never read as zero
-    merely because they fell outside the automatic dimension cap.
+    Selection order:
+    1. ``must_keep`` (user-selected axes) and ``priority_forums`` (if present);
+    2. Per-forum top-m quota (on row-normalized coverage rates) so large forums
+       cannot drown out small forums or erase an outlier's signature contexts;
+    3. Remaining slots ranked by macro-averaged coverage boosted by cross-forum
+       dispersion ``mean(rate) * (1 + 0.5 * std(rate))`` (down-ranking flat,
+       ubiquitous noise forums).
     """
     if k <= 0 or k >= len(table.contexts):
         return table
-    overall = table.counts.sum(axis=0)
+
+    rates = table.coverage_rates()
+    n_forums, n_contexts = rates.shape
     index = {name: j for j, name in enumerate(table.contexts)}
     names = [*(must_keep or []), *(priority_forums or [])]
     priority = list(dict.fromkeys(index[name] for name in names if name in index))
-    priority_set = set(priority)
-    rest = sorted(
-        [j for j in range(len(table.contexts)) if j not in priority_set],
-        key=lambda j: (float(overall[j]), table.contexts[j]),
-        reverse=True,
-    )
+    selected: list[int] = list(priority)
+    selected_set: set[int] = set(selected)
     effective_k = max(k, len(priority))
-    keep = sorted(set((priority + rest)[:effective_k]))
+
+    # Step 2: per-forum top-m quota in round-robin order across active rows.
+    active_rows = [i for i in range(n_forums) if float(rates[i].sum()) > 0.0]
+    remaining_slots = effective_k - len(selected)
+    if active_rows and remaining_slots >= len(active_rows):
+        per_forum_m = max(1, min(3, remaining_slots // len(active_rows)))
+        per_forum_ranked: list[list[int]] = []
+        for i in active_rows:
+            ranked_i = sorted(
+                [j for j in range(n_contexts) if rates[i, j] > 0.0],
+                key=lambda j, row=i: (float(rates[row, j]), table.contexts[j]),
+                reverse=True,
+            )
+            per_forum_ranked.append(ranked_i[:per_forum_m])
+        for rank in range(per_forum_m):
+            for ranked_i in per_forum_ranked:
+                if len(selected) >= effective_k:
+                    break
+                if rank < len(ranked_i):
+                    j = ranked_i[rank]
+                    if j not in selected_set:
+                        selected.append(j)
+                        selected_set.add(j)
+            if len(selected) >= effective_k:
+                break
+
+    # Step 3: fill remaining slots by macro-mean coverage + dispersion.
+    if len(selected) < effective_k:
+        active_rates = rates[active_rows] if active_rows else rates
+        if active_rates.size > 0:
+            macro_mean = active_rates.mean(axis=0)
+            dispersion = active_rates.std(axis=0)
+            scores = macro_mean * (1.0 + 0.5 * dispersion)
+        else:
+            scores = np.zeros(n_contexts, dtype=float)
+        rest = sorted(
+            [j for j in range(n_contexts) if j not in selected_set],
+            key=lambda j: (float(scores[j]), table.contexts[j]),
+            reverse=True,
+        )
+        selected.extend(rest[: effective_k - len(selected)])
+
+    keep = sorted(set(selected[:effective_k]))
     return CompositionTable(
         forums=table.forums,
         contexts=[table.contexts[j] for j in keep],
@@ -379,25 +477,13 @@ _ZERO_INERTIA_TOL = 1e-12
 
 
 def _aitchison_ceiling(dim: int, delta: float = 1e-5) -> float:
-    """加性替换下 Aitchison 距离的解析上界（两个成分完全不重叠时取到）。
-
-    ``_clr_rows`` 先做加性替换再归一化，两个不重叠的 one-hot 向量的真实距离
-    恒为 ``sqrt(2) * ln(1/delta)``，与维度无关：原先按乘性替换写的
-    ``1 - (dim-1) * delta`` 在高维系统性低估，且 ``dim >= 100001`` 时对数参数
-    非正、直接抛 math domain error。上界必须为正——返回 0.0 会把空贴吧折叠到
-    成分重心上（语义上等于"成分完全相同"）。
-    """
+    """加性替换下 Aitchison 距离的解析上界（两个成分完全不重叠时取到）。"""
     del dim  # 保留入参以兼容调用方：上界与维度无关
     return math.sqrt(2.0) * math.log(1.0 / delta)
 
 
 def _fill_empty_aitchison(dist: np.ndarray, empty: np.ndarray, dim: int) -> np.ndarray:
-    """零和行（空贴吧）不参与真实测距，取当前矩阵内最大有效距离。
-
-    零和行的 CLR 为零向量，几何上等价于均匀分布，直接参与计算会得到 0 距离，
-    把空贴吧放到成分重心上；这里统一抬到可观测的最大有限距离（无有效配对时
-    退化为 delta 决定的解析上界），既保持有限又不与"完全均匀"混淆。
-    """
+    """零和行（空贴吧）不参与真实测距，取当前矩阵内最大有效距离。"""
     filled = dist.copy()
     valid = ~empty
     ceiling = 0.0
@@ -416,7 +502,7 @@ def _fill_empty_aitchison(dist: np.ndarray, empty: np.ndarray, dim: int) -> np.n
 
 
 # --------------------------------------------------------------------------- #
-# Dimensional reduction
+# Dimensional reduction & center detection
 # --------------------------------------------------------------------------- #
 @dataclass(slots=True)
 class Embedding:
@@ -427,23 +513,32 @@ class Embedding:
         return {"coordinates": self.coordinates, "explained": self.explained}
 
 
-def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedding:
+def correspondence_analysis(
+    table: CompositionTable,
+    *,
+    dims: int = 2,
+    equal_row_weight: bool = True,
+) -> Embedding:
     """Correspondence analysis of the forum x context table.
 
     Returns row (forum) principal coordinates plus the share of inertia each
-    axis explains. Distance between two forums in this space equals their
-    chi-square distance.
+    axis explains. When ``equal_row_weight=True`` (default), each active forum
+    is row-normalized before SVD so sample-size disparities do not pull the
+    origin toward the largest forum.
     """
-    # Negative dims slipped through and produced u[:, :-1] slices.
     dims = max(0, int(dims))
-    n = np.asarray(table.counts, dtype=float)
-    # BUG-05 同源：极大有限权重下 n.sum() 上溢为 inf，p = n/total 全零，
-    # CA 坐标与解释度退化为 [0, 0]。CA 只依赖比例，先按最大值缩放矩阵再求和，
-    # 真值不变且绝不上溢。
-    if n.size:
+    raw = np.asarray(table.counts, dtype=float)
+    if raw.size == 0 or len(table.forums) < 2:
+        return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)
+
+    if equal_row_weight:
+        n = table.proportions()
+    else:
+        n = raw.copy()
         ca_scale = float(np.max(np.abs(n)))
         if ca_scale > 0:
             n = n / ca_scale
+
     total = float(n.sum())
     if total <= 0 or len(table.forums) < 2:
         return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)
@@ -455,8 +550,7 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     active_cols = np.flatnonzero(c > 0)
     if len(active_rows) < 2 or len(active_cols) < 2:
         return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)
-    # Drop zero rows/columns before SVD: they would otherwise inject artificial
-    # residuals (r_safe/c_safe placeholders) into the inertia.
+
     p_active = p[np.ix_(active_rows, active_cols)]
     r_active = p_active.sum(axis=1)
     c_active = p_active.sum(axis=0)
@@ -468,8 +562,6 @@ def correspondence_analysis(table: CompositionTable, *, dims: int = 2) -> Embedd
     total_inertia = float(inertia.sum())
     k = min(dims, len(s))
     if total_inertia <= _ZERO_INERTIA_TOL:
-        # 全零残差矩阵时 SVD 仍会吐出 1e-16 级噪声，自除之后会宣称第一主轴
-        # 解释了 100% 惯量；惯量实质为零时应直接返回零坐标与零解释度。
         return Embedding({f: [0.0] * dims for f in table.forums}, [0.0] * dims)
     coords = (u[:, :k] * s[:k]) / np.sqrt(r_active)[:, None]
     explained = (inertia[:k] / total_inertia).tolist() + [0.0] * (dims - k)
@@ -503,8 +595,6 @@ def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2)
     coords = eigvecs[:, :k] * np.sqrt(positive)
     total = float(np.clip(eigvals, 0.0, None).sum())
     if total <= _ZERO_INERTIA_TOL:
-        # Identical compositions leave only IEEE-754 noise (~1e-17 positive
-        # eigenvalues); dividing it by itself reported a bogus 100% explained.
         return Embedding({label: [0.0] * dims for label in labels}, [0.0] * dims)
     explained = (positive / total).tolist() + [0.0] * (dims - k)
     coordinates = {
@@ -517,11 +607,7 @@ def classical_mds(distance: np.ndarray, labels: Sequence[str], *, dims: int = 2)
 def geometric_center(
     coordinates: dict[str, Sequence[float]], valid_forums: set[str] | None = None
 ) -> str:
-    """Return the forum nearest the centroid of the embedding (the family hub).
-
-    This matches the "center = forum closest to the centre of mass in the
-    distance space" definition rather than a graph-centrality notion.
-    """
+    """Return the forum nearest the centroid of the 2-D embedding."""
     names = [name for name in coordinates if valid_forums is None or name in valid_forums]
     if not names:
         return ""
@@ -539,8 +625,41 @@ def geometric_center(
     )
 
 
+def medoid_center(
+    distance: np.ndarray,
+    labels: Sequence[str],
+    valid_forums: set[str] | None = None,
+) -> tuple[str, float]:
+    """Return the full-space medoid forum and its stability margin.
+
+    The medoid minimizes mean distance to all other valid forums in the full
+    distance space (avoiding 2-D projection instability). ``margin`` is the
+    gap between the runner-up's mean distance and the winner's mean distance.
+    """
+    valid_idx = [
+        i for i, name in enumerate(labels)
+        if valid_forums is None or name in valid_forums
+    ]
+    if not valid_idx:
+        return "", 0.0
+    if len(valid_idx) == 1:
+        return labels[valid_idx[0]], 0.0
+
+    d = np.asarray(distance, dtype=float)
+    scored: list[tuple[float, int]] = []
+    denom = float(len(valid_idx) - 1)
+    for i in valid_idx:
+        mean_d = sum(float(d[i, j]) for j in valid_idx if j != i) / denom
+        scored.append((mean_d, i))
+    scored.sort(key=lambda pair: (pair[0], labels[pair[1]]))
+    best_d, best_i = scored[0]
+    second_d = scored[1][0]
+    margin = max(0.0, second_d - best_d)
+    return labels[best_i], round(margin, 5)
+
+
 # --------------------------------------------------------------------------- #
-# Family structure: communities + hub detection
+# Family structure: communities + centrality + internal mutual-follow relations
 # --------------------------------------------------------------------------- #
 def detect_communities(affinity: np.ndarray, *, threshold: float = 0.25, iterations: int = 30) -> list[int]:
     """Deterministic label propagation on the thresholded affinity graph."""
@@ -565,7 +684,6 @@ def detect_communities(affinity: np.ndarray, *, threshold: float = 0.25, iterati
         if not changed:
             break
 
-    # compact labels to 0..k
     remap: dict[int, int] = {}
     compact: list[int] = []
     for label in labels:
@@ -589,11 +707,7 @@ class CentralityRow:
 
 
 def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRow]:
-    """Weighted-degree and eigenvector centrality over the affinity graph.
-
-    Uses a symmetric eigendecomposition (not unsupported power iteration) so
-    star / bipartite graphs do not oscillate between parities.
-    """
+    """Weighted-degree and eigenvector centrality over the affinity graph."""
     n = affinity.shape[0]
     if n == 0:
         return []
@@ -609,9 +723,6 @@ def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRo
     try:
         eigvals, eigvecs = np.linalg.eigh(weights)
         top = float(eigvals[-1])
-        # M-12: 不连通的同谱分量（最大特征值重根）会让末列特征向量只落在
-        # 单个分量上，同构分量被失真为 1.0 vs 0.0；对重根特征空间内各列
-        # 取模长合成，得到与分量归属无关的中心度。
         mask = eigvals >= top - 1e-9 * max(1.0, abs(top))
         if int(mask.sum()) > 1:
             vec = np.linalg.norm(np.abs(eigvecs[:, mask]), axis=1)
@@ -634,26 +745,267 @@ def centrality(affinity: np.ndarray, labels: Sequence[str]) -> list[CentralityRo
     return rows
 
 
+@dataclass(slots=True)
+class InternalRelationRow:
+    """Directed & symmetric internal follow structure between two circle forums."""
+
+    a: str
+    b: str
+    a_to_b: float
+    b_to_a: float
+    mutual: float
+    asymmetry: float
+    external_similarity: float
+    rivalry_score: float
+    relation: str  # "rivalry" | "dependency" | "ally" | "neutral"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "a": self.a,
+            "b": self.b,
+            "a_to_b": round(self.a_to_b, 4),
+            "b_to_a": round(self.b_to_a, 4),
+            "mutual": round(self.mutual, 4),
+            "asymmetry": round(self.asymmetry, 4),
+            "external_similarity": round(self.external_similarity, 4),
+            "rivalry_score": round(self.rivalry_score, 4),
+            "relation": self.relation,
+        }
+
+
+def build_internal_follow_matrix(
+    axis_table: CompositionTable,
+) -> tuple[list[list[float | None]], dict[str, float], str, dict[str, float]]:
+    """Extract N x N directed internal follow rates from ``axis_table``.
+
+    Returns ``(matrix, cohesion_scores, cohesion_hub, internal_connectivity)``:
+    * ``matrix[i][j]`` = fraction of valid members in forum ``i`` following ``j``
+      (``None`` on the diagonal ``i == j``).
+    * ``cohesion_scores[j]`` = mean inward follow rate from all other forums.
+    * ``cohesion_hub`` = forum with highest inward cohesion (``""`` if all 0).
+    * ``internal_connectivity[i]`` = max average bidirectional follow rate of
+      forum ``i`` with any other circle member (used for outsider detection).
+    """
+    forums = axis_table.forums
+    n = len(forums)
+    index = {name: j for j, name in enumerate(axis_table.contexts)}
+    valid = np.asarray(axis_table.valid_members, dtype=float)
+
+    matrix: list[list[float | None]] = []
+    numeric = np.zeros((n, n), dtype=float)
+    for i, src in enumerate(forums):
+        denom = float(valid[i]) if i < len(valid) else 0.0
+        row: list[float | None] = []
+        for j, dst in enumerate(forums):
+            if i == j:
+                row.append(None)
+                continue
+            val = (
+                float(axis_table.counts[i, index[dst]] / denom)
+                if dst in index and denom > 0.0
+                else 0.0
+            )
+            val = max(0.0, min(1.0, val))
+            numeric[i, j] = val
+            row.append(round(val, 5))
+        matrix.append(row)
+
+    cohesion_scores: dict[str, float] = {}
+    if n >= 2:
+        for j, dst in enumerate(forums):
+            inward = sum(float(numeric[i, j]) for i in range(n) if i != j) / float(n - 1)
+            cohesion_scores[dst] = round(inward, 5)
+    else:
+        for dst in forums:
+            cohesion_scores[dst] = 0.0
+
+    best_hub = ""
+    if cohesion_scores:
+        top_forum, top_val = max(cohesion_scores.items(), key=lambda kv: (kv[1], kv[0]))
+        if top_val > 0.0:
+            best_hub = top_forum
+
+    internal_connectivity: dict[str, float] = {}
+    for i, src in enumerate(forums):
+        if n < 2:
+            internal_connectivity[src] = 0.0
+            continue
+        best_conn = max(
+            0.5 * (float(numeric[i, j]) + float(numeric[j, i]))
+            for j in range(n)
+            if j != i
+        )
+        internal_connectivity[src] = round(best_conn, 5)
+
+    return matrix, cohesion_scores, best_hub, internal_connectivity
+
+
+def analyze_internal_relations(
+    forums: Sequence[str],
+    internal_matrix: Sequence[Sequence[float | None]],
+    pairwise: Sequence[PairwiseScore],
+) -> list[InternalRelationRow]:
+    """Detect internal rivalry, one-way dependency, and alliances across pairs."""
+    n = len(forums)
+    ext_map: dict[tuple[str, str], float] = {}
+    for p in pairwise:
+        sim = 0.5 * (p.cosine + p.jsd_similarity)
+        ext_map[(p.a, p.b)] = sim
+        ext_map[(p.b, p.a)] = sim
+
+    def _m(i: int, j: int) -> float:
+        val = internal_matrix[i][j]
+        return 0.0 if val is None else float(val)
+
+    rows: list[InternalRelationRow] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = forums[i], forums[j]
+            a2b = _m(i, j)
+            b2a = _m(j, i)
+            mutual = math.sqrt(max(0.0, a2b * b2a))
+            asym = abs(a2b - b2a)
+            ext_sim = ext_map.get((a, b), 0.0)
+            shared_hub_pull = 0.0
+            for h in range(n):
+                if h == i or h == j:
+                    continue
+                shared_hub_pull = max(shared_hub_pull, min(_m(i, h), _m(j, h)))
+            expected = max(ext_sim, shared_hub_pull)
+            rivalry_score = max(0.0, expected * (1.0 - min(1.0, mutual / 0.15)))
+
+            if expected >= 0.35 and mutual <= 0.05:
+                relation = "rivalry"
+            elif asym >= 0.20 and max(a2b, b2a) >= 0.25:
+                relation = "dependency"
+            elif mutual >= 0.15:
+                relation = "ally"
+            else:
+                relation = "neutral"
+
+            rows.append(
+                InternalRelationRow(
+                    a=a,
+                    b=b,
+                    a_to_b=a2b,
+                    b_to_a=b2a,
+                    mutual=mutual,
+                    asymmetry=asym,
+                    external_similarity=ext_sim,
+                    rivalry_score=rivalry_score,
+                    relation=relation,
+                )
+            )
+    rows.sort(key=lambda r: (r.rivalry_score, r.mutual), reverse=True)
+    return rows
+
+
 # --------------------------------------------------------------------------- #
-# Axis projection & centrifugality
+# Axis projection, self-axis stance & centrifugality
 # --------------------------------------------------------------------------- #
-def axis_projection(table: CompositionTable, axes: Sequence[str]) -> dict[str, list[float]]:
+def _compute_self_qualification_rates(
+    samples_by_forum: dict[str, Sequence[ForumMemberSample]],
+    level_to_valid: int,
+) -> dict[str, float]:
+    """Fraction of non-hidden members in each forum meeting ``level_to_valid``.
+
+    Used on the self-axis diagonal (``forum == axis``) when a forum is chosen
+    as an axis: reflects how committed/qualified the forum's own members are
+    without modifying ``axis_table.valid_members`` or any off-diagonal rates.
+    """
+    rates: dict[str, float] = {}
+    for forum, samples in samples_by_forum.items():
+        total_w = 0.0
+        qual_w = 0.0
+        any_level_recorded = False
+        for sample in samples:
+            if getattr(sample, "privacy_hidden", False):
+                continue
+            raw_w = getattr(sample, "weight", 1.0)
+            w = 1.0 if raw_w is None else float(raw_w)
+            if not math.isfinite(w) or w <= 0:
+                continue
+            total_w += w
+            lvl = int(getattr(sample, "target_forum_level", 0) or 0)
+            if lvl > 0:
+                any_level_recorded = True
+            if lvl >= level_to_valid:
+                qual_w += w
+        if total_w <= 0.0:
+            rates[forum] = 0.0
+        elif not any_level_recorded:
+            rates[forum] = 1.0
+        else:
+            rates[forum] = round(max(0.0, min(1.0, qual_w / total_w)), 5)
+    return rates
+
+
+def axis_projection(
+    table: CompositionTable,
+    axes: Sequence[str],
+    *,
+    self_rates: dict[str, float] | None = None,
+) -> dict[str, list[float]]:
     """Project each forum onto user-chosen axes using member coverage.
 
     Denominator is ``valid_members`` (not the truncated follow-share), so an axis
     followed by every valid member reads 1.0 even after column filtering.
+    When ``self_rates`` is supplied and a forum is projected onto itself
+    (``ax == forum``) with a zero self-follow count, its self-qualification rate
+    is used as the anchor so opposing forums do not collapse to the origin,
+    without altering any off-diagonal value.
     """
     index = {name: j for j, name in enumerate(table.contexts)}
     valid = np.asarray(table.valid_members, dtype=float)
     coords: dict[str, list[float]] = {}
     for i, forum in enumerate(table.forums):
         denom = float(valid[i]) if i < len(valid) else 0.0
-        coords[forum] = [
-            round(float(table.counts[i, index[ax]] / denom), 5)
-            if ax in index and denom > 0 else 0.0
-            for ax in axes
-        ]
+        row: list[float] = []
+        for ax in axes:
+            val = (
+                float(table.counts[i, index[ax]] / denom)
+                if ax in index and denom > 0.0
+                else 0.0
+            )
+            if ax == forum and val <= 0.0 and self_rates is not None:
+                val = float(self_rates.get(forum, 0.0))
+            row.append(round(max(0.0, min(1.0, val)), 5))
+        coords[forum] = row
     return coords
+
+
+def compute_axis_polarity(
+    axes: Sequence[str],
+    axis_coordinates: dict[str, list[float]],
+) -> dict[str, dict[str, Any]]:
+    """When exactly 2 axes are chosen, compute net stance polarity & participation."""
+    if len(axes) != 2:
+        return {}
+    ax0, ax1 = axes[0], axes[1]
+    result: dict[str, dict[str, Any]] = {}
+    for forum, vals in axis_coordinates.items():
+        x = float(vals[0]) if len(vals) > 0 else 0.0
+        y = float(vals[1]) if len(vals) > 1 else 0.0
+        participation = x + y
+        if participation <= 1e-6:
+            polarity = 0.0
+            stance = "uninvolved"
+        else:
+            polarity = (x - y) / participation
+            if participation < 0.05:
+                stance = "uninvolved"
+            elif polarity > 0.2:
+                stance = f"lean:{ax0}"
+            elif polarity < -0.2:
+                stance = f"lean:{ax1}"
+            else:
+                stance = "balanced"
+        result[forum] = {
+            "polarity": round(polarity, 4),
+            "participation": round(participation, 4),
+            "stance": stance,
+        }
+    return result
 
 
 @dataclass(slots=True)
@@ -662,6 +1014,11 @@ class CentrifugalityRow:
     distance: float
     score: float
     is_outlier: bool
+    belongingness: float = 1.0
+    valid_members: float = 0.0
+    sampling_noise_floor: float = 0.0
+    low_sample_warning: bool = False
+    status: str = "core"  # "core" | "peripheral" | "outsider"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -669,6 +1026,11 @@ class CentrifugalityRow:
             "distance_to_centroid": round(self.distance, 5),
             "score": round(self.score, 3),
             "is_outlier": self.is_outlier,
+            "belongingness": round(self.belongingness, 4),
+            "valid_members": round(self.valid_members, 2),
+            "sampling_noise_floor": round(self.sampling_noise_floor, 5),
+            "low_sample_warning": self.low_sample_warning,
+            "status": self.status,
         }
 
 
@@ -676,7 +1038,6 @@ def _clr_rows(values: np.ndarray, delta: float = 1e-5) -> np.ndarray:
     arr = np.asarray(values, dtype=float)
     if arr.ndim == 1:
         arr = arr[None, :]
-    # BUG-05: 行和在缩放域计算，比例（safe/sums）真值不变且绝不上溢。
     if arr.size == 0 or arr.shape[-1] == 0:
         return arr
     scale = np.max(np.abs(arr), axis=1, keepdims=True)
@@ -684,8 +1045,6 @@ def _clr_rows(values: np.ndarray, delta: float = 1e-5) -> np.ndarray:
     scaled = arr / scale
     sums = scaled.sum(axis=1, keepdims=True)
     safe = np.divide(scaled, sums, out=np.zeros_like(arr), where=sums > 0)
-    # multiplicative replacement of structural zeros on the proportion scale,
-    # so CLR is invariant to sample size / weight scale.
     safe = np.where(safe <= 0, delta, safe)
     safe = safe / safe.sum(axis=1, keepdims=True)
     logv = np.log(safe)
@@ -697,15 +1056,16 @@ def _clr_rows(values: np.ndarray, delta: float = 1e-5) -> np.ndarray:
 def centrifugality(
     table: CompositionTable,
     *,
-    metric: str = "aitchison",
+    metric: str = "hellinger",
     k: float = 3.0,
+    internal_connectivity: dict[str, float] | None = None,
 ) -> tuple[list[CentrifugalityRow], float]:
-    """Distance of each forum from the group centroid (beta dispersion / PERMDISP).
+    """Distance of each forum from the leave-one-out group centroid.
 
-    Score is a robust z-like value ``(d - median) / (1.4826 * MAD)``; a forum is
-    flagged as "leaving the circle" when its distance exceeds
-    ``median + k * 1.4826 * MAD`` (k ~ 3, analogous to the common 3-sigma rule;
-    Mahalanobis distance would use a chi-square quantile instead).
+    Uses a Leave-One-Out (LOO) centroid when ``n_active >= 3`` so an outsider
+    cannot pull the centroid toward itself in small circles. Reports both
+    relative robust z-score ``(d - median) / (1.4826 * MAD)`` and absolute
+    ``belongingness`` in ``[0, 1]``, plus small-sample noise awareness.
     """
     n = len(table.forums)
     if n == 0:
@@ -713,8 +1073,6 @@ def centrifugality(
     k_f = float(k)
     if not math.isfinite(k_f) or k_f < 0:
         raise ValueError("centrifugality_k 必须是非负有限数值")
-    # 极大有限 k（如 1.7e308）会令 median + k * scale 溢出为 inf；距离有界，
-    # 钳制到远超任何合理 sigma 倍数的上限即可保证阈值有限。
     k_f = min(k_f, 1e6)
     allowed = {"hellinger", "jsd", "aitchison", "cosine"}
     if metric not in allowed:
@@ -722,22 +1080,38 @@ def centrifugality(
     active = np.asarray(table.counts.sum(axis=1) > 0)
     if not active.any() or table.counts.shape[1] == 0:
         return [], 0.0
+
     props = table.proportions()[active]
+    m = len(props)
+    use_loo = m >= 3
     dists = np.zeros(n, dtype=float)
+
     if metric == "hellinger":
         x = np.sqrt(props)
-        centroid = x.mean(axis=0)
-        d_active = np.linalg.norm(x - centroid, axis=1) / math.sqrt(2.0)
+        total_x = x.sum(axis=0)
+        d_active = np.zeros(m, dtype=float)
+        for idx in range(m):
+            centroid = (total_x - x[idx]) / (m - 1) if use_loo else total_x / m
+            d_active[idx] = float(np.linalg.norm(x[idx] - centroid) / math.sqrt(2.0))
     elif metric == "jsd":
-        centroid = props.mean(axis=0)
-        d_active = np.array([math.sqrt(_jsd(props[i], centroid)) for i in range(len(props))])
+        total_p = props.sum(axis=0)
+        d_active = np.zeros(m, dtype=float)
+        for idx in range(m):
+            centroid = (total_p - props[idx]) / (m - 1) if use_loo else total_p / m
+            d_active[idx] = math.sqrt(_jsd(props[idx], centroid))
     elif metric == "cosine":
-        centroid = props.mean(axis=0)
-        d_active = np.array([1.0 - max(0.0, _cosine(props[i], centroid)) for i in range(len(props))])
+        total_p = props.sum(axis=0)
+        d_active = np.zeros(m, dtype=float)
+        for idx in range(m):
+            centroid = (total_p - props[idx]) / (m - 1) if use_loo else total_p / m
+            d_active[idx] = 1.0 - max(0.0, _cosine(props[idx], centroid))
     else:  # aitchison
         x = _clr_rows(table.counts[active])
-        centroid = x.mean(axis=0)
-        d_active = np.linalg.norm(x - centroid, axis=1)
+        total_x = x.sum(axis=0)
+        d_active = np.zeros(m, dtype=float)
+        for idx in range(m):
+            centroid = (total_x - x[idx]) / (m - 1) if use_loo else total_x / m
+            d_active[idx] = float(np.linalg.norm(x[idx] - centroid))
     dists[active] = d_active
 
     active_dists = dists[active]
@@ -745,22 +1119,70 @@ def centrifugality(
     mad = float(np.median(np.abs(active_dists - median)))
     scale = 1.4826 * mad
     if scale <= 1e-12:
-        # 等距分布（如对称矩阵）的 std 只有 ~1e-16 的浮点噪声，同样视为零：
-        # 否则噪声被放大成虚假极端 z-score，误报离群点。
         std = float(np.std(active_dists))
         scale = std if std > 1e-12 else 1.0
     scores = (dists - median) / scale
     threshold = median + k_f * scale
-    rows = [
-        CentrifugalityRow(
-            forum=table.forums[i],
-            distance=float(dists[i]),
-            score=float(scores[i]),
-            is_outlier=bool(dists[i] > threshold),
+
+    k_eff = max(1, int((table.counts.sum(axis=0) > 0).sum()))
+    rows: list[CentrifugalityRow] = []
+    for i in range(n):
+        if not active[i]:
+            continue
+        forum = table.forums[i]
+        d_val = float(dists[i])
+        s_val = float(scores[i])
+        n_valid = float(table.valid_members[i]) if i < len(table.valid_members) else 0.0
+        noise_floor = (
+            min(0.5, math.sqrt(max(0, k_eff - 1) / (4.0 * n_valid)))
+            if metric == "hellinger" and n_valid > 0.0
+            else 0.0
         )
-        for i in range(n)
-        if active[i]
-    ]
+        low_sample = bool(n_valid < 100.0)
+        if metric == "aitchison":
+            ext_belonging = 1.0 / (1.0 + max(0.0, d_val))
+        else:
+            ext_belonging = max(0.0, min(1.0, 1.0 - d_val))
+        int_conn = (
+            float(internal_connectivity.get(forum, 0.0))
+            if internal_connectivity is not None
+            else 0.0
+        )
+        # Blend external cohesion with internal connectivity when available.
+        belongingness = (
+            min(1.0, 0.75 * ext_belonging + 0.25 * min(1.0, int_conn / 0.25))
+            if internal_connectivity is not None and any(v > 0 for v in internal_connectivity.values())
+            else ext_belonging
+        )
+        stat_outlier = bool(d_val > threshold)
+        abs_outsider = bool(
+            metric != "aitchison" and ext_belonging < 0.35 and int_conn < 0.05
+        )
+        has_strong_internal_tie = bool(
+            internal_connectivity is not None and int_conn >= 0.20
+        )
+        is_outlier = (not has_strong_internal_tie) and (
+            stat_outlier or (abs_outsider and s_val > 0.5)
+        )
+        if is_outlier:
+            status = "outsider"
+        elif stat_outlier or ext_belonging < 0.55 or s_val > 1.5:
+            status = "peripheral"
+        else:
+            status = "core"
+        rows.append(
+            CentrifugalityRow(
+                forum=forum,
+                distance=d_val,
+                score=s_val,
+                is_outlier=is_outlier,
+                belongingness=belongingness,
+                valid_members=n_valid,
+                sampling_noise_floor=noise_floor,
+                low_sample_warning=low_sample,
+                status=status,
+            )
+        )
     rows.sort(key=lambda r: r.distance, reverse=True)
     return rows, float(threshold)
 
@@ -779,12 +1201,22 @@ class AffinityReport:
     clusters: dict[str, int]
     centrality: list[CentralityRow]
     center: str
-    center_method: str = "centroid"
+    center_method: str = "medoid"
+    center_margin: float = 0.0
+    cohesion_hub: str = ""
+    cohesion_scores: dict[str, float] = field(default_factory=dict)
+    distance_to_center: dict[str, float] = field(default_factory=dict)
     axes: list[str] = field(default_factory=list)
     axis_coordinates: dict[str, list[float]] = field(default_factory=dict)
     center_axis: list[float] = field(default_factory=list)
+    axis_delta_from_center: dict[str, list[float]] = field(default_factory=dict)
+    axis_polarity: dict[str, dict[str, Any]] = field(default_factory=dict)
+    internal_follow_matrix: list[list[float | None]] = field(default_factory=list)
+    internal_relations: list[InternalRelationRow] = field(default_factory=list)
     centrifugality: list[CentrifugalityRow] = field(default_factory=list)
     centrifugality_threshold: float = 0.0
+    selected_dimensions: int = 0
+    excluded_stopwords: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -797,11 +1229,21 @@ class AffinityReport:
             "centrality": [c.to_dict() for c in self.centrality],
             "center": self.center,
             "center_method": self.center_method,
+            "center_margin": round(self.center_margin, 5),
+            "cohesion_hub": self.cohesion_hub,
+            "cohesion_scores": self.cohesion_scores,
+            "distance_to_center": self.distance_to_center,
             "axes": self.axes,
             "axis_coordinates": self.axis_coordinates,
             "center_axis": self.center_axis,
+            "axis_delta_from_center": self.axis_delta_from_center,
+            "axis_polarity": self.axis_polarity,
+            "internal_follow_matrix": self.internal_follow_matrix,
+            "internal_relations": [r.to_dict() for r in self.internal_relations],
             "centrifugality": [c.to_dict() for c in self.centrifugality],
             "centrifugality_threshold": round(self.centrifugality_threshold, 5),
+            "selected_dimensions": self.selected_dimensions,
+            "excluded_stopwords": self.excluded_stopwords,
         }
 
 
@@ -811,7 +1253,7 @@ def analyze_affinity(
     level_to_valid: int = 1,
     weight: str = "tfidf",
     distance_metric: str = "hellinger",
-    embedding_method: str = "ca",
+    embedding_method: str = "mds",
     cluster_threshold: float = 0.25,
     center_forum: str | None = None,
     axes: Sequence[str] | None = None,
@@ -819,23 +1261,40 @@ def analyze_affinity(
     min_component_share: float = 0.02,
     min_component_count: int = 0,
     centrifugality_k: float = 3.0,
+    exclude_stopwords: bool = True,
+    extra_stopwords: Sequence[str] | None = None,
 ) -> AffinityReport:
-    """Full affinity + distance + family-structure + axis + centrifugality analysis."""
+    """Full affinity + distance + family-structure + internal-relations + axis + centrifugality analysis."""
     if embedding_method not in {"ca", "mds"}:
         raise ValueError(f"unsupported embedding method: {embedding_method!r}")
     requested_axes = list(axes) if axes else []
     targets = set(samples_by_forum.keys())
-    # Cross-forum metrics must exclude every target forum: keeping A's own
-    # column in A's row (and vice versa) creates artificial orthogonality.
+    raw_stopwords: set[str] = set()
+    if exclude_stopwords:
+        raw_stopwords |= set(DEFAULT_STOPWORD_FORUMS)
+    if extra_stopwords:
+        raw_stopwords |= {str(x).strip() for x in extra_stopwords if str(x).strip()}
+    # Exempt target forums and explicitly requested axes from stopword removal.
+    effective_stopwords = raw_stopwords - targets - set(requested_axes)
+    hit_stopwords: set[str] = set()
+    if effective_stopwords:
+        for samples in samples_by_forum.values():
+            for sample in samples:
+                if getattr(sample, "privacy_hidden", False):
+                    continue
+                for ff in sample.followed_forums:
+                    if ff.level >= level_to_valid and ff.fname in effective_stopwords:
+                        hit_stopwords.add(ff.fname)
+    # Main external-composition table excludes target forums and cross-circle stopwords.
     table = build_composition_table(
         samples_by_forum,
         level_to_valid=level_to_valid,
         min_component_share=min_component_share,
         min_component_count=min_component_count,
-        exclude_forums=targets,
+        exclude_forums=targets | effective_stopwords,
         protected_forums=set(requested_axes),
     )
-    # Separate feature space for user-requested axes (may themselves be targets).
+    # Separate table for internal mutual follows and user-requested axes.
     axis_table = build_composition_table(
         samples_by_forum,
         level_to_valid=level_to_valid,
@@ -846,11 +1305,11 @@ def analyze_affinity(
     )
     if len(table.forums) < 2:
         raise ValueError("至少需要两个贴吧才能计算亲和度")
-    # Default dimension count scales with circle size (2x forums, capped by data).
+
     if top_k_components is None or int(top_k_components) <= 0:
-        top_k_components = max(2, min(len(table.contexts), 2 * len(table.forums)))
+        top_k_components = auto_dimension_count(len(table.forums), len(table.contexts))
     table = filter_top_components(
-        table, int(top_k_components), priority_forums=table.forums, must_keep=requested_axes
+        table, int(top_k_components), must_keep=requested_axes
     )
 
     pairwise = pairwise_affinity(table, weight=weight)
@@ -860,29 +1319,69 @@ def analyze_affinity(
     if embedding_method == "mds":
         embedding = classical_mds(dist, table.forums, dims=2)
     else:
-        embedding = correspondence_analysis(table, dims=2)
+        embedding = correspondence_analysis(table, dims=2, equal_row_weight=True)
 
     community = detect_communities(aff, threshold=cluster_threshold)
     clusters = {forum: community[i] for i, forum in enumerate(table.forums)}
     cent = centrality(aff, table.forums)
+
+    valid_forums = {
+        table.forums[i]
+        for i in range(len(table.forums))
+        if float(table.valid_members[i]) > 0 and float(table.counts[i].sum()) > 0
+    }
+    auto_center, center_margin = medoid_center(dist, table.forums, valid_forums)
     if center_forum and center_forum in table.forums:
         center = center_forum
         center_method = "manual"
     else:
-        valid_forums = {
-            table.forums[i]
-            for i in range(len(table.forums))
-            if float(table.valid_members[i]) > 0 and float(table.counts[i].sum()) > 0
-        }
-        center = geometric_center(embedding.coordinates, valid_forums) or (
-            cent[0].forum if cent else table.forums[0]
-        )
-        center_method = "centroid"
+        center = auto_center or (cent[0].forum if cent else table.forums[0])
+        center_method = "medoid"
 
+    center_idx = table.forums.index(center)
+    distance_to_center = {
+        forum: round(float(dist[i, center_idx]), 5)
+        for i, forum in enumerate(table.forums)
+    }
+
+    internal_matrix, cohesion_scores, cohesion_hub, internal_conn = build_internal_follow_matrix(
+        axis_table
+    )
+    if not cohesion_hub:
+        cohesion_hub = center
+    internal_relations = analyze_internal_relations(table.forums, internal_matrix, pairwise)
+
+    self_rates = _compute_self_qualification_rates(samples_by_forum, level_to_valid)
     axis_list = requested_axes
-    axis_coords = axis_projection(axis_table, axis_list) if axis_list else {}
+    axis_coords = (
+        axis_projection(axis_table, axis_list, self_rates=self_rates)
+        if axis_list
+        else {}
+    )
     center_axis = axis_coords.get(center, []) if axis_list else []
-    cent_rows, cent_threshold = centrifugality(table, metric=distance_metric, k=centrifugality_k)
+    axis_delta_from_center = (
+        {
+            forum: [
+                round(
+                    (vals[j] if j < len(vals) else 0.0)
+                    - (center_axis[j] if j < len(center_axis) else 0.0),
+                    5,
+                )
+                for j in range(len(axis_list))
+            ]
+            for forum, vals in axis_coords.items()
+        }
+        if axis_list
+        else {}
+    )
+    axis_polarity = compute_axis_polarity(axis_list, axis_coords) if axis_list else {}
+
+    cent_rows, cent_threshold = centrifugality(
+        table,
+        metric=distance_metric,
+        k=centrifugality_k,
+        internal_connectivity=internal_conn,
+    )
 
     distances: dict[str, list[list[float]]] = {
         distance_metric: np.round(dist, 4).tolist()
@@ -902,9 +1401,19 @@ def analyze_affinity(
         centrality=cent,
         center=center,
         center_method=center_method,
+        center_margin=center_margin,
+        cohesion_hub=cohesion_hub,
+        cohesion_scores=cohesion_scores,
+        distance_to_center=distance_to_center,
         axes=axis_list,
         axis_coordinates=axis_coords,
         center_axis=center_axis,
+        axis_delta_from_center=axis_delta_from_center,
+        axis_polarity=axis_polarity,
+        internal_follow_matrix=internal_matrix,
+        internal_relations=internal_relations,
         centrifugality=cent_rows,
         centrifugality_threshold=cent_threshold,
+        selected_dimensions=len(table.contexts),
+        excluded_stopwords=sorted(hit_stopwords),
     )

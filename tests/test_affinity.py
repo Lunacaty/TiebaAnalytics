@@ -173,5 +173,115 @@ class TestAffinity(unittest.TestCase):
         self.assertIn("Z", table_keep.contexts)
 
 
+    def test_auto_dimension_count_sublinear_bounds(self) -> None:
+        from tieba_analytics.analytics.affinity import auto_dimension_count
+
+        self.assertEqual(auto_dimension_count(3, 100), 25)
+        self.assertEqual(auto_dimension_count(10, 100), 40)
+        self.assertEqual(auto_dimension_count(30, 100), 53)
+        self.assertLessEqual(auto_dimension_count(100, 500), 60)
+        self.assertEqual(auto_dimension_count(3, 8), 8)
+
+    def test_balanced_dimension_filter_prevents_big_forum_dominance(self) -> None:
+        from tieba_analytics.analytics.affinity import filter_top_components
+
+        # Big has 200 members following B1..B5; Small has 5 members following S1.
+        # Under row-normalized per-forum quota, S1 must survive k=4.
+        data = {
+            "Big": [_sample(i, {"B1": 8, "B2": 8, "B3": 8, "B4": 8, "B5": 8}) for i in range(1, 201)],
+            "Small": [_sample(i + 1000, {"S1": 8, "B1": 8}) for i in range(1, 6)],
+        }
+        table = build_composition_table(data, level_to_valid=1, exclude_forums={"Big", "Small"})
+        filtered = filter_top_components(table, 4)
+        self.assertIn("S1", filtered.contexts)
+        self.assertEqual(len(filtered.contexts), 4)
+
+    def test_medoid_center_and_cohesion_hub_and_rivalry(self) -> None:
+        # C is parent hub; A and B share C and external context Steam, but never follow each other.
+        def _mk(forum_spec: dict[str, dict[str, int]]) -> dict[str, list[ForumMemberSample]]:
+            out: dict[str, list[ForumMemberSample]] = {}
+            uid = 0
+            for forum, counts in forum_spec.items():
+                arr: list[ForumMemberSample] = []
+                for target, cnt in counts.items():
+                    for _ in range(cnt):
+                        uid += 1
+                        arr.append(_sample(uid, {target: 10}))
+                out[forum] = arr
+            return out
+
+        spec = {
+            "C": {"A": 70, "B": 65, "Steam": 80, "X": 50},
+            "A": {"C": 120, "Steam": 60, "X": 40},
+            "B": {"C": 115, "Steam": 55, "Y": 45},
+        }
+        report = analyze_affinity(_mk(spec), level_to_valid=1, axes=["A", "B"])
+        self.assertEqual(report.center_method, "medoid")
+        self.assertEqual(report.cohesion_hub, "C")
+        self.assertGreater(report.cohesion_scores["C"], report.cohesion_scores["A"])
+        # Self-axis anchor prevents A/B from collapsing to (0, 0) while preserving off-diagonal 0.0.
+        self.assertAlmostEqual(report.axis_coordinates["A"][0], 1.0)
+        self.assertAlmostEqual(report.axis_coordinates["A"][1], 0.0)
+        self.assertAlmostEqual(report.axis_coordinates["B"][0], 0.0)
+        self.assertAlmostEqual(report.axis_coordinates["B"][1], 1.0)
+        self.assertAlmostEqual(report.axis_polarity["A"]["polarity"], 1.0)
+        self.assertAlmostEqual(report.axis_polarity["B"]["polarity"], -1.0)
+        self.assertEqual(report.axis_polarity["C"]["stance"], "balanced")
+        # Rivalry between A and B is detected without inflating main affinity.
+        rels = {(r.a, r.b): r for r in report.internal_relations}
+        ab_rel = rels.get(("A", "B")) or rels.get(("B", "A"))
+        self.assertIsNotNone(ab_rel)
+        self.assertEqual(ab_rel.relation, "rivalry")
+        self.assertGreater(ab_rel.rivalry_score, 0.35)
+        # B is strongly tied to C internally, so it is peripheral rather than an outsider.
+        cent_map = {r.forum: r for r in report.centrifugality}
+        self.assertEqual(cent_map["B"].status, "peripheral")
+        self.assertFalse(cent_map["B"].is_outlier)
+
+    def test_self_axis_uses_qualification_rate(self) -> None:
+        # 3 qualified (level >= 4) + 1 low-level passerby (level = 1) => 0.75 on self axis.
+        def _mk_s(uid: int, target_lvl: int, follows: dict[str, int]) -> ForumMemberSample:
+            s = _sample(uid, follows)
+            s.target_forum_level = target_lvl
+            return s
+
+        data = {
+            "A": [
+                _mk_s(1, 8, {"X": 8}),
+                _mk_s(2, 6, {"X": 8}),
+                _mk_s(3, 5, {"X": 8}),
+                _mk_s(4, 1, {"X": 8}),
+            ],
+            "B": [_mk_s(5, 8, {"X": 8}), _mk_s(6, 8, {"X": 8})],
+        }
+        report = analyze_affinity(data, level_to_valid=4, axes=["A", "B"])
+        self.assertAlmostEqual(report.axis_coordinates["A"][0], 0.75)
+        self.assertAlmostEqual(report.axis_coordinates["B"][1], 1.0)
+
+    def test_belongingness_and_small_sample_warning(self) -> None:
+        report = analyze_affinity(_dataset(), level_to_valid=1, centrifugality_k=1.5)
+        rows = {r.forum: r for r in report.centrifugality}
+        self.assertGreater(rows["A"].belongingness, rows["C"].belongingness)
+        self.assertEqual(rows["C"].status, "outsider")
+        self.assertTrue(rows["A"].low_sample_warning)  # 10 < 100
+        self.assertGreater(rows["A"].sampling_noise_floor, 0.0)
+
+    def test_cross_circle_stopwords_filtered_and_exempted(self) -> None:
+        data = {
+            "A": [_sample(i, {"X": 8, "孙笑川": 8, "搞笑": 8, "自定义噪声": 8}) for i in range(1, 6)],
+            "B": [_sample(i + 100, {"X": 8, "Y": 8, "孙笑川": 8, "搞笑": 8}) for i in range(1, 6)],
+        }
+        report = analyze_affinity(data, level_to_valid=1, extra_stopwords=["自定义噪声"])
+        self.assertEqual(report.excluded_stopwords, ["孙笑川", "搞笑", "自定义噪声"])
+
+        # Exempt when a stopword is explicitly requested as an axis.
+        report_ax = analyze_affinity(data, level_to_valid=1, axes=["搞笑"])
+        self.assertNotIn("搞笑", report_ax.excluded_stopwords)
+        self.assertAlmostEqual(report_ax.axis_coordinates["A"][0], 1.0)
+
+        # Disabled when exclude_stopwords=False.
+        report_off = analyze_affinity(data, level_to_valid=1, exclude_stopwords=False)
+        self.assertEqual(report_off.excluded_stopwords, [])
+
 if __name__ == "__main__":
     unittest.main()

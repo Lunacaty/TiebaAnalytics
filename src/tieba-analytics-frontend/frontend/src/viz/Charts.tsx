@@ -173,6 +173,46 @@ export const FamilyEmbeddingPlot: React.FC<{ report: FamilyReport } & PalettePro
   );
 };
 
+/** 4b. Family 2-Axis Stance & Commitment Scatter Plot */
+export const FamilyAxisPlot: React.FC<{ report: FamilyReport } & PaletteProps> = ({ report, palette }) => {
+  const ax0 = report.axes[0] ?? 'Axis 1';
+  const ax1 = report.axes[1] ?? 'Axis 2';
+  const entries = Object.entries(report.axis_coordinates);
+  const mapX = (v: number) => 64 + Math.max(0, Math.min(1, v)) * 436;
+  const mapY = (v: number) => 270 - Math.max(0, Math.min(1, v)) * 220;
+
+  return (
+    <svg viewBox="0 0 560 320" style={{ width: '100%', height: 'auto', display: 'block' }}>
+      <rect x="64" y="50" width="436" height="220" fill="none" stroke="var(--border-subtle)" />
+      <line x1="64" y1="270" x2="500" y2="50" stroke="var(--border-subtle)" strokeDasharray="4 4" />
+      {entries.map(([forum, coords], idx) => {
+        const x = coords[0] ?? 0;
+        const y = coords[1] ?? 0;
+        const px = mapX(x);
+        const py = mapY(y);
+        const isCenter = forum === report.center;
+        const pol = report.axis_polarity?.[forum];
+        return (
+          <g key={forum}>
+            <circle cx={px} cy={py} r={isCenter ? 12 : 8.5} fill={palette[idx % palette.length]} stroke="var(--surface-elevated)" strokeWidth="2.5">
+              <title>{`${forum} · ${ax0}: ${(x * 100).toFixed(1)}% · ${ax1}: ${(y * 100).toFixed(1)}%${pol ? ` · 极化: ${pol.polarity >= 0 ? '+' : ''}${pol.polarity.toFixed(2)}` : ''}`}</title>
+            </circle>
+            <text x={px} y={py - 13} textAnchor="middle" fontSize="11.5" fontWeight={isCenter ? '700' : '500'} fill="url(#svg-ink-grad)">
+              {isCenter ? `★ ${forum}` : forum}
+            </text>
+          </g>
+        );
+      })}
+      <text x="282" y="302" textAnchor="middle" fontSize="11" fill="url(#svg-ink-muted)">
+        X 轴：{ax0} 覆盖率（自身轴 = 等级达标率）
+      </text>
+      <text x="20" y="160" textAnchor="middle" fontSize="11" fill="url(#svg-ink-muted)" transform="rotate(-90 20 160)">
+        Y 轴：{ax1}
+      </text>
+    </svg>
+  );
+};
+
 /** 5. History Composition Multi-Series Timeline */
 export const HistoryTimelineChart: React.FC<{ report: HistoryReport } & PaletteProps> = ({ report, palette }) => {
   // timeline 行 = cohort，列 = contexts；第 i 条序列取第 i 列

@@ -125,6 +125,15 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
             value = 0 if value is None or value <= 0 else int(value)
         if name == "activity_window_hours":
             value = float(value)
+        # BUG-06: 锁键与采集层钳制口径一致（_lock_key 读的是原始入参）。
+        if name == "rn":
+            value = max(2, min(30, int(value)))
+        if name == "comment_limit":
+            value = max(1, min(50, int(value)))
+        if name == "max_reply_pages":
+            value = max(1, int(value))
+        if name == "activity_window_hours":
+            value = min(max(value, 1.0), 87600.0)
         if name in ("identifier",) and value is not None:
             value = str(value)
         if name == "periods" and isinstance(value, (list, tuple)):
@@ -745,6 +754,13 @@ class CollectionService:
         # 单飞锁键、run_key 与覆盖区间登记一致，等价调用共享断点与缓存。
         max_users_per_period = 0 if max_users_per_period is None or int(max_users_per_period) <= 0 else int(max_users_per_period)
         activity_window_hours = float(activity_window_hours)
+        # BUG-06: 与采集层（collect_forum_activity_history 的 rn/comment_limit/
+        # max_reply_pages 钳制和 temporal_activity_weight 的窗口上界）完全一致，
+        # 保证 run_key、单飞锁与 coverage 登记的都是实际生效参数。
+        rn = max(2, min(30, int(rn)))
+        comment_limit = max(1, min(50, int(comment_limit)))
+        max_reply_pages = max(1, int(max_reply_pages))
+        activity_window_hours = min(max(activity_window_hours, 1.0), 87600.0)
         periods = sorted(periods, key=lambda p: p.start_ts)
         start_ts = periods[0].start_ts
         end_ts = max(p.end_ts for p in periods)

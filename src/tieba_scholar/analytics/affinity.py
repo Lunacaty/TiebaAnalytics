@@ -26,14 +26,38 @@ from ..models import ForumMemberSample
 # --------------------------------------------------------------------------- #
 # Data preparation
 # --------------------------------------------------------------------------- #
+def _scaled_total(v: np.ndarray) -> float:
+    """BUG-05: 行和的分母——先按最大值缩放再求和，极大有限权重不再上溢。"""
+    arr = np.asarray(v, dtype=float)
+    if arr.size == 0:
+        return 0.0
+    scale = float(np.max(np.abs(arr)))
+    if scale <= 0.0:
+        return 0.0
+    return float((arr / scale).sum())
+
+
+def _normalized(v: np.ndarray) -> np.ndarray:
+    """归一化为比例分布：缩放域求和，真值（比例）不变、绝不上溢。"""
+    arr = np.asarray(v, dtype=float)
+    scale = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if scale <= 0.0:
+        return arr
+    scaled = arr / scale
+    total = float(scaled.sum())
+    if total <= 0.0:
+        return arr
+    return scaled / total
+
+
 def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
     """Jensen-Shannon divergence in bits for two (non-negative) vectors."""
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
-    ps, qs = float(p.sum()), float(q.sum())
+    ps, qs = _scaled_total(p), _scaled_total(q)
     if ps <= 0.0 or qs <= 0.0:
         return 1.0  # either distribution empty -> no similarity evidence
-    p, q = p / ps, q / qs
+    p, q = _normalized(p), _normalized(q)
     m = 0.5 * (p + q)
     jsd = 0.0
     for pi, qi, mi in zip(p, q, m):
@@ -65,10 +89,10 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
 def _hellinger(p: np.ndarray, q: np.ndarray) -> float:
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
-    ps, qs = float(p.sum()), float(q.sum())
+    ps, qs = _scaled_total(p), _scaled_total(q)
     if ps <= 0.0 or qs <= 0.0:
         return 1.0
-    p, q = p / ps, q / qs
+    p, q = _normalized(p), _normalized(q)
     return float(math.sqrt(max(0.0, min(1.0, 1.0 - float(np.sum(np.sqrt(p * q)))))))
 
 
@@ -82,9 +106,16 @@ class CompositionTable:
     valid_members: np.ndarray  # shape (n_forums,)
 
     def proportions(self) -> np.ndarray:
-        denom = self.counts.sum(axis=1, keepdims=True)
+        # BUG-05: 缩放域逐行归一化，极大有限权重的行和不再上溢为 inf。
+        counts = np.asarray(self.counts, dtype=float)
+        if counts.size == 0 or counts.shape[1] == 0:
+            return counts  # 无关联上下文：保持空表形状，原样返回
+        scale = np.max(np.abs(counts), axis=1, keepdims=True)
+        scale = np.where(scale > 0, scale, 1.0)
+        scaled = counts / scale
+        denom = scaled.sum(axis=1, keepdims=True)
         denom = np.where(denom <= 0, 1.0, denom)
-        return self.counts / denom
+        return scaled / denom
 
     def tfidf(self) -> np.ndarray:
         n = self.counts.shape[0]
@@ -638,8 +669,14 @@ def _clr_rows(values: np.ndarray, delta: float = 1e-5) -> np.ndarray:
     arr = np.asarray(values, dtype=float)
     if arr.ndim == 1:
         arr = arr[None, :]
-    sums = arr.sum(axis=1, keepdims=True)
-    safe = np.divide(arr, sums, out=np.zeros_like(arr), where=sums > 0)
+    # BUG-05: 行和在缩放域计算，比例（safe/sums）真值不变且绝不上溢。
+    if arr.size == 0 or arr.shape[-1] == 0:
+        return arr
+    scale = np.max(np.abs(arr), axis=1, keepdims=True)
+    scale = np.where(scale > 0, scale, 1.0)
+    scaled = arr / scale
+    sums = scaled.sum(axis=1, keepdims=True)
+    safe = np.divide(scaled, sums, out=np.zeros_like(arr), where=sums > 0)
     # multiplicative replacement of structural zeros on the proportion scale,
     # so CLR is invariant to sample size / weight scale.
     safe = np.where(safe <= 0, delta, safe)

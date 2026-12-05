@@ -133,5 +133,31 @@ class TestBug08DiscoverCandidates(unittest.TestCase):
         self.assertEqual(discover_related_candidates(samples, "A", 4), ["B"])
 
 
+class TestBug05AffinityOverflow(unittest.TestCase):
+    """BUG-05: 极大有限权重的求和上溢不得让指标静默失真。"""
+
+    def test_jsd_hellinger_proportions_stay_exact(self) -> None:
+        import numpy as np
+        from tieba_scholar.analytics.affinity import _hellinger, _jsd
+        from tieba_scholar.analytics.affinity import CompositionTable, _clr_rows
+
+        p = np.array([1e308, 1e308, 0.0])
+        q = np.array([1e308, 0.0, 1e308])
+        self.assertAlmostEqual(_jsd(p, q), 0.5, places=6)  # 真值 0.5 bits
+        self.assertAlmostEqual(_hellinger(p, q), math.sqrt(0.5), places=6)
+
+        table = CompositionTable(
+            forums=["F1"], contexts=["X", "Y", "Z"],
+            counts=np.array([[1e308, 1e308, 0.0]]),
+            valid_members=np.array([10]),
+        )
+        props = table.proportions()[0]
+        self.assertAlmostEqual(float(props[0]), 0.5, places=9)  # 不再全归零
+        self.assertAlmostEqual(float(props[1]), 0.5, places=9)
+
+        clr = _clr_rows(np.array([[1e308, 1e308, 0.0]]))
+        self.assertTrue(all(math.isfinite(float(v)) for v in clr.ravel()))
+
+
 if __name__ == "__main__":
     unittest.main()

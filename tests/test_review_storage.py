@@ -286,5 +286,92 @@ class TestBug02DrilldownTargets(unittest.TestCase):
             tmp.cleanup()
 
 
+class TestBug01AbsorbEventIdentity(unittest.TestCase):
+    """BUG-01: 吸收迁移 activity_events 必须逐字段合并并回填 portrait。"""
+
+    def test_absorb_merges_events_and_backfills_portrait(self) -> None:
+        tmp, db = _tmp_db("review_storage_absorb_ev.db")
+        try:
+            # 弱键用户 + 两条事件；强键在同一 (forum, ts, kind) 已有一条
+            # 缺身份字段的记录（冲突行）与一条不同 ts 的记录（非冲突）。
+            db.upsert_user(UserProfile(user_id=100, user_name="alice"))
+            db.add_activity_events("A", [
+                {"user_key": "uid:100", "user_id": 100, "portrait": "",
+                 "user_name": "alice", "ts": 1700000000, "kind": "thread"},
+                {"user_key": "uid:100", "user_id": 100, "portrait": "",
+                 "user_name": "alice", "ts": 1700000100, "kind": "thread"},
+            ])
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=0, user_name=""))
+            db.add_activity_events("A", [{
+                "user_key": "tb.1.aaa", "user_id": 0, "portrait": "tb.1.aaa",
+                "user_name": "", "ts": 1700000000, "kind": "thread"},
+            ])
+
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=100, user_name="alice"))
+
+            events = db.get_activity_events("A", 0, 9999999999)
+            by_ts = {int(e["ts"]): e for e in events}
+            self.assertEqual(len(events), 2)
+            conflict = by_ts[1700000000]
+            # 冲突行：UPDATE OR IGNORE + DELETE 不再丢 user_id/user_name
+            self.assertEqual(conflict["user_key"], "tb.1.aaa")
+            self.assertEqual(int(conflict["user_id"]), 100)
+            self.assertEqual(conflict["user_name"], "alice")
+            non_conflict = by_ts[1700000100]
+            # 非冲突行：portrait 回填，续采不再降级回 uid:100
+            self.assertEqual(non_conflict["user_key"], "tb.1.aaa")
+            self.assertEqual(non_conflict["portrait"], "tb.1.aaa")
+            col = ForumActivityHistoryCollector(SimpleNamespace(max_concurrency=2))
+            canonical, _ = col._merge_identity({
+                "portrait": non_conflict["portrait"],
+                "user_id": int(non_conflict["user_id"]),
+                "user_name": non_conflict["user_name"],
+            })
+            self.assertEqual(canonical, "tb.1.aaa")
+        finally:
+            tmp.cleanup()
+
+
+class TestBug02PartialSamplePayload(unittest.TestCase):
+    """BUG-02: 吸收迁移断点样本时 profile_json/follows_json 必须同步改写。"""
+
+    def test_partial_sample_payload_follows_column_key(self) -> None:
+        tmp, db = _tmp_db("review_storage_ps.db")
+        try:
+            weak = UserProfile(user_id=100, user_name="alice")
+            # 弱键先落 users 表（此前采集已存档），断点样本随后写入
+            db.upsert_user(weak)
+            db.add_partial_samples("run-1", [ForumMemberSample(
+                profile=weak, target_forum_level=6,
+                followed_forums=[FollowForumRecord(user_key=weak.canonical_key, fname="Y", level=8)],
+            )])
+            db.upsert_user(UserProfile(portrait="tb.1.aaa", user_id=100, user_name="alice"))
+
+            samples = db.load_partial_samples("run-1")
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0].profile.canonical_key, "tb.1.aaa")
+            self.assertEqual(samples[0].profile.portrait, "tb.1.aaa")
+            self.assertEqual(samples[0].followed_forums[0].user_key, "tb.1.aaa")
+        finally:
+            tmp.cleanup()
+
+
+class TestBug07DrilldownDuplicateLevels(unittest.TestCase):
+    def test_duplicate_records_take_highest_level(self) -> None:
+        parent_meta = ForumSnapshotMeta(snapshot_id="p", forum_name="A", level_to_valid=4)
+        profile = UserProfile(portrait="tb.1.u1", user_name="u1")
+        sample = ForumMemberSample(
+            profile=profile, target_forum_level=1,
+            followed_forums=[
+                FollowForumRecord(user_key=profile.canonical_key, fname="B", level=1),
+                FollowForumRecord(user_key=profile.canonical_key, fname="B", level=10, exp=1000),
+            ],
+        )
+        meta, matched = ForumCollector.build_drilldown_snapshot(
+            parent_meta, [sample], "B", level_to_valid=4)
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].target_forum_level, 10)  # 不再取首条 Lv.1
+
+
 if __name__ == "__main__":
     unittest.main()

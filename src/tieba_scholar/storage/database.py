@@ -919,6 +919,65 @@ class ScholarDatabase:
                 """,
                 (key, old),
             )
+            # BUG-01: activity_events 的迁移必须逐字段合并（同 remap_activity_user_keys）：
+            # UPDATE OR IGNORE 遇主键冲突会跳过，随后的 DELETE 把旧行的 user_id/
+            # user_name 一起删掉；非冲突行 user_key 改强键后 portrait 仍是空串，
+            # 续采恢复 prior_events 时会被重新降级回弱键、同一用户分裂成两个实体。
+            # 身份取合并后的 users 行（当前已知最强身份）。
+            identity = conn.execute(
+                "SELECT portrait, user_id, user_name FROM users WHERE user_key = ?", (key,)
+            ).fetchone()
+            strong_portrait = str(identity["portrait"] or "") if identity is not None else ""
+            strong_uid = int(identity["user_id"] or 0) if identity is not None else 0
+            strong_name = str(identity["user_name"] or "") if identity is not None else ""
+            ev_rows = conn.execute(
+                "SELECT forum_name, user_id, portrait, user_name, ts, kind FROM activity_events WHERE user_key = ?",
+                (old,),
+            ).fetchall()
+            for ev in ev_rows:
+                conn.execute(
+                    """
+                    INSERT INTO activity_events
+                        (forum_name, user_key, user_id, portrait, user_name, ts, kind)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(forum_name, user_key, ts, kind) DO UPDATE SET
+                        user_id = CASE WHEN excluded.user_id > 0 THEN excluded.user_id ELSE activity_events.user_id END,
+                        portrait = CASE WHEN excluded.portrait != '' THEN excluded.portrait ELSE activity_events.portrait END,
+                        user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE activity_events.user_name END
+                    """,
+                    (
+                        ev["forum_name"], key,
+                        strong_uid or int(ev["user_id"] or 0),
+                        strong_portrait or str(ev["portrait"] or ""),
+                        strong_name or str(ev["user_name"] or ""),
+                        int(ev["ts"]), str(ev["kind"]),
+                    ),
+                )
+            # BUG-02: 断点样本迁移时同步重写 profile_json / follows_json 里的身份，
+            # 否则 user_key 列已是强键而载荷仍是弱键，续采写库与主键脱节。
+            ps_rows = conn.execute(
+                "SELECT rowid, profile_json, follows_json FROM collection_partial_samples WHERE user_key = ?",
+                (old,),
+            ).fetchall()
+            for ps in ps_rows:
+                try:
+                    pobj = json.loads(ps["profile_json"])
+                    fobj = json.loads(ps["follows_json"])
+                except ValueError:
+                    continue
+                if isinstance(pobj, dict):
+                    pobj["user_key"] = key
+                    pobj["portrait"] = strong_portrait
+                    pobj["user_id"] = strong_uid
+                    pobj["user_name"] = strong_name
+                if isinstance(fobj, list):
+                    for fitem in fobj:
+                        if isinstance(fitem, dict):
+                            fitem["user_key"] = key
+                conn.execute(
+                    "UPDATE OR IGNORE collection_partial_samples SET user_key = ?, profile_json = ?, follows_json = ? WHERE rowid = ?",
+                    (key, json.dumps(pobj, ensure_ascii=False), json.dumps(fobj, ensure_ascii=False), ps["rowid"]),
+                )
             for table in self._USER_KEY_TABLES:
                 conn.execute(
                     f"UPDATE OR IGNORE {table} SET user_key = ? WHERE user_key = ?", (key, old)

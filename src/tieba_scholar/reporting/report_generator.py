@@ -374,11 +374,9 @@ def _md_cell(value: Any) -> str:
     return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
-def _write_report(out: Path, text: str, base_dir: str | Path | None = None) -> Path:
-    if base_dir is not None:
-        root = Path(base_dir).resolve()
-        if not out.resolve().is_relative_to(root):
-            raise ValueError(f"报告路径越界: {out}")
+def atomic_write_text(out: Path, text: str) -> Path:
+    """BUG-08: mkstemp + os.replace 原子写盘，进程中断不留半截文件。"""
+    out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=out.parent, prefix=".report_", suffix=out.suffix)
     os.close(fd)
@@ -388,6 +386,15 @@ def _write_report(out: Path, text: str, base_dir: str | Path | None = None) -> P
     finally:
         Path(tmp_name).unlink(missing_ok=True)
     return out
+
+
+def _write_report(out: Path, text: str, base_dir: str | Path | None = None) -> Path:
+    if base_dir is not None:
+        root = Path(base_dir).resolve()
+        if not out.resolve().is_relative_to(root):
+            raise ValueError(f"报告路径越界: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return atomic_write_text(out, text)
 
 
 def generate_forum_html_report(

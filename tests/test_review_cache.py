@@ -87,6 +87,22 @@ class TestBug09ActivityParamNormalization(unittest.TestCase):
                       {"activity_window_hours": 8.0})
         self.assertEqual(a, b)
 
+    def test_clamped_params_share_lock(self) -> None:
+        # BUG-06: 超界参数与钳制后的等价调用共享同一把单飞锁。
+        args = ("X", [ActivityPeriod("p", 1, 2)])
+        a = _lock_key(CollectionService.activity_history, args, {"comment_limit": 100})
+        b = _lock_key(CollectionService.activity_history, args, {"comment_limit": 50})
+        self.assertEqual(a, b)
+        a = _lock_key(CollectionService.activity_history, args, {"activity_window_hours": 100000.0})
+        b = _lock_key(CollectionService.activity_history, args, {"activity_window_hours": 87600.0})
+        self.assertEqual(a, b)
+        a = _lock_key(CollectionService.activity_history, args, {"rn": 50})
+        b = _lock_key(CollectionService.activity_history, args, {"rn": 30})
+        self.assertEqual(a, b)
+        a = _lock_key(CollectionService.activity_history, args, {"max_reply_pages": 0})
+        b = _lock_key(CollectionService.activity_history, args, {"max_reply_pages": 1})
+        self.assertEqual(a, b)
+
 
 class TestBug102RekeySublists(unittest.TestCase):
     def test_all_sublists_point_at_resolved_key(self) -> None:

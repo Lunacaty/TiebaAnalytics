@@ -20,6 +20,7 @@ from tieba_scholar.collector.activity_history import (
 )
 from tieba_scholar.collector.forum_collector import ForumCollector
 from tieba_scholar.config import TiebaConfig
+from tieba_scholar.models import FollowForumRecord, ForumMemberSample
 
 
 def _run(coro):
@@ -195,6 +196,84 @@ class TestBug05ResumeKeepsFetchedFlag(unittest.TestCase):
         ))
         self.assertTrue(ds.profile.follow_forums_fetched)
         self.assertTrue(ds.profile.follow_forums_hidden)
+
+
+class TestBug03TailBatchAbortRatio(unittest.TestCase):
+    """BUG-03: 断点续采尾批的熔断分母必须是含已有样本的全量口径。"""
+
+    def test_one_failure_in_tail_batch_does_not_abort(self) -> None:
+        cfg = TiebaConfig(max_retries=0, rate_limit_per_sec=10000.0, request_timeout=5.0)
+
+        class _Client:
+            def __init__(self) -> None:
+                self.members = [
+                    SimpleNamespace(portrait=f"tb.1.m{i}", user_name=f"m{i}",
+                                    nick_name=f"m{i}", level=8)
+                    for i in range(1, 101)
+                ]
+
+            async def get_member_users(self, fname, pn=1):
+                return SimpleNamespace(objs=list(self.members), err=None, has_more=False)
+
+            async def get_follow_forums(self, id_arg, pn=1, rn=50, allow_soft_errors=False):
+                if id_arg == "tb.1.m97":
+                    raise ConnectionError("transient boom")
+                return SimpleNamespace(
+                    objs=[SimpleNamespace(fname="X", fid=1, level=8, exp=800)],
+                    err=None, has_more=False,
+                )
+
+        class _Gw:
+            def __init__(self, client) -> None:
+                self.client = client
+                self.config = SimpleNamespace(max_concurrency=8)
+
+            async def call(self, fn, *a, **k):
+                return await fn(*a, **k)
+
+        client = _Client()
+        existing = [
+            ForumMemberSample(
+                profile=UserProfile(portrait=f"tb.1.m{i}", user_name=f"m{i}"),
+                target_forum_level=8,
+                followed_forums=[FollowForumRecord(user_key=f"tb.1.m{i}", fname="X", level=8)],
+            )
+            for i in range(1, 96)
+        ]
+        collector = ForumCollector(_Gw(client))
+        meta, samples = _run(collector.collect_forum_composition(
+            "X", strategy="member_list", pages=1, level_to_out=1,
+            level_to_valid=1, max_members=None,
+            existing_samples=existing, enrich_profile=False,
+        ))
+        # 总失败率 1/100 = 1% < 5%：不再被尾批 1/5=20% 误熔断；
+        # 失败成员本就不产生样本（99 = 100 - 1），留给续采重试。
+        self.assertEqual(len(samples), 99)
+
+
+class TestBug04PcSoftErrorAfterTransient(unittest.TestCase):
+    def test_transient_app_error_then_pc_privacy_returns_hidden(self) -> None:
+        cfg = TiebaConfig(max_retries=0, rate_limit_per_sec=10000.0, request_timeout=5.0)
+
+        class _Client:
+            async def get_follow_forums(self, id_arg, pn=1, rn=50, allow_soft_errors=False):
+                raise ConnectionError("transient boom")
+
+            async def get_follow_forums_pc(self, id_arg, pn=1, allow_soft_errors=False):
+                return SimpleNamespace(err="用户隐藏了关注列表 (privacy)")
+
+        class _Gw:
+            def __init__(self) -> None:
+                self.client = _Client()
+
+            async def call(self, fn, *a, **k):
+                return await fn(*a, **k)
+
+        records, hidden = _run(
+            UserCollector(_Gw()).fetch_follow_forums("tb.1.u1", "tb.1.u1")
+        )
+        self.assertEqual(records, [])
+        self.assertTrue(hidden)  # 而非抛 RuntimeError
 
 
 if __name__ == "__main__":

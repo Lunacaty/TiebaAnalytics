@@ -79,6 +79,18 @@ class TestBug06UserKeyPathRoute(unittest.TestCase):
             self.assertIn("un:x/y", res.json()["detail"])
 
 
+class TestBug08GlobalBusyHandler(unittest.TestCase):
+    def test_locked_delete_user_returns_503(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = api_app.create_app(_cfg(Path(tmp)), client_factory=MockAioTiebaClient)
+            with TestClient(app) as client:
+                with mock.patch.object(ScholarDatabase, "delete_user",
+                                       side_effect=sqlite3.OperationalError("database is locked")):
+                    res = client.delete("/api/v1/maintenance/users/tb.1.x")
+            self.assertEqual(res.status_code, 503)  # 不再裸 500
+            self.assertEqual(res.json()["detail"], "数据库忙，请稍后重试")
+
+
 class TestBug09Cli(unittest.TestCase):
     def test_vacuum_locked_is_click_exception(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

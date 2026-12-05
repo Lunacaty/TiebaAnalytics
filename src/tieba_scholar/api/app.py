@@ -145,7 +145,7 @@ class ActivityHistoryRequest(BaseModel):
     with_comments: bool = True
     comment_limit: int = Field(10, ge=1, le=50)
     max_reply_pages: int = Field(3, ge=1, le=20)
-    activity_window_hours: float = Field(8.0, ge=1.0, description="同人多条发言的对数加权时间窗")
+    activity_window_hours: float = Field(8.0, ge=1.0, le=87600.0, description="同人多条发言的对数加权时间窗")
     sample_per_period: int = Field(
         7000, ge=0, le=MAX_SQLITE_INT, description="每段最多分析的用户数，0=不限"
     )
@@ -501,6 +501,13 @@ def create_app(
         ),
         openapi_tags=TAGS,
     )
+
+    # BUG-08: 全局兜底——锁库超时等 OperationalError 统一 503，不再裸 500。
+    # rebuild_fts / vacuum 等已局部捕获的端点不受影响。
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _sqlite_busy_handler(request, exc: sqlite3.OperationalError):  # type: ignore[no-untyped-def]
+        logger.warning("sqlite busy on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse(status_code=503, content={"detail": "数据库忙，请稍后重试"})
 
     if cfg.api_token:
         _PUBLIC_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"}

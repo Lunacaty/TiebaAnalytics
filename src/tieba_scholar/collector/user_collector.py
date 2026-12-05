@@ -209,6 +209,10 @@ class UserCollector:
                         # Page 1 with no rows yet: the same privacy semantics as the
                         # app endpoint, instead of claiming "public, 0 follows".
                         privacy_hidden = True
+                        # BUG-04: 与空列表分支一致——隐私软错误同样算「回退正常完结」，
+                        # 否则 App 端瞬态失败 + PC 隐私软错误会在函数尾部被误判为
+                        # 网络异常抛 RuntimeError。
+                        pc_completed = True
                         break
                     objs = (res_pc.objs if hasattr(res_pc, "objs") else list(res_pc))
                     if not objs:

@@ -30,6 +30,7 @@ from .collector.activity_history import build_periods, parse_date_to_ts
 from .collector.cache import CollectionService
 from .config import AppConfig
 from .reporting.report_generator import (
+    atomic_write_text,
     generate_forum_html_report,
     generate_forum_markdown_report,
     generate_user_html_report,
@@ -369,10 +370,8 @@ def export(cfg: AppConfig, snapshot_id: str, out_dir: str | None) -> None:
         target_dir.mkdir(parents=True, exist_ok=True)
         csv_path = db.export_snapshot_csv(snapshot_id, target_dir / f"{safe_sid}_edges.csv")
         json_path = target_dir / f"{safe_sid}_stats.json"
-        json_path.write_text(
-            json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
-            encoding="utf-8",
-        )
+        # BUG-08: 原子写盘，进程中断不留半截 JSON。
+        atomic_write_text(json_path, json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
         gexf_path = export_cooccurrence_gexf(report, target_dir / f"{safe_sid}_network.gexf")
     except OSError as exc:
         raise click.ClickException(f"导出失败: {exc}") from exc
@@ -589,7 +588,7 @@ def family(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"family_{_safe_name(center_forum, 'family')}.json"
-        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        atomic_write_text(json_path, json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
         console.print(f"[green]结果已保存:[/green] {escape(str(json_path))}")
 
     _run_async(_run)
@@ -677,7 +676,7 @@ def history(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"history_{_safe_name(forum_name, 'forum')}.json"
-        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        atomic_write_text(json_path, json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
         console.print(f"[green]结果已保存:[/green] {escape(str(json_path))}")
 
     _run_async(_run)
@@ -694,7 +693,7 @@ def history(
 @click.option("--comment-limit", default=10, type=click.IntRange(1, 50), show_default=True, help="每层最多抓取楼中楼条数")
 @click.option("--reply-pages", "max_reply_pages", default=3, type=click.IntRange(1, 20), show_default=True, help="每帖最多扫描回复页数")
 @click.option("--follow-forum-pages", default=5, type=click.IntRange(1, 20), show_default=True, help="用户关注吧最多抓取页数")
-@click.option("--activity-window-hours", default=8.0, type=click.FloatRange(min=1.0), show_default=True, help="同人多条发言的对数加权时间窗（小时，>=1）")
+@click.option("--activity-window-hours", default=8.0, type=click.FloatRange(1.0, 87600.0), show_default=True, help="同人多条发言的对数加权时间窗（小时，1~87600，即至多 10 年）")
 @click.option("--sample", "max_users_per_period", default=7000, type=click.IntRange(0, MAX_SQLITE_INT), show_default=True, help="每段最多分析的用户数（0=不限；超出上限均匀抽样）")
 @click.option("--level-valid", default=1, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（已归档的历史时间段无需刷新）")
@@ -798,7 +797,7 @@ def activity(
         target_dir = Path(out_dir) if out_dir else cfg.output_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         json_path = target_dir / f"activity_history_{_safe_name(forum_name, 'forum')}.json"
-        json_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        atomic_write_text(json_path, json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
         console.print(f"[green]结果已保存:[/green] {escape(str(json_path))}")
 
     _run_async(_run)

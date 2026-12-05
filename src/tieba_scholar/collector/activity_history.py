@@ -709,9 +709,15 @@ class ForumActivityHistoryCollector:
             # Same deterministic merge as the live scan: restoring row by row
             # without folding prior roots split one user into un:/uid:/portrait
             # entities and re-fetched the same profile several times.
+            event_portrait = str(event.get("portrait") or "").strip()
+            event_key = str(event.get("user_key") or "").strip()
+            if not event_portrait and event_key and not event_key.startswith(("uid:", "un:")):
+                # BUG-01: 旧版本迁移遗留的强键行 portrait 为空——以键本身作为
+                # portrait 参与合并，避免按 user_id 降级回弱键、同一用户分裂。
+                event_portrait = event_key
             canonical, _ = self._merge_identity(
                 {
-                    "portrait": str(event.get("portrait") or "").strip(),
+                    "portrait": event_portrait,
                     "user_id": int(event.get("user_id", 0) or 0),
                     "user_name": str(event.get("user_name") or ""),
                 }

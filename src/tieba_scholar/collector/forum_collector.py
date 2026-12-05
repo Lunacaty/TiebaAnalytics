@@ -204,7 +204,7 @@ class ForumCollector:
                     qualified = rng.sample(qualified, remaining)
         total = len(qualified)
 
-        async def _process_member(prof: UserProfile, target_level: int) -> ForumMemberSample:
+        async def _process_member(prof: UserProfile, target_level: int) -> ForumMemberSample | None:
             id_arg: str | int = prof.portrait or prof.user_id or prof.user_name
             if enrich_profile and (not prof.age and not prof.ip_location and prof.gender == "unknown"):
                 try:
@@ -278,9 +278,15 @@ class ForumCollector:
         # ceiling allowed up to 50% of members to vanish silently and then cached
         # the result for days with no trace; anything above 5% aborts so the
         # checkpoint survives, and a smaller loss is recorded on the snapshot.
-        if total > 0 and (len(samples) == 0 or failures / total > FAILURE_ABORT_RATIO):
+        # BUG-03: 分母必须是含断点已有样本的全量口径——续采尾批 total 很小时，
+        # 1 例瞬态失败就会超过 5% 阈值，把整体成功率 99% 的任务误熔断。
+        grand_total = len(existing) + total
+        if grand_total > 0 and (
+            len(existing) + len(samples) == 0
+            or failures / grand_total > FAILURE_ABORT_RATIO
+        ):
             raise RuntimeError(
-                f"成员资料抓取失败过多（{failures}/{total}），已中止并保留断点"
+                f"成员资料抓取失败过多（{failures}/{grand_total}），已中止并保留断点"
             )
         all_samples_map: dict[str, ForumMemberSample] = {}
         for sample in existing + samples:
@@ -327,9 +333,15 @@ class ForumCollector:
         for s in parent_samples:
             if s.privacy_hidden:
                 continue
-            sub_match = next(
-                (f for f in s.followed_forums if f.fname == sub_forum_name and f.level >= level_to_valid),
-                None,
+            # BUG-07: 重复关注记录按 (level, effective_exp) 取最高，与
+            # analyze_forum_snapshot 的去重口径一致，低等级在前不再引入偏差。
+            sub_matches = [
+                f for f in s.followed_forums
+                if f.fname == sub_forum_name and f.level >= level_to_valid
+            ]
+            sub_match = (
+                max(sub_matches, key=lambda f: (f.level, f.effective_exp()))
+                if sub_matches else None
             )
             if sub_match is not None:
                 matched_samples.append(

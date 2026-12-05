@@ -28,6 +28,13 @@ import {
 
 type NavKey = 'overview' | 'forum' | 'compare' | 'family' | 'history' | 'user' | 'archive' | 'maintenance';
 
+/** 无数据时的占位提示，避免整个内容区空白让人以为界面坏了。 */
+const EmptyState: React.FC<{ text: string }> = ({ text }) => (
+  <div className="card" style={{ padding: 24, textAlign: 'center' }}>
+    <p className="t-grad-muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.8 }}>{text}</p>
+  </div>
+);
+
 const NAV_ITEMS: Array<{ key: NavKey; label: string; desc: string }> = [
   { key: 'overview', label: '归档总览', desc: '全局状态与近期快照' },
   { key: 'user', label: '用户画像', desc: '查用户成分、发帖与作息' },
@@ -120,38 +127,25 @@ export const App: React.FC = () => {
     }
   };
 
+  // 启动时只读已有的归档数据，绝不触发真实采集——那会在打开界面时
+  // 就对贴吧发请求。每个请求独立容错，单个失败不影响其它面板。
   useEffect(() => {
     void runTask(async () => {
-      const [st, snaps, fRes, cmp, fam, hist, uRes, rList, cList] = await Promise.all([
-        client.archiveStats(),
-        client.listSnapshots(30, 0),
-        client.collectForum({
-          forum_name: '显卡', strategy: 'active_threads', pages: 10, level_to_out: 4, level_to_valid: 4,
-          max_members: 7000, with_ai: true, refresh: false, restart: false, max_age_hours: 168,
-        }),
-        client.compareSnapshots('snap_gpu_20261201', 'snap_tlda_20261202'),
-        client.collectFamily({
-          center_forum: '显卡', forums: ['图拉丁', '装机', '笔记本', '游戏本', '机械键盘'],
-          discover: 0, match: '', pages: 3, sample_per_forum: 7000, level_valid: 4,
-          distance_metric: 'hellinger', weight: 'tfidf', embedding_method: 'ca', cluster_threshold: 0.25,
-          manual_center: '', axes: ['图拉丁', '装机', '笔记本', '游戏本'], dims: 0, min_share: 0.02,
-          min_count: 0, centrifugality_k: 3.0, refresh: false, restart: false, max_age_hours: 168,
-        }),
-        client.collectActivityHistory({
-          forum_name: '显卡', start: '2023-01-01', end: '2024-06-30', segments: 6, max_pages: 200,
-          max_threads: 400, with_comments: true, comment_limit: 10, max_reply_pages: 3, activity_window_hours: 8,
-          sample_per_period: 7000, follow_forum_pages: 5, level_valid: 1, refresh: false, restart: false, max_age_hours: 168,
-        }),
-        client.collectUser({
-          identifier: 'tb.1.7a9c2e1b.demoUser', thread_pages: 5, post_pages: 5, follow_forum_pages: 10,
-          with_ai: true, refresh: false, restart: false, max_age_hours: 168,
-        }),
-        client.listRuns(),
-        client.listCache(),
+      const settle = async <T,>(p: Promise<T>): Promise<T | null> => {
+        try { return await p; } catch { return null; }
+      };
+      const [st, snaps, rList, cList, forums] = await Promise.all([
+        settle(client.archiveStats()),
+        settle(client.listSnapshots(30, 0)),
+        settle(client.listRuns()),
+        settle(client.listCache()),
+        settle(client.archiveForums('')),
       ]);
-      setStats(st); setSnapshots(snaps); setForumData(fRes); setCompareData(cmp); setFamilyData(fam);
-      setHistoryData(hist.report); setUserData(uRes); setRuns(rList.items); setCacheItems(cList.items);
-      setArchiveRows((await client.archiveForums('')).items);
+      if (st) setStats(st);
+      if (snaps) setSnapshots(snaps);
+      if (rList) setRuns(rList.items);
+      if (cList) setCacheItems(cList.items);
+      if (forums) setArchiveRows(forums.items);
     });
   }, [client]);
 
@@ -215,16 +209,17 @@ export const App: React.FC = () => {
             </div>
           </header>
 
-          {nav === 'overview' && stats && (
+          {nav === 'overview' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              <div className="grid-4">
+              {!stats && <EmptyState text="还没有归档数据。先到「单吧成分」发起一次采集，或到「归档检索」查看现有数据。" />}
+              {stats && <div className="grid-4">
                 {[['已归档用户', stats.users.toLocaleString()], ['成分快照数', stats.forum_snapshots.toLocaleString()], ['覆盖贴吧数', stats.distinct_forums.toLocaleString()], ['活动事件数', stats.activity_events.toLocaleString()]].map(([label, value]) => (
                   <div className="card" key={label}>
                     <p className="t-grad-muted" style={{ margin: 0, fontSize: 12 }}>{label}</p>
                     <h3 className="kpi-value" style={{ margin: '8px 0 0', fontSize: 28, fontFamily: 'var(--font-display)' }}>{value}</h3>
                   </div>
                 ))}
-              </div>
+              </div>}
               <div className="grid-2">
                 <div className="card">
                   <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>近期成分快照</h3>
@@ -257,7 +252,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {nav === 'forum' && forumData && (
+          {nav === 'forum' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
               <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <div style={{ flex: '1 1 140px' }}><label style={{ fontSize: 12 }}>目标吧名</label><input className="input-field" value={forumName} onChange={(e) => setForumName(e.target.value)} /></div>
@@ -280,6 +275,8 @@ export const App: React.FC = () => {
                   <button className="btn" onClick={() => void handleExport('gexf')}><span>GEXF</span></button>
                 </div>
               </div>
+              {!forumData && <EmptyState text="还没有成分数据。填写上方参数后点「开始采集分析」；从「归档总览」的快照列表也能点开已有分析。" />}
+              {forumData && <>
               <div className="grid-4">
                 {[['有效样本', forumData.report.summary.valid_user_count], ['Shannon 熵 (bits)', forumData.report.summary.shannon_entropy_bits.toFixed(2)], ['Pielou 均匀度', forumData.report.summary.pielou_evenness.toFixed(3)], ['HHI 集中度', forumData.report.summary.hhi_concentration.toFixed(4)]].map(([k, v]) => (
                   <div className="card" key={String(k)}><p className="t-grad-muted" style={{ margin: 0, fontSize: 12 }}>{k}</p><h3 className="kpi-value" style={{ margin: '6px 0 0', fontSize: 24 }}>{v}</h3></div>
@@ -302,11 +299,14 @@ export const App: React.FC = () => {
                 </div>
                 <div className="card"><h3 style={{ margin: '0 0 10px', fontSize: 16 }}>AI 社区综述</h3><p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.7 }}>{String(forumData.ai_analysis?.executive_summary ?? '暂无综述')}</p></div>
               </div>
+              </>}
             </div>
           )}
 
-          {nav === 'compare' && compareData && (
+          {nav === 'compare' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              {!compareData && <EmptyState text="还没有对比结果。填两个快照 ID 后点「执行对比检验」；快照列表见「归档总览」。" />}
+              {compareData && <>
               <div className="card" style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
                 <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>快照 A</label><input className="input-field" value={cmpA} onChange={(e) => setCmpA(e.target.value)} /></div>
                 <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>快照 B</label><input className="input-field" value={cmpB} onChange={(e) => setCmpB(e.target.value)} /></div>
@@ -316,11 +316,14 @@ export const App: React.FC = () => {
                 <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>{compareData.forum_a} vs {compareData.forum_b} · 余弦 {compareData.cosine_similarity} · JSD {compareData.jensen_shannon_divergence}</h3>
                 <CompareButterflyChart items={compareData.items} palette={activeTheme.chartPalette} />
               </div>
+              </>}
             </div>
           )}
 
-          {nav === 'family' && familyData && (
+          {nav === 'family' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              {!familyData && <EmptyState text="还没有家族分析结果。填写圈子成员后点「分析家族图谱」。" />}
+              {familyData && <>
               <div className="card" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
                 <div><label style={{ fontSize: 12 }}>中心吧</label><input className="input-field" value={famCenter} onChange={(e) => setFamCenter(e.target.value)} /></div>
                 <div><label style={{ fontSize: 12 }}>成员吧（逗号分隔）</label><input className="input-field" value={famForums} onChange={(e) => setFamForums(e.target.value)} /></div>
@@ -399,11 +402,14 @@ export const App: React.FC = () => {
                   </table>
                 </div>
               )}
+              </>}
             </div>
           )}
 
-          {nav === 'history' && historyData && (
+          {nav === 'history' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              {!historyData && <EmptyState text="还没有成分历史。选择时序模式后点「生成时序演化」。" />}
+              {historyData && <>
               <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <div>
                   <label style={{ fontSize: 12 }}>时序模式</label>
@@ -430,11 +436,14 @@ export const App: React.FC = () => {
                 })}><span>生成时序演化</span></button>
               </div>
               <div className="card"><h3 style={{ margin: '0 0 6px', fontSize: 16 }}>{historyData.forum_name} · 成分演化曲线</h3><p className="t-grad-muted" style={{ margin: '0 0 12px', fontSize: 12.5 }}>{historyData.note}</p><HistoryTimelineChart report={historyData} palette={activeTheme.chartPalette} /></div>
+              </>}
             </div>
           )}
 
-          {nav === 'user' && userData && (
+          {nav === 'user' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              {!userData && <EmptyState text="还没有用户画像。填写用户标识后点「发起用户成分查询」。" />}
+              {userData && <>
               <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <div style={{ flex: '2 1 220px' }}><label style={{ fontSize: 12 }}>用户标识（用户名 / user_id / portrait）</label><input className="input-field" value={userIdent} onChange={(e) => setUserIdent(e.target.value)} placeholder="例如 108492731 或 tb.1.xxx 或 用户名" /></div>
                 <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>主帖页</label><input className="input-field" type="number" value={userThreadPages} onChange={(e) => setUserThreadPages(Number(e.target.value))} /></div>
@@ -455,6 +464,7 @@ export const App: React.FC = () => {
                 </div>
                 <div className="card"><h3 style={{ margin: '0 0 10px', fontSize: 16 }}>7×24 作息热力图（峰值 {userData.report.temporal_dynamics.peak_hour_cst}:00 CST）</h3><ActivityHeatmap7x24 matrix={userData.report.temporal_dynamics.heatmap_7x24} palette={activeTheme.chartPalette} /></div>
               </div>
+              </>}
             </div>
           )}
 

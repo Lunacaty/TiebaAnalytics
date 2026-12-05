@@ -1197,5 +1197,72 @@ class TestR16L01NegativeUserId(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+class TestR16ZeroEventRetryClearsCursor(unittest.TestCase):
+    """R16-低危①：补抓成功但区间内 0 条回复时也必须刷游标。"""
+
+    def test_zero_event_retry_clears_failed_threads(self) -> None:
+        old_ts = _NOW - 400 * 86400
+
+        class _OldReplyClient(_ScanClient):
+            async def get_posts(self, tid, pn=1, rn=30, sort=1, with_comments=False, comment_rn=1):
+                if self.fail_reply and with_comments:
+                    raise RuntimeError("transient")
+                return SimpleNamespace(
+                    objs=[SimpleNamespace(
+                        floor=2,
+                        create_time=old_ts,
+                        user=SimpleNamespace(portrait="tb.1.old", user_id=9, user_name="old"),
+                        comments=[],
+                    )],
+                    has_more=False,
+                    err=None,
+                    page=SimpleNamespace(total_page=1),
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ScholarDatabase(Path(tmp) / "zeroevent.db")
+            client = _OldReplyClient(total_page=1)
+            client.fail_reply = True
+
+            async def _run():
+                async with TiebaGateway(
+                    TiebaConfig(max_concurrency=2, rate_limit_per_sec=500.0, max_retries=1),
+                    client_factory=lambda: client,
+                ) as gw:
+                    svc = CollectionService(db, gw)
+                    await svc.activity_history(
+                        "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                    )
+                    run_key = db.list_runs(include_done=True)[0]["run_key"]
+                    first = json.loads(db.get_run(run_key)["cursor_json"])
+                    client.fail_reply = False
+                    client.abort_homepage = True
+                    try:
+                        await svc.activity_history(
+                            "bar", _PERIODS, max_pages=2, max_threads=10, follow_forum_pages=1
+                        )
+                    except asyncio.CancelledError:
+                        pass
+                    second = json.loads(db.get_run(run_key)["cursor_json"])
+                    return first, second
+
+            first, second = asyncio.run(_run())
+            self.assertEqual([item["tid"] for item in first["failed_threads"]], [901])
+            self.assertEqual(second["failed_threads"], [])
+
+
+class TestR16ExponentTruncation(unittest.TestCase):
+    """R16-低危②：科学计数法在指数位截断必须判为截断。"""
+
+    def test_exponent_tails_raise(self) -> None:
+        inner = chr(123) + chr(34) + "inner" + chr(34) + ": 1}"
+        for tail in ("1e", "1e+", "1e-", "1E+"):
+            text = (
+                chr(123) + chr(34) + "outer" + chr(34) + ": " + inner
+                + ", " + chr(34) + "n" + chr(34) + ": " + tail
+            )
+            with self.assertRaises(ValueError, msg=tail):
+                _extract_json_block(text)
+
 if __name__ == "__main__":
     unittest.main()

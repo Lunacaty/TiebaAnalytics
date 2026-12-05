@@ -883,7 +883,10 @@ class ForumActivityHistoryCollector:
             reply_failures = len(failed_threads)
             # R16-M02: 补抓到的回复必须立即随游标落盘。此前只改内存：若随后的
             # 用户采样阶段被取消，补抓结果全部丢失，下次续采还要再抓一遍。
-            if on_page is not None and len(events) > retry_events_start:
+            # 补抓成功但区间内回复为 0 时同样要刷盘——否则失败的 tid 会留在
+            # cursor.failed_threads 里，下次续采还会多抓一次。
+            retried_ok = any(tid not in failed_threads for tid in retry_tids)
+            if on_page is not None and (len(events) > retry_events_start or retried_ok):
                 on_page(
                     events[retry_events_start:],
                     _page_cursor(max(pn - 1, last_page_done)),

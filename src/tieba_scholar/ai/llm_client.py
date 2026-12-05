@@ -66,12 +66,20 @@ _FENCE_CLOSE_AFTER = re.compile("[ \t]*\r?\n[ \t]*```[ \t]*(?:\r?\n|$)")
 _JSON_LITERALS = ("true", "false", "null")
 
 
+#: 被截断的数字尾巴（指数位断在中间）：1e / 1e+ / 1E- / 1e+5 的前缀片段。
+_JSON_NUMBER_TAIL = re.compile(r"[0-9]*[eE][+-]?[0-9]*")
+
+
 def _tail_is_truncated(tail: str) -> bool:
-    """True when what follows the decode error is a cut-off literal/empty tail."""
+    """True when what follows the decode error is a cut-off literal/number/empty tail."""
     text = tail.strip()
     if not text:
         return True
-    return any(literal.startswith(text) for literal in _JSON_LITERALS)
+    if any(literal.startswith(text) for literal in _JSON_LITERALS):
+        return True
+    # 科学计数法在指数位被 max_tokens 截断时，raw_decode 报 "Expecting value" 且
+    # 错误点落在 e/E 上（距末尾 1~3 字符），前面两条判据都命不中。
+    return _JSON_NUMBER_TAIL.fullmatch(text) is not None
 
 
 def _strip_outer_fence(text: str) -> str:

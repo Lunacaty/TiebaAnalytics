@@ -576,6 +576,52 @@ export const App: React.FC = () => {
                 </div>
                 <div className="card"><h3 style={{ margin: '0 0 10px', fontSize: 16 }}>7×24 作息热力图（峰值 {userData.report.temporal_dynamics.peak_hour_cst}:00 CST）</h3><ActivityHeatmap7x24 matrix={userData.report.temporal_dynamics.heatmap_7x24} palette={activeTheme.chartPalette} /></div>
               </div>
+              {/* 关注贴吧列表 + 活跃发帖吧 */}
+              <div className="grid-2">
+                <div className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                    <h3 style={{ margin: 0, fontSize: 16 }}>
+                      关注贴吧（共 {userData.report.forum_interests.followed_forum_count} 个，按经验排序）
+                    </h3>
+                  </div>
+                  {userData.report.forum_interests.top_followed_forums.length === 0
+                    ? <p className="t-grad-muted" style={{ margin: 0, fontSize: 13 }}>没有采集到关注贴吧（该用户可能隐藏了关注列表）。</p>
+                    : (
+                    <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+                      <table className="data-table">
+                        <thead><tr><th>#</th><th>贴吧</th><th>等级</th><th>经验</th></tr></thead>
+                        <tbody>{userData.report.forum_interests.top_followed_forums.map((f, i) => (
+                          <tr key={f.fname + i}>
+                            <td className="t-grad-muted">{i + 1}</td>
+                            <td>{f.fname}</td>
+                            <td>Lv.{f.level}</td>
+                            <td>{f.exp}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+                <div className="card">
+                  <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>活跃发帖吧</h3>
+                  {userData.report.forum_interests.active_posting_forums.length === 0
+                    ? <p className="t-grad-muted" style={{ margin: 0, fontSize: 13 }}>已采集的帖子中没有可统计的吧。</p>
+                    : (
+                    <table className="data-table">
+                      <thead><tr><th>贴吧</th><th>发帖/回复数</th></tr></thead>
+                      <tbody>{userData.report.forum_interests.active_posting_forums.map((f, i) => (
+                        <tr key={f.fname + i}><td>{f.fname}</td><td>{f.count}</td></tr>
+                      ))}</tbody>
+                    </table>
+                  )}
+                  <p className="t-grad-muted" style={{ margin: '10px 0 0', fontSize: 11.5, lineHeight: 1.7 }}>
+                    兴趣熵 {userData.report.forum_interests.forum_interest_entropy.toFixed(2)} ·
+                    均匀度 {userData.report.forum_interests.forum_interest_evenness.toFixed(3)} ·
+                    经验 Gini {userData.report.forum_interests.forum_exp_gini.toFixed(3)} ·
+                    HHI {userData.report.forum_interests.forum_exp_hhi.toFixed(4)}
+                  </p>
+                </div>
+              </div>
               </>}
 
               {/* AI 分析入口：配置了 LLM 就直接分析，否则导出提示词交给外部 AI */}

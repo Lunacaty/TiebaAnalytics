@@ -103,6 +103,24 @@ class TestArchiveApi(unittest.TestCase):
             self.assertIn(key, data)
 
 
+
+    def test_user_profile_exposes_followed_forums(self) -> None:
+        """用户画像必须返回关注贴吧列表（前端要展示）。"""
+        res = self.client.post("/api/v1/collect/user", json={
+            "identifier": "tb.1.u1", "thread_pages": 1, "post_pages": 1,
+            "follow_forum_pages": 1, "with_ai": False, "refresh": True,
+            "restart": True, "max_age_hours": 0,
+        })
+        if res.status_code != 200:
+            self.skipTest('需要网络，跳过')
+        fi = res.json()["report"]["forum_interests"]
+        self.assertIn("top_followed_forums", fi)
+        self.assertIn("active_posting_forums", fi)
+        self.assertIsInstance(fi["top_followed_forums"], list)
+        if fi["top_followed_forums"]:
+            item = fi["top_followed_forums"][0]
+            for k in ("fname", "level", "exp"):
+                self.assertIn(k, item)
     def test_user_activity_forum_filter_and_search(self) -> None:
         """发言时间线支持按吧筛选与关键词搜索。"""
         base = "/api/v1/archive/users/tb.1.u1/activity"

@@ -69,6 +69,7 @@ class ForumAnalyzeRequest(BaseModel):
     level_to_out: int = Field(4, ge=1, le=18, description="目标吧准出等级")
     level_to_valid: int = Field(4, ge=1, le=18, description="关联吧准入等级")
     max_members: int = Field(7000, ge=0, le=12000, description="成员采样上限，0=不限（仍受 12000 硬上限）")
+    follow_forum_pages: int = Field(200, ge=1, le=200, description="每个成员最多抓取关注吧页数，200=尽量抓全（遇 has_more=false 会提前结束）")
     with_ai: bool = True
     refresh: bool = Field(False, description="忽略缓存重新采集（仍可断点续采）")
     restart: bool = Field(False, description="忽略断点从头采集")
@@ -83,7 +84,7 @@ class UserAnalyzeRequest(BaseModel):
     # 正常按需查询仍可用小值（默认 5/5/10）。
     thread_pages: int = Field(5, ge=1, le=200)
     post_pages: int = Field(5, ge=1, le=200)
-    follow_forum_pages: int = Field(10, ge=1, le=200)
+    follow_forum_pages: int = Field(200, ge=1, le=200)
     with_ai: bool = True
     refresh: bool = False
     restart: bool = False
@@ -98,6 +99,7 @@ class FamilyAnalyzeRequest(BaseModel):
     discover: int = Field(0, ge=0, le=30, description="从中心吧成分自动发现 Top N 关联吧")
     match: str = Field("", description="discover 时只保留名字含该子串的吧")
     pages: int = Field(3, ge=1, le=500)
+    follow_forum_pages: int = Field(200, ge=1, le=200, description="每个成员最多抓取关注吧页数，200=尽量抓全")
     sample_per_forum: int = Field(7000, ge=0, le=12000)
     level_valid: int = Field(4, ge=1, le=18)
     distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"
@@ -131,7 +133,7 @@ class MemberHistoryRequest(BaseModel):
     cohorts: int = Field(8, ge=1, le=100)
     sample_per_cohort: int = Field(0, ge=0, description="0=自动（总上限 7000 按批均分）")
     max_pages: int = Field(500, ge=1, le=500)
-    follow_forum_pages: int = Field(5, ge=1, le=20)
+    follow_forum_pages: int = Field(200, ge=1, le=200)
     level_valid: int = Field(1, ge=1, le=18)
     refresh: bool = False
     restart: bool = False
@@ -154,7 +156,7 @@ class ActivityHistoryRequest(BaseModel):
     sample_per_period: int = Field(
         7000, ge=0, le=MAX_SQLITE_INT, description="每段最多分析的用户数，0=不限"
     )
-    follow_forum_pages: int = Field(5, ge=1, le=20)
+    follow_forum_pages: int = Field(200, ge=1, le=200)
     level_valid: int = Field(1, ge=1, le=18)
     refresh: bool = False
     restart: bool = False
@@ -740,6 +742,7 @@ def create_app(
                     level_to_out=req.level_to_out,
                     level_to_valid=req.level_to_valid,
                     max_members=(req.max_members or None),
+                    follow_forum_pages=req.follow_forum_pages,
                     refresh=req.refresh,
                     restart=req.restart,
                     max_age_seconds=req.max_age_hours * 3600,
@@ -844,6 +847,7 @@ def create_app(
                             level_to_out=1,
                             level_to_valid=req.level_valid,
                             max_members=(req.sample_per_forum or None),
+                            follow_forum_pages=req.follow_forum_pages,
                             refresh=req.refresh,
                             restart=req.restart,
                             max_age_seconds=req.max_age_hours * 3600,

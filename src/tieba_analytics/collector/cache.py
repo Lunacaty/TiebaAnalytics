@@ -253,6 +253,7 @@ class CollectionService:
         level_to_out: int = 4,
         level_to_valid: int = 4,
         max_members: int | None = DEFAULT_SAMPLE_CAP,
+        follow_forum_pages: int = 5,
         refresh: bool = False,
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
@@ -260,7 +261,8 @@ class CollectionService:
         # BUG-10.1/二次审计: <=0 与 None 都表示不限成员，归一后再派生 key/run_key。
         if max_members is not None and max_members <= 0:
             max_members = None
-        key = f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}|v{level_to_valid}|m{max_members}"
+        key = (f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}"
+               f"|v{level_to_valid}|m{max_members}|fp{follow_forum_pages}")
         run_key = f"run:forum:{key}"
         if restart:
             self.db.clear_run(run_key)
@@ -290,6 +292,7 @@ class CollectionService:
                 level_to_out=level_to_out,
                 level_to_valid=level_to_valid,
                 max_members=max_members,
+                follow_forum_pages=follow_forum_pages,
                 existing_samples=existing,
                 on_sample=buffer.add,
             )

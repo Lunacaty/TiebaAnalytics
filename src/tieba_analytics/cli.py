@@ -166,6 +166,7 @@ def main(ctx: click.Context, db: str | None) -> None:
 @click.option("--strategy", type=click.Choice(["member_list", "rank_list", "active_threads"]), default="member_list")
 @click.option("--pages", default=10, type=click.IntRange(1, 500), show_default=True, help="采集页数")
 @click.option("--max-members", default=7000, type=click.IntRange(0, 12000), show_default=True, help="最多分析成员数（超出均匀抽样；0=不限，受 12000 硬上限）")
+@click.option("--follow-pages", "follow_forum_pages", default=200, type=click.IntRange(1, 200), show_default=True, help="每个成员最多抓取关注吧页数（200=尽量抓全）")
 @click.option("--level-out", default=4, type=click.IntRange(1, 18), show_default=True, help="目标吧准出等级")
 @click.option("--level-valid", default=4, type=click.IntRange(1, 18), show_default=True, help="关联吧准入等级")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 生态综述")
@@ -180,6 +181,7 @@ def forum(
     strategy: str,
     pages: int,
     max_members: int,
+    follow_forum_pages: int,
     level_out: int,
     level_valid: int,
     no_ai: bool,
@@ -202,6 +204,7 @@ def forum(
                 level_to_out=level_out,
                 level_to_valid=level_valid,
                 max_members=(max_members if max_members and max_members > 0 else None),
+                follow_forum_pages=follow_forum_pages,
                 refresh=refresh,
                 restart=restart,
                 max_age_seconds=max_age_hours * 3600,

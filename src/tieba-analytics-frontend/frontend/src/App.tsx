@@ -105,9 +105,23 @@ export const App: React.FC = () => {
   const [userThreadPages, setUserThreadPages] = useState(5);
   const [userPostPages, setUserPostPages] = useState(5);
   const [userFollowPages, setUserFollowPages] = useState(10);
-  // 用户发言时间线（主题帖回复 + 楼中楼合并展示）
-  const [userPosts, setUserPosts] = useState<Array<Record<string, unknown>>>([]);
-  const [userThreads, setUserThreads] = useState<Array<Record<string, unknown>>>([]);
+  // 用户发言时间线：主题帖 + 回复 + 楼中楼合并，按时间倒序，分页
+  const [userActivity, setUserActivity] = useState<Array<Record<string, unknown>>>([]);
+  const [userActivityTotal, setUserActivityTotal] = useState(0);
+  const [userActivityKind, setUserActivityKind] = useState<'all' | 'thread' | 'reply' | 'comment'>('all');
+  const [userActivityPage, setUserActivityPage] = useState(0);
+  const [activityPageSize] = useState(20);
+  // 从归档中挑选目标（用户画像 / 单吧成分的复用入口）
+  const [archivedUsers, setArchivedUsers] = useState<Array<Record<string, unknown>>>([]);
+  const [archivedSnapshots, setArchivedSnapshots] = useState<Array<Record<string, unknown>>>([]);
+  const [showArchivePicker, setShowArchivePicker] = useState<'user' | 'forum' | null>(null);
+  // LLM 配置：配有密钥时画像/综述在应用内直接生成，否则可导出简报给外部 AI
+  const [llmProvider, setLlmProvider] = useState('openai_compatible');
+  const [llmBaseUrl, setLlmBaseUrl] = useState('');
+  const [llmModel, setLlmModel] = useState('');
+  const [llmApiKey, setLlmApiKey] = useState('');
+  const [llmConfigured, setLlmConfigured] = useState(false);
+  const [llmKeyConfigured, setLlmKeyConfigured] = useState(false);
   const [showPrompt, setShowPrompt] = useState(false);
   const [promptText, setPromptText] = useState('');
   // 贴吧凭证：匿名状态下关注吧/用户画像接口会被拒，需要 BDUSS
@@ -153,6 +167,14 @@ export const App: React.FC = () => {
         settle(client.listCache()),
         settle(client.archiveForums('')),
       ]);
+      const llm = await settle(client.getLlmSettings());
+      if (llm) {
+        setLlmProvider(llm.provider || 'openai_compatible');
+        setLlmBaseUrl(llm.base_url || '');
+        setLlmModel(llm.model || '');
+        setLlmConfigured(Boolean(llm.is_configured));
+        setLlmKeyConfigured(Boolean(llm.api_key_configured));
+      }
       const cred = await settle(client.getCredentials());
       if (cred) {
         setCredStatus({ bduss: cred.bduss_configured, stoken: cred.stoken_configured, proxy: cred.proxy ?? '' });
@@ -166,6 +188,13 @@ export const App: React.FC = () => {
     });
   }, [client]);
 
+  /** 拉取用户发言时间线（主题帖 + 回复 + 楼中楼合并，分页）。 */
+  const loadUserActivity = async (userKey: string, kind: 'all' | 'thread' | 'reply' | 'comment', page: number) => {
+    const res = await client.userActivity(userKey, kind, activityPageSize, page * activityPageSize);
+    setUserActivity(res.items);
+    setUserActivityTotal(res.total);
+    setUserActivityPage(page);
+  };
   const handleExport = async (format: 'json' | 'csv' | 'gexf') => {
     if (!forumData) return;
     await runTask(async () => {
@@ -232,7 +261,7 @@ export const App: React.FC = () => {
               {stats && <div className="grid-4">
                 {[['已归档用户', stats.users.toLocaleString()], ['成分快照数', stats.forum_snapshots.toLocaleString()], ['覆盖贴吧数', stats.distinct_forums.toLocaleString()], ['活动事件数', stats.activity_events.toLocaleString()]].map(([label, value]) => (
                   <div className="card" key={label}>
-                    <p className="t-grad-muted" style={{ margin: 0, fontSize: 12 }}>{label}</p>
+                    <p className="t-grad-muted" style={{ margin: 0, fontSize: 14, fontWeight: 500 }}>{label}</p>
                     <h3 className="kpi-value" style={{ margin: '8px 0 0', fontSize: 28, fontFamily: 'var(--font-display)' }}>{value}</h3>
                   </div>
                 ))}
@@ -273,6 +302,11 @@ export const App: React.FC = () => {
                   const res = await client.collectForum({ forum_name: forumName, strategy, pages: forumPages, level_to_out: levelOut, level_to_valid: levelValid, max_members: 7000, with_ai: true, refresh: false, restart: false, max_age_hours: 168 });
                   setForumData(res); notify(`已完成「${forumName}」采集分析`);
                 })}><span>开始采集分析</span></button>
+                <button className="btn" onClick={() => void runTask(async () => {
+                  const res = await client.archiveSnapshots('', '', 100);
+                  setArchivedSnapshots(res.items as unknown as Array<Record<string, unknown>>);
+                  setShowArchivePicker('forum');
+                })}><span>从归档选快照</span></button>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <button className="btn" onClick={() => void handleExport('json')}><span>JSON</span></button>
                   <button className="btn" onClick={() => void handleExport('csv')}><span>CSV</span></button>
@@ -283,7 +317,7 @@ export const App: React.FC = () => {
               {forumData && <>
               <div className="grid-4">
                 {[['有效样本', forumData.report.summary.valid_user_count], ['Shannon 熵 (bits)', forumData.report.summary.shannon_entropy_bits.toFixed(2)], ['Pielou 均匀度', forumData.report.summary.pielou_evenness.toFixed(3)], ['HHI 集中度', forumData.report.summary.hhi_concentration.toFixed(4)]].map(([k, v]) => (
-                  <div className="card" key={String(k)}><p className="t-grad-muted" style={{ margin: 0, fontSize: 12 }}>{k}</p><h3 className="kpi-value" style={{ margin: '6px 0 0', fontSize: 24 }}>{v}</h3></div>
+                  <div className="card" key={String(k)}><p className="t-grad-muted" style={{ margin: 0, fontSize: 14, fontWeight: 500 }}>{k}</p><h3 className="kpi-value" style={{ margin: '6px 0 0', fontSize: 24 }}>{v}</h3></div>
                 ))}
               </div>
               <div className="grid-2">
@@ -463,16 +497,14 @@ export const App: React.FC = () => {
                 <button className="btn btn-primary" onClick={() => void runTask(async () => {
                   const res = await client.collectUser({ identifier: userIdent, thread_pages: userThreadPages, post_pages: userPostPages, follow_forum_pages: userFollowPages, with_ai: true, refresh: false, restart: false, max_age_hours: 168 });
                   setUserData(res);
-                  // 顺带取发言明细：回复与楼中楼在库里分开存，这里合并成一条时间线
-                  try {
-                    const detail = await client.archiveUserDetail(res.user_key);
-                    setUserPosts((detail.recent_posts as Array<Record<string, unknown>>) ?? []);
-                    setUserThreads((detail.recent_threads as Array<Record<string, unknown>>) ?? []);
-                  } catch {
-                    setUserPosts([]); setUserThreads([]);
-                  }
+                  await loadUserActivity(res.user_key, userActivityKind, 0);
                   notify(`已完成用户「${userIdent}」成分采集与画像`);
                 })}><span>发起用户成分查询</span></button>
+                <button className="btn" onClick={() => void runTask(async () => {
+                  const res = await client.archiveUsers({ keyword: '', limit: 100 });
+                  setArchivedUsers(res.items as Array<Record<string, unknown>>);
+                  setShowArchivePicker('user');
+                })}><span>从归档选用户</span></button>
               </div>
               {!userData && <EmptyState text="还没有用户画像。填写用户标识后点「发起用户成分查询」。" />}
               {userData && <>
@@ -525,27 +557,67 @@ export const App: React.FC = () => {
               </div>
               )}
 
-              {/* 发言时间线：主题帖回复与楼中楼合并，按时间倒序 */}
-              {(userPosts.length > 0 || userThreads.length > 0) && (
+              {/* 发言时间线：主题帖 + 回复 + 楼中楼合并，按时间倒序，分页 */}
+              {userData && (
               <div className="card">
-                <h3 style={{ margin: '0 0 10px', fontSize: 16 }}>近期发言（回复与楼中楼合并，按时间倒序）</h3>
-                <table className="data-table">
-                  <thead><tr><th>时间</th><th>吧</th><th>类型</th><th>所在主题帖</th><th>内容</th></tr></thead>
-                  <tbody>{userPosts.map((p, i) => {
-                    const ts = Number(p.create_time ?? 0);
-                    const when = ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN') : '—';
-                    const isComment = Number(p.is_comment ?? 0) === 1;
-                    return (
-                      <tr key={`p-${String(p.pid ?? i)}`}>
-                        <td style={{ whiteSpace: 'nowrap' }}>{when}</td>
-                        <td>{String(p.fname ?? '')}</td>
-                        <td><span className={isComment ? 't-grad-accent' : 't-grad-muted'}>{isComment ? '楼中楼' : '回复'}</span></td>
-                        <td>{String(p.thread_title ?? '')}</td>
-                        <td>{String(p.snippet ?? '')}</td>
-                      </tr>
-                    );
-                  })}</tbody>
-                </table>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+                  <h3 style={{ margin: 0, fontSize: 16 }}>
+                    用户发言（主题帖 + 回复 + 楼中楼合并，按时间倒序）· 共 {userActivityTotal} 条
+                  </h3>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {(['all', 'thread', 'reply', 'comment'] as const).map((k) => (
+                      <button key={k} className={"btn " + (userActivityKind === k ? 'btn-primary' : '')}
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => void runTask(async () => {
+                          setUserActivityKind(k);
+                          await loadUserActivity(userData.user_key, k, 0);
+                        })}>
+                        <span>{k === 'all' ? '全部' : k === 'thread' ? '主题帖' : k === 'reply' ? '回复' : '楼中楼'}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {userActivity.length === 0 && <p className="t-grad-muted" style={{ margin: 0, fontSize: 13 }}>该用户在当前筛选下没有已归档的发言。</p>}
+                {userActivity.length > 0 && (
+                <div style={{ overflowX: 'auto' }}>
+                  <table className="data-table">
+                    <thead><tr><th>时间</th><th>吧</th><th>类型</th><th>标题 / 所在主题帖</th><th>内容</th></tr></thead>
+                    <tbody>{userActivity.map((p, i) => {
+                      const ts = Number(p.create_time ?? 0);
+                      const when = ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN') : '—';
+                      const kind = String(p.kind ?? '');
+                      const label = kind === 'thread' ? '主题帖' : kind === 'comment' ? '楼中楼' : '回复';
+                      const cls = kind === 'thread' ? 't-grad-accent' : 't-grad-muted';
+                      return (
+                        <tr key={String(p.kind) + '-' + String(p.pid ?? i) + '-' + i}>
+                          <td style={{ whiteSpace: 'nowrap' }}>{when}</td>
+                          <td>{String(p.fname ?? '')}</td>
+                          <td><span className={cls}>{label}</span></td>
+                          <td>{String(p.title ?? p.thread_title ?? '')}</td>
+                          <td>{String(p.snippet ?? p.text ?? '')}</td>
+                        </tr>
+                      );
+                    })}</tbody>
+                  </table>
+                </div>
+                )}
+                {userActivityTotal > activityPageSize && (
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, marginTop: 10 }}>
+                    <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }}
+                      disabled={userActivityPage === 0}
+                      onClick={() => void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, userActivityPage - 1); })}>
+                      <span>上一页</span>
+                    </button>
+                    <span className="t-grad-muted" style={{ fontSize: 12 }}>
+                      第 {userActivityPage + 1} / {Math.max(1, Math.ceil(userActivityTotal / activityPageSize))} 页
+                    </span>
+                    <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }}
+                      disabled={(userActivityPage + 1) * activityPageSize >= userActivityTotal}
+                      onClick={() => void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, userActivityPage + 1); })}>
+                      <span>下一页</span>
+                    </button>
+                  </div>
+                )}
               </div>
               )}
             </div>
@@ -638,9 +710,84 @@ export const App: React.FC = () => {
         </main>
       </div>
 
+      {showArchivePicker && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,16,24,0.45)', backdropFilter: 'blur(6px)', display: 'grid', placeItems: 'center', zIndex: 60 }}>
+          <div className="card scroll-host" style={{ width: 'min(720px, 94vw)', maxHeight: '84vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ margin: 0, fontSize: 18 }}>
+                {showArchivePicker === 'user' ? '从归档选择用户' : '从归档选择成分快照'}
+              </h3>
+              <span className="t-grad-muted" style={{ fontSize: 12 }}>
+                {showArchivePicker === 'user' ? archivedUsers.length : archivedSnapshots.length} 条
+              </span>
+            </div>
+
+            {showArchivePicker === 'user' && (
+              <>
+                {archivedUsers.length === 0 && <p className="t-grad-muted" style={{ fontSize: 13 }}>数据库里还没有用户档案。先在「用户画像」发起一次采集。</p>}
+                {archivedUsers.length > 0 && (
+                <table className="data-table">
+                  <thead><tr><th>昵称</th><th>用户名</th><th>IP</th><th>发帖</th><th>操作</th></tr></thead>
+                  <tbody>{archivedUsers.map((u, i) => {
+                    const key = String(u.user_key ?? '');
+                    return (
+                      <tr key={key + i}>
+                        <td>{String(u.nick_name ?? '')}</td>
+                        <td className="t-grad-muted">{String(u.user_name ?? '')}</td>
+                        <td>{String(u.ip_location ?? '')}</td>
+                        <td>{String(u.post_num ?? '')}</td>
+                        <td><button className="btn" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => void runTask(async () => {
+                          setShowArchivePicker(null);
+                          setUserIdent(key);
+                          const res = await client.collectUser({ identifier: key, thread_pages: 1, post_pages: 1, follow_forum_pages: 1, with_ai: true, refresh: false, restart: false, max_age_hours: 87600 });
+                          setUserData(res);
+                          await loadUserActivity(res.user_key, userActivityKind, 0);
+                          notify('已加载归档用户：' + key);
+                        })}><span>查看画像</span></button></td>
+                      </tr>
+                    );
+                  })}</tbody>
+                </table>
+                )}
+              </>
+            )}
+
+            {showArchivePicker === 'forum' && (
+              <>
+                {archivedSnapshots.length === 0 && <p className="t-grad-muted" style={{ fontSize: 13 }}>数据库里还没有成分快照。先在「单吧成分」发起一次采集。</p>}
+                {archivedSnapshots.length > 0 && (
+                <table className="data-table">
+                  <thead><tr><th>贴吧</th><th>策略</th><th>有效用户</th><th>创建时间</th><th>操作</th></tr></thead>
+                  <tbody>{archivedSnapshots.map((s, i) => {
+                    const sid = String(s.snapshot_id ?? '');
+                    return (
+                      <tr key={sid + i}>
+                        <td>{String(s.forum_name ?? '')}</td>
+                        <td className="t-grad-muted">{String(s.sampling_strategy ?? '')}</td>
+                        <td>{String(s.valid_users ?? '')}</td>
+                        <td style={{ whiteSpace: 'nowrap' }}>{String(s.created_at ?? '').slice(0, 19)}</td>
+                        <td><button className="btn" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => void runTask(async () => {
+                          setShowArchivePicker(null);
+                          setForumData(await client.getSnapshot(sid, true));
+                          notify('已加载归档快照：' + sid);
+                        })}><span>查看成分</span></button></td>
+                      </tr>
+                    );
+                  })}</tbody>
+                </table>
+                )}
+              </>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+              <button className="btn" onClick={() => setShowArchivePicker(null)}><span>关闭</span></button>
+            </div>
+          </div>
+        </div>
+      )}
       {showSettings && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,16,24,0.45)', backdropFilter: 'blur(6px)', display: 'grid', placeItems: 'center', zIndex: 50 }}>
-          <div className="card" style={{ width: 'min(460px, 92vw)' }}>
+          <div className="card scroll-host" style={{ width: 'min(480px, 94vw)', maxHeight: '86vh', overflowY: 'auto' }}>
             <h3 style={{ margin: '0 0 12px', fontSize: 18 }}>连接与凭证设置</h3>
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontSize: 13 }}>
               <input type="checkbox" checked={demoMode} onChange={(e) => setDemoMode(e.target.checked)} />
@@ -677,6 +824,40 @@ export const App: React.FC = () => {
               </p>
             </div>
 
+            <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '16px 0' }} />
+            <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>
+              AI 分析配置 {llmConfigured
+                ? <span className="t-grad-accent">（已启用）</span>
+                : <span className="t-grad-muted">（未配置，将导出简报给你自己找 AI 分析）</span>}
+            </h4>
+            <p className="t-grad-muted" style={{ margin: '0 0 10px', fontSize: 12, lineHeight: 1.7 }}>
+              配好模型后，用户画像与社区综述会直接在应用内生成；不配置也能用「导出分析简报」把素材交给外部 AI。
+            </p>
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ fontSize: 12 }}>服务商</label>
+              <select className="input-field" value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)}>
+                <option value="openai_compatible">OpenAI 兼容（OpenAI / DeepSeek / Qwen / Ollama）</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="ollama">Ollama 本地</option>
+                <option value="offline">离线统计（不调用模型）</option>
+              </select>
+            </div>
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ fontSize: 12 }}>API 基址（留空按服务商自动选择）</label>
+              <input className="input-field" value={llmBaseUrl} onChange={(e) => setLlmBaseUrl(e.target.value)} placeholder="例如 https://api.deepseek.com/v1" />
+            </div>
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ fontSize: 12 }}>模型名</label>
+              <input className="input-field" value={llmModel} onChange={(e) => setLlmModel(e.target.value)} placeholder="例如 deepseek-chat / gpt-4o-mini" />
+            </div>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ fontSize: 12 }}>
+                API 密钥 {llmKeyConfigured
+                  ? <span className="t-grad-accent">（已配置）</span>
+                  : <span className="t-grad-muted">（未配置）</span>}
+              </label>
+              <input className="input-field" type="password" value={llmApiKey} onChange={(e) => setLlmApiKey(e.target.value)} placeholder="粘贴密钥，留空则不修改" />
+            </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button className="btn" onClick={() => setShowSettings(false)}><span>关闭</span></button>
               <button className="btn btn-primary" onClick={() => void runTask(async () => {
@@ -684,10 +865,16 @@ export const App: React.FC = () => {
                   const res = await client.saveCredentials(bduss.trim(), stoken.trim(), proxyUrl.trim());
                   setCredStatus({ bduss: res.bduss_configured, stoken: res.stoken_configured, proxy: res.proxy ?? '' });
                   setBduss(''); setStoken('');
-                  notify(res.persisted ? '设置已保存并写入 .env' : '设置已生效（本次运行）');
-                } else {
-                  notify('未填写凭证，仅保存连接配置');
                 }
+                const payload: Record<string, unknown> = { provider: llmProvider };
+                if (llmBaseUrl.trim()) payload.base_url = llmBaseUrl.trim();
+                if (llmModel.trim()) payload.model = llmModel.trim();
+                if (llmApiKey.trim()) payload.api_key = llmApiKey.trim();
+                const llmRes = await client.saveLlmSettings(payload);
+                setLlmConfigured(Boolean(llmRes.is_configured));
+                setLlmKeyConfigured(Boolean(llmRes.api_key_configured));
+                setLlmApiKey('');
+                notify(llmRes.is_configured ? 'AI 分析已启用' : '设置已保存（AI 尚未就绪）');
                 setShowSettings(false);
               })}><span>保存并应用</span></button>
             </div>

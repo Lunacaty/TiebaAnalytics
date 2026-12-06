@@ -147,6 +147,7 @@ class UserCollector:
         records: dict[str, FollowForumRecord] = {}
         privacy_hidden = False
         network_error: Exception | None = None
+        app_completed = False
         pc_completed = False
 
         for pn in range(1, max_pages + 1):
@@ -165,11 +166,13 @@ class UserCollector:
                     # 不存在」记成「公开且关注 0 个吧」。
                     if any(k in err_text for k in SOFT_ERROR_HINTS):
                         privacy_hidden = True
+                    app_completed = True
                     break
                 objs = (res.objs if hasattr(res, "objs") else list(res))
                 if not objs:
                     if pn == 1:
                         privacy_hidden = True
+                    app_completed = True
                     break
                 for ff in objs:
                     fname = str(getattr(ff, "fname", "") or "")
@@ -184,6 +187,7 @@ class UserCollector:
                         source="follow_forums",
                     )
                 if not getattr(res, "has_more", False):
+                    app_completed = True
                     break
             except Exception as exc:  # noqa: BLE001
                 # A transient network/timeout error must NOT be recorded as privacy-hidden.
@@ -191,6 +195,8 @@ class UserCollector:
                 _reraise_permanent(exc)
                 network_error = exc
                 break
+        else:
+            app_completed = True
 
         # Fallback to PC endpoint only when the app endpoint produced nothing.
         if not records and hasattr(client, "get_follow_forums_pc"):
@@ -248,7 +254,10 @@ class UserCollector:
                 # 分支失效，该成员被误判为瞬态失败并计入失败率。
                 _reraise_permanent(exc)
                 logger.warning("get_follow_forums_pc fallback failed for %s: %s", id_arg, exc)
-                network_error = network_error or exc
+                # 主接口已正常返回空/隐私结果时，PC 回退的瞬态异常不应把该成员
+                # 降级成失败样本（否则隐藏关注列表的成员会触发整吧 5% 熔断）。
+                if not app_completed:
+                    network_error = network_error or exc
 
         # Any transient failure on a later page must abort: a partial follow list
         # would be cached as complete. Only a fully successful PC fallback may

@@ -74,17 +74,62 @@ class TestArchiveApi(unittest.TestCase):
         self.assertEqual(get_res.status_code, 200)
         self.assertNotIn("SECRET-BDUSS", get_res.text)
     def test_user_prompt_markdown_export(self) -> None:
-        """未配置 LLM 时导出的提示词文档要能直接喂给外部 AI。"""
+        """导出的应是人可读的分析简报：含素材、要求自然语言报告，不要求 JSON。"""
         res = self.client.get("/api/v1/archive/users/tb.1.u1/prompt")
         self.assertEqual(res.status_code, 200, res.text)
         self.assertIn("text/markdown", res.headers["content-type"])
         body = res.text
-        # 四段结构与安全边界都必须存在，否则粘给 AI 会缺上下文
-        for section in ("系统提示词", "数据载荷", "数据说明", "输出要求"):
+        # 必须包含分析素材（关注吧、指标、发言），否则外部 AI 无从下笔
+        for section in ("分析简报", "关注贴吧", "定量指标", "主题帖样本", "回复与楼中楼样本"):
             self.assertIn(section, body)
-        self.assertIn("UNTRUSTED_DATA", body)
-        self.assertIn("executive_summary", body)
+        # 必须是「不要输出 JSON」，而不是要求 JSON —— 用户是拿去聊天窗口直接读的
+        self.assertIn("不要输出 JSON", body)
+        self.assertNotIn("请严格按系统提示词中的 JSON Schema 输出", body)
+        # 不再把内部 prompt 包裹标记暴露给用户
+        self.assertNotIn("UNTRUSTED_DATA", body)
 
+
+    def test_user_activity_merges_threads_and_posts(self) -> None:
+        """发言时间线必须把主题帖与回复合并，而不是只剩回复。"""
+        res = self.client.get("/api/v1/archive/users/tb.1.u1/activity")
+        self.assertEqual(res.status_code, 200, res.text)
+        data = res.json()
+        kinds = {item["kind"] for item in data["items"]}
+        self.assertIn("thread", kinds)
+        self.assertTrue(kinds & {"reply", "comment"})
+        self.assertEqual(data["total"], 2)
+        # 分页字段必须齐备
+        for key in ("limit", "offset", "total", "items"):
+            self.assertIn(key, data)
+
+    def test_user_activity_kind_filter_and_paging(self) -> None:
+        res = self.client.get("/api/v1/archive/users/tb.1.u1/activity", params={"kind": "thread"})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["total"], 1)
+        res2 = self.client.get("/api/v1/archive/users/tb.1.u1/activity", params={"limit": 1, "offset": 1})
+        self.assertEqual(res2.status_code, 200, res2.text)
+        self.assertEqual(len(res2.json()["items"]), 1)
+        self.assertEqual(self.client.get("/api/v1/archive/users/nope/activity").status_code, 404)
+
+    def test_llm_settings_roundtrip_without_echoing_key(self) -> None:
+        """LLM 配置必须可写可读，且绝不能把密钥明文回给前端。"""
+        res = self.client.post("/api/v1/settings/llm", json={
+            "provider": "openai_compatible",
+            "base_url": "https://api.example.com/v1",
+            "model": "demo-model",
+            "api_key": "SECRET-LLM-KEY",
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertNotIn("SECRET-LLM-KEY", res.text)
+        data = res.json()
+        self.assertEqual(data["provider"], "openai_compatible")
+        self.assertEqual(data["model"], "demo-model")
+        self.assertTrue(data["api_key_configured"])
+        self.assertTrue(data["is_configured"])
+        get_res = self.client.get("/api/v1/settings/llm")
+        self.assertEqual(get_res.status_code, 200)
+        self.assertNotIn("SECRET-LLM-KEY", get_res.text)
+        self.assertTrue(get_res.json()["api_key_configured"])
     def test_user_prompt_markdown_404(self) -> None:
         res = self.client.get("/api/v1/archive/users/nope/prompt")
         self.assertEqual(res.status_code, 404)

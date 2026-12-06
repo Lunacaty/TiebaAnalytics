@@ -1,6 +1,6 @@
-# 一键构建桌面应用：前端 -> 后端 exe -> Electron 安装包
+﻿# 一键构建桌面应用：前端 -> 后端 exe -> Electron 安装包
 $ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$Root = Split-Path -Parent $PSScriptRoot
 $Frontend = Join-Path $Root "src\tieba-analytics-frontend\frontend"
 $Desktop = Join-Path $Root "desktop"
 $VenvPy = Join-Path $Root ".venv\Scripts\python.exe"

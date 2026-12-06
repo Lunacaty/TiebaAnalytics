@@ -2382,6 +2382,61 @@ class AnalyticsDatabase:
                 pass
         return self._like_count(kind, kw)
 
+
+    def list_user_activity(
+        self,
+        user_key: str,
+        *,
+        kind: str = "all",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """合并主题帖与回复/楼中楼为一条按时间倒序的发言时间线（分页）。"""
+        limit, offset = self._page(limit, offset)
+        if kind not in {"all", "thread", "reply", "comment"}:
+            raise ValueError(f"unsupported kind: {kind!r}")
+        thread_sql = (
+            "SELECT 'thread' AS kind, tid, pid, fname, title, text, "
+            "reply_num, view_num, agree, 0 AS is_comment, create_time "
+            "FROM user_threads WHERE user_key = :k"
+        )
+        post_sql = (
+            "SELECT CASE WHEN is_comment = 1 THEN 'comment' ELSE 'reply' END AS kind, "
+            "tid, pid, fname, thread_title AS title, text, 0 AS reply_num, "
+            "0 AS view_num, 0 AS agree, is_comment, create_time "
+            "FROM user_posts WHERE user_key = :k"
+        )
+        if kind == "thread":
+            union = thread_sql
+        elif kind in {"reply", "comment"}:
+            flag = 1 if kind == "comment" else 0
+            union = post_sql + f" AND is_comment = {flag}"
+        else:
+            union = thread_sql + " UNION ALL " + post_sql
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            if conn.execute("SELECT 1 FROM users WHERE user_key = ?", (user_key,)).fetchone() is None:
+                raise KeyError(f"User not found: {user_key}")
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM ({union})", {"k": user_key}
+            ).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT * FROM ({union}) ORDER BY create_time DESC, tid DESC, pid DESC "
+                "LIMIT :limit OFFSET :offset",
+                {"k": user_key, "limit": limit, "offset": offset},
+            ).fetchall()
+        items = [dict(r) for r in rows]
+        for item in items:
+            text = item.get("text") or ""
+            item["snippet"] = text[:200]
+        return {
+            "user_key": user_key,
+            "kind": kind,
+            "total": int(total),
+            "limit": limit,
+            "offset": offset,
+            "items": items,
+        }
     def get_user_detail(self, user_key: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             conn.execute("BEGIN")

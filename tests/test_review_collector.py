@@ -311,5 +311,88 @@ class TestBug04PcSoftErrorAfterTransient(unittest.TestCase):
         self.assertTrue(hidden)  # 而非抛 RuntimeError
 
 
+class TestFollowForumsPcPrivacyAndFallback(unittest.TestCase):
+    """Regression tests for priv_sets.like==3 (KeyError('like')) and login-error fast fallback."""
+
+    def test_pc_keyerror_like_treated_as_privacy_hidden_without_retries(self) -> None:
+        cfg = TiebaConfig(max_retries=3, rate_limit_per_sec=10000.0, request_timeout=5.0)
+        calls = {"app": 0, "pc": 0}
+
+        class _Client:
+            async def get_follow_forums(self, id_arg, pn=1, rn=50):
+                calls["app"] += 1
+                return SimpleNamespace(objs=[], has_more=False, err=None)
+
+            async def get_follow_forums_pc(self, id_arg, pn=1, rn=50):
+                calls["pc"] += 1
+                return SimpleNamespace(objs=[], has_more=False, err=KeyError("like"))
+
+        async def run():
+            async with TiebaGateway(cfg, client_factory=_Client) as gw:
+                return await UserCollector(gw).fetch_follow_forums("tb.1.u1", 2756194062)
+
+        records, hidden = _run(run())
+        self.assertEqual(records, [])
+        self.assertTrue(hidden)
+        self.assertEqual(calls["app"], 1)
+        self.assertEqual(calls["pc"], 1)  # Must not retry 4 times on KeyError('like')
+
+    def test_app_empty_success_survives_pc_transient_error(self) -> None:
+        cfg = TiebaConfig(max_retries=0, rate_limit_per_sec=10000.0, request_timeout=5.0)
+
+        class _Client:
+            async def get_follow_forums(self, id_arg, pn=1, rn=50):
+                return SimpleNamespace(objs=[], has_more=False, err=None)
+
+            async def get_follow_forums_pc(self, id_arg, pn=1, rn=50):
+                raise ConnectionError("pc endpoint hiccup")
+
+        async def run():
+            async with TiebaGateway(cfg, client_factory=_Client) as gw:
+                return await UserCollector(gw).fetch_follow_forums("tb.1.u1", 2756194062)
+
+        records, hidden = _run(run())
+        self.assertEqual(records, [])
+        self.assertTrue(hidden)
+
+    def test_unauthenticated_app_error_falls_back_immediately_to_pc(self) -> None:
+        cfg = TiebaConfig(max_retries=3, rate_limit_per_sec=10000.0, request_timeout=5.0)
+        calls = {"app": 0, "pc": 0}
+
+        class _Client:
+            async def get_follow_forums(self, id_arg, pn=1, rn=50):
+                calls["app"] += 1
+                return SimpleNamespace(
+                    objs=[], has_more=False,
+                    err=RuntimeError("(1, '用户未登录或登录失败，请更换账号或重试')"),
+                )
+
+            async def get_follow_forums_pc(self, id_arg, pn=1, rn=50):
+                calls["pc"] += 1
+                if id_arg == 2756194062:
+                    return SimpleNamespace(objs=[], has_more=False, err=KeyError("like"))
+                return SimpleNamespace(
+                    objs=[SimpleNamespace(fname="拉康", fid=815492, level=8, exp=625)],
+                    has_more=False, err=None,
+                )
+
+        async def run():
+            async with TiebaGateway(cfg, client_factory=_Client) as gw:
+                uc = UserCollector(gw)
+                r_hidden = await uc.fetch_follow_forums("tb.1.h", 2756194062)
+                r_public = await uc.fetch_follow_forums("tb.1.p", 6683252405)
+                return r_hidden, r_public
+
+        (rec_h, hid_h), (rec_p, hid_p) = _run(run())
+        self.assertEqual(rec_h, [])
+        self.assertTrue(hid_h)
+        self.assertEqual(len(rec_p), 1)
+        self.assertEqual(rec_p[0].fname, "拉康")
+        self.assertFalse(hid_p)
+        # Must fail fast on attempt 1 (2 users -> 2 app calls, NOT 8!)
+        self.assertEqual(calls["app"], 2)
+        self.assertEqual(calls["pc"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

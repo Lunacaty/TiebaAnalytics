@@ -121,11 +121,11 @@
   --ink-on-accent-start: #f5f0e1; --ink-on-accent-end: #e3d6b8;
 }
 [data-theme='winxp'] {
-  --ink-primary-start: #2d62b8; --ink-primary-end: #133369;
-  --ink-secondary-start: #497ac4; --ink-secondary-end: #264d87;
-  --ink-accent-start: #387fe6; --ink-accent-end: #1550a8;
-  --ink-muted-start: #5e88c2; --ink-muted-end: #395c8f;
-  --ink-on-accent-start: #f2f7ff; --ink-on-accent-end: #d6e7ff;
+  --ink-primary-start: #244066; --ink-primary-end: #142742;
+  --ink-secondary-start: #3c5980; --ink-secondary-end: #263f61;
+  --ink-accent-start: #3f6699; --ink-accent-end: #274875;
+  --ink-muted-start: #546e8f; --ink-muted-end: #3b5373;
+  --ink-on-accent-start: #f5f8fc; --ink-on-accent-end: #dde7f5;
 }
 [data-theme='1999'] {
   --ink-primary-start: #ede2cc; --ink-primary-end: #c9b48d;
@@ -162,42 +162,50 @@ input, textarea, select { color: var(--ink-primary-end); -webkit-text-fill-color
 
 h1, h2, h3, h4, h5, h6, p, label, small, .kpi-value { width: fit-content; max-width: 100%; }
 
-/* WinXP：侧栏是深蓝渐变，默认蓝色渐变字对比度不足。
-   侧栏内文字改为浅色渐变，并给激活项加白色描边提高辨识度。 */
+/* WinXP：侧栏为经典 Luna 深蓝渐变，使用高对比实心白字（避免透明渐变+阴影发虚） */
 [data-theme='winxp'] .sidebar .nav-item,
 [data-theme='winxp'] .sidebar h1,
 [data-theme='winxp'] .sidebar p,
 [data-theme='winxp'] .sidebar span,
-[data-theme='winxp'] .sidebar small,
 [data-theme='winxp'] .sidebar button span,
-[data-theme='winxp'] .sidebar .t-grad-muted,
 [data-theme='winxp'] .sidebar .t-grad-secondary,
 [data-theme='winxp'] .sidebar .t-grad-accent {
-  background-image: linear-gradient(96deg, #ffffff 0%, #dce8ff 100%);
-  -webkit-background-clip: text; background-clip: text;
-  color: transparent; -webkit-text-fill-color: transparent;
+  background-image: none;
+  color: #ffffff;
+  -webkit-text-fill-color: #ffffff;
+}
+[data-theme='winxp'] .sidebar small,
+[data-theme='winxp'] .sidebar .t-grad-muted {
+  background-image: none;
+  color: #dce9ff;
+  -webkit-text-fill-color: #dce9ff;
 }
 [data-theme='winxp'] .sidebar .nav-item {
-  text-shadow: 0 1px 1px rgba(0, 32, 84, 0.55);
+  text-shadow: 0 1px 1px rgba(0, 20, 64, 0.45);
 }
 [data-theme='winxp'] .sidebar .nav-item.active {
-  background: rgba(255, 255, 255, 0.28);
-  border-color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.85);
 }
 [data-theme='winxp'] .sidebar .nav-item:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.16);
 }
-/* 侧栏底部主题切换卡片在 WinXP 下是浅底，恢复深色字以免白字看不见 */
+/* 侧栏底部主题切换卡片在 WinXP 下是浅底，恢复深色字以免白字看不见；当前激活按钮恢复白字 */
 [data-theme='winxp'] .sidebar .card,
 [data-theme='winxp'] .sidebar .card span,
 [data-theme='winxp'] .sidebar .card p,
 [data-theme='winxp'] .sidebar .card button span {
   background-image: none;
   color: #102545; -webkit-text-fill-color: #102545;
+  text-shadow: none;
+}
+[data-theme='winxp'] .sidebar .card .btn-primary span {
+  background-image: none;
+  color: #ffffff; -webkit-text-fill-color: #ffffff;
 }
 [data-theme='winxp'] .sidebar .card .t-grad-muted,
 [data-theme='winxp'] .sidebar .card p.t-grad-muted {
-  color: #3a5b8c; -webkit-text-fill-color: #3a5b8c;
+  color: #325282; -webkit-text-fill-color: #325282;
 }
 
 /* 红白拼贴：激活导航项采用高反差朱红实底，内部文字切换为冷白微渐变以保持清晰可读 */

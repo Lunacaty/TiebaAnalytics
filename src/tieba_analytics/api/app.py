@@ -176,6 +176,18 @@ class CredentialRequest(BaseModel):
     stoken: str = Field("", description="百度贴吧 STOKEN cookie 值（可选）")
     proxy: str = Field("", description="HTTP 代理，如 http://127.0.0.1:7897（可选）")
 
+
+class LlmSettingsRequest(BaseModel):
+    """LLM 配置：留空的字段表示不修改。api_key 为空串表示清除密钥。"""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    provider: str = Field("", description="openai_compatible | gemini | ollama | offline")
+    base_url: str = Field("", description="API 基址，留空则按 provider 自动选择")
+    model: str = Field("", description="模型名，如 gpt-4o-mini")
+    api_key: str = Field("", description="API 密钥；传 __CLEAR__ 表示清除")
+    temperature: float = Field(-1.0, ge=-1.0, le=2.0)
+    timeout: float = Field(0.0, ge=0.0, le=600.0)
 class SqlRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -391,7 +403,7 @@ def create_app(
                 "无法连接贴吧接口（连接超时）。若本机开着代理，请在设置里填写代理地址，"
                 "或让代理放行 tiebac.baidu.com。"
             )
-        elif "like" in text or "无权" in text or "permission" in text:
+        elif "未登录" in text or "登录失败" in text or "like" in text or "无权" in text or "permission" in text:
             detail = (
                 "贴吧拒绝了关注吧接口（常见于未登录或 BDUSS 失效）。"
                 "请在设置里填写有效的 BDUSS 后重试。"
@@ -641,6 +653,70 @@ def create_app(
             "stoken_configured": bool(cfg.tieba.stoken),
             "proxy": cfg.tieba.proxy or "",
             "persisted": env_path.is_file(),
+        }
+
+    # ------------------------------------------------------------------ #
+    # settings: LLM
+    # ------------------------------------------------------------------ #
+    @app.get("/api/v1/settings/llm", tags=["meta"], summary="查询 LLM 配置")
+    def get_llm_settings() -> dict[str, Any]:
+        """只返回是否已配置密钥，不回显明文。"""
+        return {
+            "provider": cfg.llm.provider,
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "temperature": cfg.llm.temperature,
+            "timeout": cfg.llm.timeout,
+            "api_key_configured": bool(cfg.llm.api_key),
+            "is_configured": cfg.llm.is_configured,
+        }
+
+    @app.post("/api/v1/settings/llm", tags=["meta"], summary="设置 LLM 配置")
+    async def set_llm_settings(req: LlmSettingsRequest) -> dict[str, Any]:
+        """运行时更新 LLM 配置并重建 profiler，无需重启。"""
+        nonlocal profiler
+        if req.provider:
+            cfg.llm.provider = req.provider.strip().lower()
+        if req.base_url:
+            cfg.llm.base_url = req.base_url.strip()
+        if req.model:
+            cfg.llm.model = req.model.strip()
+        if req.api_key == "__CLEAR__":
+            cfg.llm.api_key = ""
+        elif req.api_key:
+            cfg.llm.api_key = req.api_key.strip()
+        if req.temperature >= 0:
+            cfg.llm.temperature = float(req.temperature)
+        if req.timeout > 0:
+            cfg.llm.timeout = float(req.timeout)
+        profiler = AIProfiler(cfg.llm)
+        env_path = Path(".env")
+        persisted = False
+        if env_path.is_file():
+            try:
+                keep = [
+                    ln for ln in env_path.read_text(encoding="utf-8").splitlines()
+                    if not ln.strip().startswith(("LLM_PROVIDER=", "LLM_BASE_URL=", "LLM_MODEL=", "LLM_API_KEY="))
+                ]
+                keep.append(f"LLM_PROVIDER={cfg.llm.provider}")
+                if cfg.llm.base_url:
+                    keep.append(f"LLM_BASE_URL={cfg.llm.base_url}")
+                keep.append(f"LLM_MODEL={cfg.llm.model}")
+                if cfg.llm.api_key:
+                    keep.append(f"LLM_API_KEY={cfg.llm.api_key}")
+                await asyncio.to_thread(env_path.write_text, "\n".join(keep) + "\n", encoding="utf-8")
+                persisted = True
+            except OSError as exc:
+                logger.warning("写入 .env 失败（LLM 配置仅本次运行生效）: %s", exc)
+        return {
+            "provider": cfg.llm.provider,
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "temperature": cfg.llm.temperature,
+            "timeout": cfg.llm.timeout,
+            "api_key_configured": bool(cfg.llm.api_key),
+            "is_configured": cfg.llm.is_configured,
+            "persisted": persisted,
         }
     @app.get("/health", tags=["meta"], summary="健康检查")
     def health() -> dict[str, str]:
@@ -1164,6 +1240,22 @@ def create_app(
                 )
             },
         )
+
+    @app.get(
+        "/api/v1/archive/users/{user_key:path}/activity",
+        tags=["archive"],
+        summary="用户发言时间线（主题帖 + 回复 + 楼中楼，分页）",
+    )
+    def archive_user_activity(
+        user_key: str,
+        kind: Literal["all", "thread", "reply", "comment"] = Query("all"),
+        limit: int = Query(20, ge=1, le=500),
+        offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
+    ) -> dict[str, Any]:
+        try:
+            return db.list_user_activity(user_key, kind=kind, limit=limit, offset=offset)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"User not found: {user_key}") from exc
     @app.get("/api/v1/archive/users/{user_key:path}", tags=["archive"], summary="用户档案详情")
     def archive_user(user_key: str) -> dict[str, Any]:
         detail = db.get_user_detail(user_key)

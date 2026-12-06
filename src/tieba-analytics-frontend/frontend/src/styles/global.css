@@ -27,11 +27,11 @@ html, body { margin: 0; padding: 0; min-height: 100%; font-family: var(--font-sa
 .nav-item.active { background: var(--accent-soft); border-color: var(--border-strong); font-weight: 600; }
 .main-stage { padding: 20px 26px 48px; max-width: 1440px; width: 100%; margin: 0 auto; }
 .card { position: relative; background: var(--surface-card); backdrop-filter: blur(14px); border: 1px solid var(--border-subtle); border-radius: var(--card-radius); box-shadow: var(--card-shadow); padding: 18px 20px; transition: transform 0.3s, border-color 0.3s, box-shadow 0.3s; animation: cardEnter 0.42s cubic-bezier(.22,1,.36,1) both; }
-[data-theme='winxp'] { --bg-canvas:#3a6ea5; --surface-card:#ece9d8; --surface-elevated:#f5f3ea; --accent-solid:#0054e3; }
-[data-theme='winxp'] .sidebar { background:linear-gradient(180deg,#7ba2e7 0%,#6375d6 100%); border-right:2px solid #003c9d; backdrop-filter:none; }
-[data-theme='winxp'] .card { backdrop-filter:none; background:#ece9d8; border:2px solid #0054e3; border-top:24px solid #0054e3; box-shadow:2px 3px 0 rgba(0,28,84,0.36); }
-[data-theme='winxp'] .btn { background:linear-gradient(180deg,#ffffff 0%,#e4e1d4 100%); border:1px solid #003c74; border-radius:3px; }
-[data-theme='winxp'] .btn-primary { background:linear-gradient(180deg,#3c8cf5 0%,#0054e3 55%,#0043b8 100%); border:1px solid #00328a; }
+[data-theme='winxp'] { --bg-canvas:#6b84a3; --surface-card:#ece9d8; --surface-elevated:#f5f3ea; --accent-solid:#3f6391; --border-subtle:rgba(63,99,145,0.28); --border-strong:rgba(63,99,145,0.58); }
+[data-theme='winxp'] .sidebar { background:linear-gradient(180deg,#3d5c84 0%,#2d4669 100%); border-right:2px solid #243b59; backdrop-filter:none; }
+[data-theme='winxp'] .card { backdrop-filter:none; background:#ece9d8; border:1.5px solid #4d6d96; border-top:18px solid #486891; box-shadow:2px 3px 0 rgba(20,38,66,0.28); }
+[data-theme='winxp'] .btn { background:linear-gradient(180deg,#ffffff 0%,#e4e1d4 100%); border:1px solid #3c5678; border-radius:3px; }
+[data-theme='winxp'] .btn-primary { background:linear-gradient(180deg,#597fae 0%,#3f6391 55%,#355580 100%); border:1px solid #2b4568; }
 [data-theme='pixel-art'] .card { border-width: 2px; }
 /* 红白拼贴主题：去玻璃模糊、硬边高反差纸片层叠、斜切红胶带与版画实心错位阴影 */
 [data-theme='collage'] .sidebar { background: #faf7f2; backdrop-filter: none; border-right: 3px solid #161414; border-top: 6px solid #d91e26; }
@@ -101,3 +101,41 @@ html, body { margin: 0; padding: 0; min-height: 100%; font-family: var(--font-sa
   .sidebar { position: static; height: auto; }
   .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
 }
+
+/* ------------------------------------------------------------------ */
+/* 主题化滚动条：颜色取自当前主题变量，避免默认灰色滚动条破坏观感      */
+/* ------------------------------------------------------------------ */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--accent-solid) 55%, transparent) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--accent-solid) 42%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--accent-solid) 72%, transparent);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 长内容容器：滚动条只在需要时出现，并与卡片圆角贴合 */
+.scroll-host {
+  scrollbar-gutter: stable;
+}
+

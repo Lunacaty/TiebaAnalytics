@@ -249,6 +249,40 @@ export class TiebaAnalyticsClient {
     return this.request('/api/v1/settings/credentials', { method: 'POST', body: JSON.stringify({ bduss, stoken, proxy }) });
   }
 
+  /** 用户发言时间线：主题帖 + 回复 + 楼中楼合并，支持分页。 */
+  async userActivity(
+    userKey: string,
+    kind: 'all' | 'thread' | 'reply' | 'comment' = 'all',
+    limit = 20,
+    offset = 0,
+  ): Promise<{ user_key: string; kind: string; total: number; limit: number; offset: number; items: Array<Record<string, unknown>> }> {
+    if (this.config.demoMode) {
+      return { user_key: userKey, kind, total: 0, limit, offset, items: [] };
+    }
+    return this.request(`/api/v1/archive/users/${encodeURIComponent(userKey)}/activity`, {}, { kind, limit, offset });
+  }
+
+  /** 查询 LLM 配置（不回显 api_key，只回布尔）。 */
+  async getLlmSettings(): Promise<{
+    provider: string; base_url: string; model: string;
+    temperature: number; timeout: number;
+    api_key_configured: boolean; is_configured: boolean;
+  }> {
+    if (this.config.demoMode) {
+      return { provider: 'offline', base_url: '', model: '', temperature: 0.2, timeout: 60, api_key_configured: false, is_configured: false };
+    }
+    return this.request('/api/v1/settings/llm');
+  }
+
+  /** 保存 LLM 配置；api_key 传 __CLEAR__ 表示清除。 */
+  async saveLlmSettings(payload: {
+    provider?: string; base_url?: string; model?: string;
+    api_key?: string; temperature?: number; timeout?: number;
+  }): Promise<{ is_configured: boolean; persisted: boolean; api_key_configured: boolean }> {
+    if (this.config.demoMode) return { is_configured: false, persisted: false, api_key_configured: false };
+    return this.request('/api/v1/settings/llm', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
   async archiveUserDetail(userKey: string): Promise<Record<string, unknown>> {
     if (this.config.demoMode) return MOCK_DATA.userCollect.report as unknown as Record<string, unknown>;
     return this.request(`/api/v1/archive/users/${encodeURIComponent(userKey)}`);

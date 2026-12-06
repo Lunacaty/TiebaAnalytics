@@ -189,55 +189,130 @@ class AIProfiler:
         *,
         max_sample_texts: int = 60,
     ) -> str:
-        """Render the exact prompt an LLM would receive, as a portable Markdown doc.
+        """Render a self-contained briefing the user can paste into any chat AI.
 
-        Used when no LLM is configured: the user copies/exports this document and
-        pastes it into any chat model. Sampling is bounded so the doc stays a
-        reasonable size even for very active users.
+        This is NOT an LLM prompt payload: it is a human-readable dossier
+        (profile, followed forums, quantitative indicators, threads, replies)
+        followed by a request for a plain-language analysis report. The user
+        pastes it into a chat model and reads the answer directly, so the
+        document must never ask for JSON.
         """
         payload = self._build_user_prompt_payload(
             dataset, report, max_sample_texts=max_sample_texts
         )
-        payload_json = json.dumps(payload, ensure_ascii=False, indent=2)
-        display = dataset.profile.display_name
-        lines = [
-            f"# 用户画像分析任务 · {display}",
-            "",
-            "> 本文件由 Tieba Analytics 生成。当前未配置 LLM，因此把完整提示词导出为 Markdown：",
-            "> 你可以直接把全文粘给任意对话式 AI，也可以保存为文件后上传。请让 AI 仅输出 JSON。",
-            "",
-            "---",
-            "",
-            "## 一、系统提示词（System Prompt）",
-            "",
-            "把下面整段作为 system 消息，或作为对话的第一条消息发送。",
-            "",
-            "```text",
-            USER_PROFILE_SYSTEM_PROMPT,
-            "```",
-            "",
-            "## 二、数据载荷（User Message）",
-            "",
-            "把下面整段作为 user 消息发送。其中的统计指标与抽样文本是分析依据。",
-            "",
-            "```text",
-            _wrap_untrusted(payload_json),
-            "```",
-            "",
-            "## 三、数据说明",
-            "",
-            f"- 主题帖抽样：{len(payload['sample_threads'])} 条",
-            f"- 回复/楼中楼抽样：{len(payload['sample_posts'])} 条",
-            f"- 全部主题帖：{len(dataset.threads)} 条；全部回复/楼中楼：{len(dataset.posts)} 条",
-            "- 抽样方式：主题帖与回复按配额取前 N 条，配额在两侧之间均分，",
-            "  回复至少保留一半配额，避免活跃回复者被主题帖挤掉。",
-            "",
-            "## 四、输出要求",
-            "",
-            "请严格按系统提示词中的 JSON Schema 输出，不要包含任何额外说明文字。",
-            "",
+        prof = dataset.profile
+        lines: list[str] = []
+        add = lines.append
+
+        add(f"# 贴吧用户分析简报：{prof.display_name}")
+        add("")
+        add("> 说明：本文件由 Tieba Analytics 自动整理，是一份**分析素材 + 任务说明**。")
+        add("> 把全文复制给任意对话式 AI，它会直接给出中文分析报告（不是 JSON）。")
+        add("")
+
+        add("## 一、需要你完成的任务")
+        add("")
+        add("请阅读下面全部素材，输出一份**给你自己阅读的中文分析报告**，要求：")
+        add("")
+        add("1. 用自然语言分节撰写，**不要输出 JSON、不要输出代码块、不要输出表格数据本身**。")
+        add("2. 结构建议：① 人物概览 ② 兴趣圈层与社群归属 ③ 话语风格与互动方式")
+        add("   ④ 作息与活跃节律 ⑤ 在社群中的位置与影响力 ⑥ 结论的局限性与不确定性。")
+        add("3. 每个判断都要指出依据（例如「关注吧前三是 X/Y/Z，说明…」）。")
+        add("4. 不要编造素材中没有的信息（真实姓名、职业、精确住址等）。")
+        add("5. 明确指出样本量与观察窗口带来的偏差。")
+        add("")
+
+        add("## 二、用户基础资料")
+        add("")
+        rows = [
+            ("昵称", prof.display_name),
+            ("用户名", prof.user_name or "（未公开）"),
+            ("性别", {"male": "男", "female": "女"}.get(prof.gender, "未公开")),
+            ("吧龄", f"{prof.age:.1f} 年" if prof.age else "未获取"),
+            ("IP 属地", prof.ip_location or "未公开"),
+            ("发帖总数", str(prof.post_num)),
+            ("主题帖数", str(prof.thread_num)),
+            ("粉丝 / 关注", f"{prof.fan_num} / {prof.follow_num}"),
+            ("关注吧数量", str(prof.forum_num)),
+            ("个性签名", (prof.sign or "（空）")[:120]),
         ]
+        for label, value in rows:
+            add(f"- **{label}**：{value}")
+        add("")
+
+        add("## 三、关注贴吧（成分来源）")
+        add("")
+        top_forums = report.top_followed_forums[:20]
+        if top_forums:
+            add("按经验值排序的前 20 个关注吧（等级 / 经验）：")
+            add("")
+            for i, f in enumerate(top_forums, 1):
+                add(f"{i}. {f['fname']}　Lv.{f['level']}　经验 {f['exp']}")
+        else:
+            add("（该用户的关注吧列表未公开或未采集到）")
+        add("")
+
+        add("## 四、定量指标")
+        add("")
+        td = report
+        add("**兴趣结构**")
+        add(f"- 关注吧兴趣熵：{td.forum_interest_entropy:.3f}　均匀度：{td.forum_interest_evenness:.3f}")
+        add(f"- 经验集中度（Gini / HHI）：{td.forum_exp_gini:.3f} / {td.forum_exp_hhi:.3f}")
+        add("")
+        add("**活跃节律**")
+        add(f"- 采集到主题帖 {td.total_collected_threads} 条、回复 {td.total_collected_posts} 条")
+        add(f"- 楼中楼占比：{td.comment_ratio:.1%}　夜间发言占比：{td.nocturnal_ratio:.1%}")
+        peak = f"{td.peak_hour_cst}:00" if td.peak_hour_cst is not None else "未识别"
+        add(f"- 活跃峰值时段（CST）：{peak}　爆发指数：{td.burstiness:.2f}")
+        add(f"- 活跃跨度：{td.active_span_days:.0f} 天")
+        add("")
+        add("**文本特征**")
+        add(f"- 词汇丰富度 TTR：{td.type_token_ratio:.3f}")
+        add(f"- 提问率 {td.question_rate:.1%}　感叹率 {td.exclamation_rate:.1%}　图文率 {td.rich_media_rate:.1%}")
+        kws = "、".join(f"{w}({c})" for w, c in td.top_keywords[:15]) or "（无）"
+        add(f"- 高频词（次数）：{kws}")
+        add("")
+        add("**社交资本**")
+        add(f"- 主题帖平均浏览/回复/赞同：{td.avg_thread_views:.0f} / {td.avg_thread_replies:.1f} / {td.avg_thread_agree:.1f}")
+        add(f"- 关注 {td.following_count} · 粉丝 {td.follower_count} · 互关 {td.mutual_follow_count}")
+        add(f"- 粉关比 {td.follower_following_ratio:.2f}　互关率 {td.reciprocity_rate:.1%}")
+        add("")
+
+        threads = payload.get("sample_threads") or []
+        add(f"## 五、主题帖样本（共 {len(dataset.threads)} 条，此处列出 {len(threads)} 条）")
+        add("")
+        if threads:
+            for i, t in enumerate(threads, 1):
+                add(f"### {i}. 【{t.get('fname') or '未知吧'}】{t.get('title') or '（无标题）'}")
+                add(f"- 回复 {t.get('reply_num', 0)} · 赞同 {t.get('agree', 0)}")
+                body = (t.get("text") or "").strip()
+                if body:
+                    add(f"- 正文摘录：{body}")
+                add("")
+        else:
+            add("（未采集到主题帖，或该用户只回复不发帖）")
+            add("")
+
+        posts = payload.get("sample_posts") or []
+        add(f"## 六、回复与楼中楼样本（共 {len(dataset.posts)} 条，此处列出 {len(posts)} 条）")
+        add("")
+        if posts:
+            for i, p in enumerate(posts, 1):
+                kind = "楼中楼" if p.get("is_comment") else "回复"
+                where = p.get("thread_title") or "（未知主题帖）"
+                add(f"{i}. 【{p.get('fname') or '未知吧'} · {kind}】在《{where}》中：")
+                add(f"   {(p.get('text') or '').strip()}")
+            add("")
+        else:
+            add("（未采集到回复或楼中楼）")
+            add("")
+
+        add("---")
+        add("")
+        add("以上即为全部分析素材。请直接输出中文分析报告，再次强调：**不要输出 JSON**。")
+        add("")
         return "\n".join(lines)
+
     async def analyze_forum(self, report: ForumAnalyticsReport) -> dict[str, Any]:
         payload = {
             "meta": report.meta.to_dict(),

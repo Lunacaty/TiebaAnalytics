@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 #: Answers that will not change on retry (missing forum/user, no permission).
 _PERMANENT_ERROR_HINTS = ("不存在", "已被封", "无权", "not exist", "banned")
 
+#: Auth/login errors that will not change on retry with the same credentials,
+#: but are NOT permanent user/forum errors (callers may still fall back to
+#: unauthenticated endpoints such as get_follow_forums_pc).
+_NO_RETRY_ERROR_HINTS = ("未登录", "登录失败")
+
 #: 允许以软错误对象返回（不重试）的上游提示。网关放行与 user_collector 的
 #: 隐私判定必须共用同一份——两处不一致会把「无权/不存在」误记成公开 0 关注。
 SOFT_ERROR_HINTS = (
@@ -32,6 +37,10 @@ class UpstreamCollectionError(RuntimeError):
 
 class _PermanentUpstreamError(UpstreamCollectionError):
     """Upstream answered with a terminal business error; retrying is pointless."""
+
+
+class _NoRetryUpstreamError(UpstreamCollectionError):
+    """Upstream error that should fail fast without retries, but still allow endpoint fallback."""
 
 
 T = TypeVar("T")
@@ -286,6 +295,11 @@ class TiebaGateway:
                     )
                     err = getattr(res, "err", None)
                     if err is not None:
+                        # aiotieba's PcFollowForums.from_json reads data["like"]
+                        # unconditionally; Tieba omits "like" when priv_sets.like == 3
+                        # (user hid their followed forums), producing KeyError('like').
+                        if allow_soft_errors and isinstance(err, KeyError) and err.args == ("like",):
+                            return res
                         # Only explicitly opted-in privacy/follow lookups may
                         # receive a soft error object; all other callers must
                         # treat it as an upstream failure (never an empty page).
@@ -298,11 +312,13 @@ class TiebaGateway:
                             raise _PermanentUpstreamError(
                                 f"上游接口返回永久错误: {err}"
                             )
+                        if any(k in err_text for k in _NO_RETRY_ERROR_HINTS):
+                            raise _NoRetryUpstreamError(f"上游接口返回未登录错误: {err}")
                         if isinstance(err, BaseException):
                             raise UpstreamCollectionError(f"上游接口返回错误: {err}") from err
                         raise UpstreamCollectionError(f"上游接口返回错误对象: {err!r}")
                     return res
-                except (_PermanentUpstreamError, asyncio.CancelledError):
+                except (_PermanentUpstreamError, _NoRetryUpstreamError, asyncio.CancelledError):
                     raise
                 except json.JSONDecodeError as exc:
                     # aiotieba surfaces a truncated / non-JSON upstream body

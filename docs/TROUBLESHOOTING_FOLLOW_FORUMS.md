@@ -335,3 +335,20 @@ fake IPv6     2001:2::xx   （tiebac=2001:2::69,  tieba=2001:2::6d）
 2. 解决第 6.1 的 302：确认 `get_rank_users` 在当前 BDUSS 下是否正常。
 3. 决定长期方案（A 上游提交 / B 自建薄封装 / C 换 HTTP 客户端）。
 4. 若采纳 B：把 patch 收敛到 `gateway.py` 内部，不 monkeypatch 全局。
+
+---
+
+## 12. 最终修复记录（已合入）
+
+已采纳第 6.2 节 **方案 B（按实例薄封装，不做全局 monkeypatch）** 完成修复：
+
+1. **按实例替换发送层（`src/tieba_analytics/collector/gateway.py`）**：
+   - 新增 `_SessionNetCore`，仅在 `TiebaGateway.__aenter__` 创建真实 `aiotieba.Client` 时替换该实例的 `client._http_core.net_core`，完全不触碰全局 `aiotieba.core.net.NetCore.req2res`。
+   - 内部使用独立 `aiohttp.ClientSession` + `TCPConnector(ssl=SSLContext(CERT_NONE, check_hostname=False), family=socket.AF_UNSPEC)` + `cookie_jar=DummyCookieJar()` + `trust_env=False`，同时兼容干净直连网络与 TUN + fake-IP 代理隧道。
+   - 完整保留 `request.body`（表单 `BytesPayload` 与 protobuf `MultipartWriter`）与 `Cookie` 请求头；自动清理 `Content-Length` 与与目标 URL 一致的 `Host` 头，避免重定向或 multipart 冲突。
+   - 统一开启 `allow_redirects=True`，同步解决第 6.1 节中原生 `NetCore` 对 `tieba.baidu.com/f/like/furank` 302 跳转直接报错的问题。
+   - 在 `TiebaGateway.__aenter__` 传递与 `request_timeout` 联动的 `aiotieba.TimeoutConfig`，并在 `__aexit__` 的 `finally` 中安全关闭 `ClientSession`。
+2. **修复 502 提示序列化缺陷（`src/tieba_analytics/api/app.py`）**：
+   - 修复 `_upstream_failure` 中多行字符串误加逗号导致 `detail` 变成 JSON 数组（tuple）而非字符串的问题。
+3. **新增回归测试（`tests/test_gateway_transport.py`）**：
+   - 覆盖无全局 monkeypatch、SSLContext 与 `AF_UNSPEC` 校验、本地 HTTP 服务 302 重定向跟随、Cookie 透传、表单与 protobuf 请求体保留、代理参数透传与 `__aexit__` 资源释放。

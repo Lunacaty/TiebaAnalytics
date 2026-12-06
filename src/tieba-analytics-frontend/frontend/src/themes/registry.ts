@@ -2,7 +2,7 @@ export type ActiveThemeId =
   | 'jasmine' | 'hydrangea' | 'ink-wash' | 'snow-night'
   | 'sketch' | 'collage' | 'parchment' | 'ukiyo-e'
   | 'cosmos' | 'cyberpunk' | 'vaporwave' | 'modern-tech'
-  | 'adventure' | 'anime-fantasy' | 'chibi' | 'pixel-art' | 'egyptian' | 'winxp';
+  | 'adventure' | 'anime-fantasy' | 'chibi' | 'pixel-art' | 'egyptian' | 'winxp' | '1999';
 
 export interface TextGradientPair {
   start: string;
@@ -89,15 +89,15 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'collage', name: '红白拼贴', enName: 'Red-White Collage', category: '纸艺手绘', mode: 'light',
-    tagline: '杂志先锋拼贴美学，撕纸赤红切块、网点波普与邮戳胶带层次',
-    previewSwatches: ['#faf5f3', '#c92a2a', '#260d0d'],
+    tagline: '高反差朱红与冷白撕纸拼贴、波普网点、斜切胶带与硬边版画投影',
+    previewSwatches: ['#f5f1ea', '#d91e26', '#161414'],
     textGradients: {
-      primary: { start: '#9e3838', end: '#521818' },
-      secondary: { start: '#a85252', end: '#612a2a' },
-      accent: { start: '#e34b4b', end: '#a81c1c' },
-      muted: { start: '#b06868', end: '#6e3b3b' },
+      primary: { start: '#3d3436', end: '#141011' },
+      secondary: { start: '#5c4b4e', end: '#2e2426' },
+      accent: { start: '#e62e34', end: '#a61217' },
+      muted: { start: '#7a6366', end: '#4a3a3c' },
     },
-    chartPalette: ['#c92a2a', '#242021', '#e05a47', '#6e2124', '#8f3838', '#4a3d3f'],
+    chartPalette: ['#d91e26', '#181516', '#f04438', '#8c1218', '#544a4c', '#b8252c'],
   },
   {
     id: 'parchment', name: '羊皮纸', enName: 'Antique Parchment', category: '纸艺手绘', mode: 'light',
@@ -242,5 +242,17 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
       muted: { start: '#5e88c2', end: '#395c8f' },
     },
     chartPalette: ['#1e60c4', '#3c9638', '#d46b24', '#7a4db8', '#248ea6', '#c43b3b'],
+  },
+  {
+    id: '1999', name: '1999', enName: 'Reverse: 1999', category: '复古经典', mode: 'dark',
+    tagline: '重返未来复古神秘学、鎏金星盘纺轮、箱中暖褐暗房与逆升暴雨雨丝',
+    previewSwatches: ['#13100d', '#c99a4b', '#ede2cc'],
+    textGradients: {
+      primary: { start: '#ede2cc', end: '#c9b48d' },
+      secondary: { start: '#d9ccb4', end: '#ab9978' },
+      accent: { start: '#f0c97a', end: '#c9963e' },
+      muted: { start: '#bfb29b', end: '#8f816a' },
+    },
+    chartPalette: ['#d4a24c', '#c2523e', '#4b8a78', '#8c6bb8', '#c97b4b', '#6d94b5'],
   },
 ];

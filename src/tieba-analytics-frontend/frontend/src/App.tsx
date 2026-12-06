@@ -200,7 +200,7 @@ export const App: React.FC = () => {
           </nav>
 
           <div className="card" style={{ padding: 12 }}>
-            <p className="t-grad-muted" style={{ margin: '0 0 8px', fontSize: 11.5 }}>全部 18 套满幅 SVG 主题</p>
+            <p className="t-grad-muted" style={{ margin: '0 0 8px', fontSize: 11.5 }}>全部 {ACTIVE_THEMES.length} 套满幅 SVG 主题</p>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, maxHeight: 178, overflowY: 'auto' }}>
               {ACTIVE_THEMES.map((t) => (
                 <button key={t.id} className={`btn ${themeId === t.id ? 'btn-primary' : ''}`} style={{ padding: '6px 8px', fontSize: 11.5 }} onClick={() => setThemeId(t.id)}>

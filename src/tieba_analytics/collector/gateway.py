@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import random
+import socket
+import ssl
 import time
 from typing import Any, Callable, Coroutine, TypeVar
 
@@ -33,6 +35,128 @@ class _PermanentUpstreamError(UpstreamCollectionError):
 
 
 T = TypeVar("T")
+
+
+def _build_permissive_ssl_context() -> ssl.SSLContext:
+    """Create a real SSLContext for aiohttp proxy CONNECT + TLS handshakes.
+
+    Passing ``ssl=False`` to aiohttp fails with ``ClientConnectorError`` after
+    an HTTP proxy CONNECT tunnel is established; a concrete ``SSLContext`` with
+    verification disabled works reliably both direct and through proxies.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+class _SessionNetCore:
+    """Per-client replacement for ``aiotieba.core.net.NetCore`` using ``aiohttp.ClientSession``.
+
+    Installed only on the ``aiotieba.Client`` instance owned by a ``TiebaGateway``
+    (never monkeypatching ``NetCore`` globally):
+    - Uses ``family=socket.AF_UNSPEC`` instead of aiotieba's hardcoded ``AF_INET``,
+      preventing hangs under TUN + fake-IP proxies (e.g. Clash) on ``tiebac.baidu.com``.
+    - Routes requests through ``aiohttp.ClientSession`` with an explicit ``SSLContext``
+      and ``trust_env=False`` so both direct networks and explicit HTTP proxies work.
+    - Enables ``allow_redirects=True`` so benign 302 redirects on ``tieba.baidu.com``
+      (such as ``/f/like/furank``) succeed instead of raising ``HTTPStatusError(302)``.
+    """
+
+    def __init__(self, base_net_core: Any, *, total_timeout: float = 30.0) -> None:
+        self._base = base_net_core
+        self.connector = base_net_core.connector
+        self.proxy = base_net_core.proxy
+        self.timeout = base_net_core.timeout
+        self._total_timeout = max(float(total_timeout), 10.0)
+        self._session: Any = None
+        self._lock = asyncio.Lock()
+
+    def _ensure_session(self) -> Any:
+        import aiohttp
+
+        if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(
+                ssl=_build_permissive_ssl_context(),
+                family=socket.AF_UNSPEC,
+                limit=0,
+                keepalive_timeout=getattr(self.timeout, "http_keepalive", 30.0),
+                ttl_dns_cache=getattr(self.timeout, "dns_ttl", 600),
+            )
+            self._session = aiohttp.ClientSession(
+                connector=connector,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                trust_env=False,
+            )
+        return self._session
+
+    @staticmethod
+    def _sanitize_headers(request: Any) -> dict[str, str]:
+        req_host = (getattr(request.url, "host", None) or "").lower()
+        req_host_port = f"{req_host}:{request.url.port}" if getattr(request.url, "port", None) else req_host
+        headers: dict[str, str] = {}
+        for key, value in request.headers.items():
+            lower = key.lower()
+            # aiohttp recalculates Content-Length from `data`; forwarding a stale
+            # value can conflict with MultipartWriter or redirects.
+            if lower == "content-length":
+                continue
+            # Drop default Host header matching the target URL so cross-host 302
+            # redirects compute the new Host automatically.
+            if lower == "host" and value.lower() in (req_host, req_host_port):
+                continue
+            headers[key] = value
+        return headers
+
+    async def req2res(self, request: Any, read_until_eof: bool = True) -> Any:
+        import aiohttp
+
+        del read_until_eof  # ClientSession manages response framing automatically.
+        session = self._ensure_session()
+        proxy_url = getattr(request, "proxy", None) or getattr(self.proxy, "url", None)
+        proxy = str(proxy_url) if proxy_url is not None else None
+        proxy_auth = getattr(request, "proxy_auth", None) or getattr(self.proxy, "auth", None)
+        headers = self._sanitize_headers(request)
+        body = request.body
+        data = body if body else None
+        client_timeout = aiohttp.ClientTimeout(
+            total=self._total_timeout,
+            sock_connect=min(self._total_timeout, 15.0),
+            sock_read=self._total_timeout,
+        )
+        # 共享 session 在高并发下会互相干扰（实测并发 4 时 8/10 成员失败，
+        # 串行则 0 失败）。aiohttp 的连接池与 aiotieba 的一次性请求语义不匹配，
+        # 这里串行化发送，代价可接受（请求本身还是并发的，只在发送段排队）。
+        async with self._lock:
+            return await session.request(
+                request.method,
+                request.url,
+                headers=headers,
+                data=data,
+                proxy=proxy,
+                proxy_auth=proxy_auth,
+                allow_redirects=True,
+                timeout=client_timeout,
+            )
+
+    async def send(self, request: Any, headers_checker: Any = None) -> bytes:
+        if headers_checker is None:
+            from aiotieba.core.net import check_status_code
+
+            headers_checker = check_status_code
+
+        response = await self.req2res(request, True)
+        try:
+            headers_checker(response)
+            return await response.read()
+        finally:
+            response.release()
+
+    async def aclose(self) -> None:
+        session = self._session
+        self._session = None
+        if session is not None and not session.closed:
+            await session.close()
 
 
 class AsyncRateLimiter:
@@ -70,16 +194,24 @@ class TiebaGateway:
         self.config = config or TiebaConfig()
         self._client_factory = client_factory
         self._client: Any = None
+        self._session_net_core: _SessionNetCore | None = None
         self._semaphore = asyncio.Semaphore(max(1, self.config.max_concurrency))
         self._limiter = AsyncRateLimiter(self.config.rate_limit_per_sec)
 
     async def __aenter__(self) -> "TiebaGateway":
-        if self._client_factory is not None:
+        is_real_client = self._client_factory is None
+        if not is_real_client:
             self._client = self._client_factory()
         else:
             import aiotieba  # Lazy import so offline/mocked tests run without aiotieba
 
-            kwargs: dict[str, Any] = {}
+            timeout_sec = max(float(self.config.request_timeout), 10.0)
+            kwargs: dict[str, Any] = {
+                "timeout": aiotieba.TimeoutConfig(
+                    http_connect=min(timeout_sec, 15.0),
+                    http_read=timeout_sec,
+                ),
+            }
             if self.config.bduss:
                 kwargs["BDUSS"] = self.config.bduss
             if self.config.stoken:
@@ -94,21 +226,38 @@ class TiebaGateway:
             except BaseException:
                 self._client = None
                 raise
+
+        if is_real_client:
+            http_core = getattr(self._client, "_http_core", None)
+            base_net_core = getattr(http_core, "net_core", None)
+            if http_core is not None and base_net_core is not None:
+                session_net_core = _SessionNetCore(
+                    base_net_core,
+                    total_timeout=max(float(self.config.request_timeout), 15.0),
+                )
+                http_core.net_core = session_net_core
+                self._session_net_core = session_net_core
+
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         client = self._client
+        session_net_core = self._session_net_core
         self._client = None
-        if client is None:
-            return
+        self._session_net_core = None
         try:
-            if hasattr(client, "__aexit__"):
-                await client.__aexit__(exc_type, exc, tb)
-            elif hasattr(client, "close"):
-                await client.close()
-        except BaseException:
-            logger.warning("failed to close aiotieba client", exc_info=True)
-            raise
+            if session_net_core is not None:
+                await session_net_core.aclose()
+        finally:
+            if client is not None:
+                try:
+                    if hasattr(client, "__aexit__"):
+                        await client.__aexit__(exc_type, exc, tb)
+                    elif hasattr(client, "close"):
+                        await client.close()
+                except BaseException:
+                    logger.warning("failed to close aiotieba client", exc_info=True)
+                    raise
 
     @property
     def client(self) -> Any:

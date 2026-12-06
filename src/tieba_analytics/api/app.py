@@ -388,17 +388,17 @@ def create_app(
         # 笼统的「请稍后重试」会让人反复重试却不知道要改什么。
         if "timeout" in text or "连接" in text or "connection" in text:
             detail = (
-                "无法连接贴吧接口（连接超时）。若本机开着代理，请在设置里填写代理地址，",
+                "无法连接贴吧接口（连接超时）。若本机开着代理，请在设置里填写代理地址，"
                 "或让代理放行 tiebac.baidu.com。"
             )
         elif "like" in text or "无权" in text or "permission" in text:
             detail = (
-                "贴吧拒绝了关注吧接口（常见于未登录或 BDUSS 失效）。",
+                "贴吧拒绝了关注吧接口（常见于未登录或 BDUSS 失效）。"
                 "请在设置里填写有效的 BDUSS 后重试。"
             )
         elif "失败过多" in text or "抓取失败" in text:
             detail = (
-                "成员资料抓取失败过多，已中止以保留断点。",
+                "成员资料抓取失败过多，已中止以保留断点。"
                 "通常是网络不稳定或凭证失效，请检查代理与 BDUSS 后重试。"
             )
         else:

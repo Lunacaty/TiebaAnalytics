@@ -6,7 +6,7 @@ interface ThemeStageProps {
 }
 
 /**
- * Full-canvas, multi-zone animated SVG ambient stage for ALL 18 themes.
+ * Full-canvas, multi-zone animated SVG ambient stage for ALL 19 themes.
  * Uses raw SVG markup keyed by theme id so every theme has bespoke layered artwork.
  */
 const STAGE_SVG: Record<ActiveThemeId, string> = {
@@ -42,9 +42,43 @@ const STAGE_SVG: Record<ActiveThemeId, string> = {
     <circle cx="1285" cy="120" r="32" fill="#f7e29c" stroke="#3565a8" stroke-width="2.4" stroke-dasharray="7 4" opacity="0.45"/>
   </svg>`,
   collage: `<svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%">
-    <polygon points="0,0 340,0 265,110 0,84" fill="#c92a2a" opacity="0.14"/>
-    <polygon points="0,715 390,775 340,900 0,900" fill="#c92a2a" opacity="0.16"/>
-    <polygon points="1040,795 1440,730 1440,900 990,900" fill="#242021" opacity="0.09"/>
+    <defs>
+      <pattern id="colRedDots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.1" fill="#d91e26" opacity="0.22"/></pattern>
+      <pattern id="colInkDots" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.4" fill="#161414" opacity="0.16"/></pattern>
+      <pattern id="colHatch" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(-32)"><line x1="0" y1="0" x2="0" y2="12" stroke="#d91e26" stroke-width="2" opacity="0.18"/></pattern>
+    </defs>
+    <!-- Halftone & newsprint collage backing strips -->
+    <polygon points="960,0 1440,0 1440,360 1120,275" fill="url(#colRedDots)"/>
+    <polygon points="0,540 460,640 390,900 0,900" fill="url(#colInkDots)"/>
+    <polygon points="1060,620 1440,560 1440,900 980,900" fill="url(#colHatch)"/>
+    <!-- Top-left jagged torn crimson & white paper strata -->
+    <polygon points="0,0 412,0 386,28 368,46 346,72 325,94 282,126 244,118 205,134 156,115 98,132 45,112 0,124" fill="#161414" opacity="0.16" transform="translate(8,8)"/>
+    <polygon points="0,0 412,0 386,28 368,46 346,72 325,94 282,126 244,118 205,134 156,115 98,132 45,112 0,124" fill="#d91e26" opacity="0.86"/>
+    <polygon points="0,0 260,0 236,34 214,52 178,64 134,54 88,70 38,56 0,68" fill="#ffffff" stroke="#161414" stroke-width="2.2"/>
+    <!-- Top-right cutout paper patch + red postmark stamp + masking tape -->
+    <g style="transform-origin:1280px 140px;animation:collageDrift 11s ease-in-out infinite">
+      <polygon points="1165,36 1425,18 1435,215 1388,202 1342,222 1296,208 1245,226 1192,208 1152,218" fill="#161414" opacity="0.85" transform="translate(9,9)"/>
+      <polygon points="1165,36 1425,18 1435,215 1388,202 1342,222 1296,208 1245,226 1192,208 1152,218" fill="#ffffff" stroke="#161414" stroke-width="2.4"/>
+      <polygon points="1200,66 1396,54 1388,128 1192,138" fill="#d91e26" opacity="0.90"/>
+      <circle cx="1352" cy="172" r="34" fill="none" stroke="#d91e26" stroke-width="3" stroke-dasharray="8 4"/>
+      <circle cx="1352" cy="172" r="22" fill="none" stroke="#161414" stroke-width="1.6"/>
+      <rect x="1136" y="42" width="76" height="18" fill="#d91e26" opacity="0.72" stroke="#161414" stroke-width="1.4" transform="rotate(-24 1174 51)"/>
+    </g>
+    <!-- Bottom-left bold torn crimson banner & white paper scrap -->
+    <polygon points="0,685 72,698 136,680 202,712 276,702 356,742 422,732 456,778 418,836 392,900 0,900" fill="#161414" opacity="0.22" transform="translate(8,-6)"/>
+    <polygon points="0,685 72,698 136,680 202,712 276,702 356,742 422,732 456,778 418,836 392,900 0,900" fill="#d91e26" opacity="0.88"/>
+    <polygon points="0,774 118,756 232,792 318,778 362,848 338,900 0,900" fill="#ffffff" stroke="#161414" stroke-width="2.4"/>
+    <rect x="295" y="756" width="84" height="19" fill="#f5f1ea" opacity="0.92" stroke="#161414" stroke-width="1.6" transform="rotate(19 337 765)"/>
+    <!-- Bottom-right Constructivist diagonal slash & graphic starburst -->
+    <polygon points="985,900 1055,792 1140,806 1228,754 1326,768 1440,695 1440,900" fill="#161414" opacity="0.88"/>
+    <polygon points="1065,900 1138,818 1235,828 1332,782 1440,745 1440,900" fill="#d91e26" opacity="0.92"/>
+    <g transform="translate(1320,740)" opacity="0.90">
+      <polygon points="0,-38 9,-11 36,-16 14,3 30,28 4,14 -12,38 -11,10 -38,8 -13,-6 -24,-32 -1,-14" fill="#ffffff" stroke="#161414" stroke-width="2"/>
+    </g>
+    <!-- Editorial print registration crop marks -->
+    <g stroke="#161414" stroke-width="1.6" opacity="0.38">
+      <path d="M520,26 L520,46 M510,36 L530,36 M920,854 L920,874 M910,864 L930,864"/>
+    </g>
   </svg>`,
   parchment: `<svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%">
     <defs><radialGradient id="pVig" cx="50%" cy="50%" r="70%"><stop offset="55%" stop-color="#f2e7d0" stop-opacity="0"/><stop offset="100%" stop-color="#b89362" stop-opacity="0.35"/></radialGradient></defs>
@@ -108,6 +142,56 @@ const STAGE_SVG: Record<ActiveThemeId, string> = {
     <rect width="1440" height="600" fill="url(#xpSky)"/>
     <path d="M0,740 Q380,620 820,730 T1440,695 L1440,900 L0,900 Z" fill="#4fa832" opacity="0.28"/>
     <path d="M0,805 Q460,715 960,805 T1440,765 L1440,900 L0,900 Z" fill="#368724" opacity="0.24"/>
+  </svg>`,
+  '1999': `<svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%">
+    <defs>
+      <radialGradient id="r99Glow" cx="84%" cy="18%" r="48%"><stop offset="0%" stop-color="#d4a24c" stop-opacity="0.24"/><stop offset="55%" stop-color="#6b4423" stop-opacity="0.10"/><stop offset="100%" stop-color="#13100d" stop-opacity="0"/></radialGradient>
+      <radialGradient id="r99Left" cx="14%" cy="82%" r="46%"><stop offset="0%" stop-color="#3d6b5e" stop-opacity="0.20"/><stop offset="60%" stop-color="#b84a39" stop-opacity="0.06"/><stop offset="100%" stop-color="#13100d" stop-opacity="0"/></radialGradient>
+      <linearGradient id="r99Rain" x1="0%" y1="100%" x2="0%" y2="0%"><stop offset="0%" stop-color="#e8c274" stop-opacity="0"/><stop offset="65%" stop-color="#e8c274" stop-opacity="0.72"/><stop offset="100%" stop-color="#fff0cc" stop-opacity="0.95"/></linearGradient>
+      <pattern id="r99Grid" width="72" height="72" patternUnits="userSpaceOnUse"><path d="M72 0 L0 0 0 72" fill="none" stroke="#c99a4b" stroke-width="0.5" opacity="0.08"/></pattern>
+    </defs>
+    <rect width="1440" height="900" fill="url(#r99Grid)"/>
+    <rect width="1440" height="900" fill="url(#r99Glow)"/>
+    <rect width="1440" height="900" fill="url(#r99Left)"/>
+    <!-- Vintage 35mm archival border & film frame marks -->
+    <rect x="24" y="22" width="1392" height="856" fill="none" stroke="#c99a4b" stroke-width="0.9" opacity="0.20"/>
+    <path d="M24,62 L64,62 M64,22 L64,62 M1376,22 L1376,62 L1416,62 M24,838 L64,838 L64,878 M1376,878 L1376,838 L1416,838" fill="none" stroke="#d4a24c" stroke-width="1.3" opacity="0.34"/>
+    <!-- Rotating Antique Brass Spinning Wheel / Astrolabe (时间纺轮) -->
+    <g transform="translate(1245,175)">
+      <g style="animation:slowSpin 68s linear infinite" opacity="0.46">
+        <circle cx="0" cy="0" r="142" fill="none" stroke="#d4a24c" stroke-width="1.4" stroke-dasharray="14 6 2 6"/>
+        <circle cx="0" cy="0" r="118" fill="none" stroke="#c99a4b" stroke-width="1.1"/>
+        <circle cx="0" cy="0" r="82" fill="none" stroke="#e8c274" stroke-width="1.6" stroke-dasharray="4 10"/>
+        <polygon points="0,-116 100,58 -100,58" fill="none" stroke="#c99a4b" stroke-width="1.1" opacity="0.65"/>
+        <polygon points="0,116 100,-58 -100,-58" fill="none" stroke="#c2523e" stroke-width="1" opacity="0.52"/>
+        <line x1="-152" y1="0" x2="152" y2="0" stroke="#d4a24c" stroke-width="0.9" opacity="0.5"/>
+        <line x1="0" y1="-152" x2="0" y2="152" stroke="#d4a24c" stroke-width="0.9" opacity="0.5"/>
+        <circle cx="0" cy="-118" r="5" fill="#e8c274"/>
+        <circle cx="118" cy="0" r="4" fill="#c2523e"/>
+        <circle cx="0" cy="118" r="5" fill="#e8c274"/>
+        <circle cx="-118" cy="0" r="4" fill="#4b8a78"/>
+      </g>
+      <!-- Crescent moon & inner arcane diamond -->
+      <path d="M12,-28 A30,30 0 1,0 12,28 A22,22 0 1,1 12,-28 Z" fill="#e8c274" opacity="0.38"/>
+      <polygon points="0,-16 16,0 0,16 -16,0" fill="none" stroke="#f0c97a" stroke-width="1.4" opacity="0.55"/>
+    </g>
+    <!-- Upward-falling "The Storm" reverse rain streaks (暴雨逆升雨丝) -->
+    <g opacity="0.62">
+      <line x1="120" y1="780" x2="128" y2="690" stroke="url(#r99Rain)" stroke-width="1.6" style="animation:reverseRain 5.2s linear infinite"/>
+      <line x1="210" y1="840" x2="216" y2="765" stroke="url(#r99Rain)" stroke-width="1.2" style="animation:reverseRain 6.4s linear 1.1s infinite"/>
+      <line x1="340" y1="810" x2="346" y2="735" stroke="url(#r99Rain)" stroke-width="1.3" style="animation:reverseRain 4.8s linear 2.2s infinite"/>
+      <line x1="1080" y1="830" x2="1087" y2="740" stroke="url(#r99Rain)" stroke-width="1.5" style="animation:reverseRain 5.8s linear 0.6s infinite"/>
+      <line x1="1195" y1="790" x2="1202" y2="710" stroke="url(#r99Rain)" stroke-width="1.2" style="animation:reverseRain 6.8s linear 1.9s infinite"/>
+      <line x1="1335" y1="850" x2="1342" y2="755" stroke="url(#r99Rain)" stroke-width="1.7" style="animation:reverseRain 4.9s linear 2.8s infinite"/>
+      <circle cx="128" cy="688" r="2.2" fill="#f0c97a" style="animation:reverseRain 5.2s linear infinite"/>
+      <circle cx="1087" cy="738" r="2" fill="#f0c97a" style="animation:reverseRain 5.8s linear 0.6s infinite"/>
+      <circle cx="1342" cy="753" r="2.4" fill="#f0c97a" style="animation:reverseRain 4.9s linear 2.8s infinite"/>
+    </g>
+    <!-- Bottom misty vintage London/horizon silhouette & gilded arc -->
+    <path d="M0,790 Q340,735 720,780 T1440,745 L1440,900 L0,900 Z" fill="#1e1812" opacity="0.72"/>
+    <path d="M0,825 Q420,775 880,825 T1440,795" fill="none" stroke="#c99a4b" stroke-width="1.1" opacity="0.28"/>
+    <circle cx="148" cy="770" r="46" fill="none" stroke="#c99a4b" stroke-width="1" stroke-dasharray="4 6" opacity="0.30"/>
+    <circle cx="148" cy="770" r="6" fill="#c2523e" opacity="0.45"/>
   </svg>`,
 };
 

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Whole-Paragraph Subtle Text-Gradient System — All 18 Themes
+   Whole-Paragraph Subtle Text-Gradient System — All 19 Themes
    ========================================================================== */
 :root, [data-theme='jasmine'] {
   --ink-primary-start: #3e8a66; --ink-primary-end: #1d4d37;
@@ -37,11 +37,11 @@
   --ink-on-accent-start: #f4f8ff; --ink-on-accent-end: #d7e5fb;
 }
 [data-theme='collage'] {
-  --ink-primary-start: #9e3838; --ink-primary-end: #521818;
-  --ink-secondary-start: #a85252; --ink-secondary-end: #612a2a;
-  --ink-accent-start: #e34b4b; --ink-accent-end: #a81c1c;
-  --ink-muted-start: #b06868; --ink-muted-end: #6e3b3b;
-  --ink-on-accent-start: #fff5f5; --ink-on-accent-end: #ffd9d9;
+  --ink-primary-start: #3d3436; --ink-primary-end: #141011;
+  --ink-secondary-start: #5c4b4e; --ink-secondary-end: #2e2426;
+  --ink-accent-start: #e62e34; --ink-accent-end: #a61217;
+  --ink-muted-start: #7a6366; --ink-muted-end: #4a3a3c;
+  --ink-on-accent-start: #ffffff; --ink-on-accent-end: #ffe2e2;
 }
 [data-theme='parchment'] {
   --ink-primary-start: #94683d; --ink-primary-end: #4f351c;
@@ -127,6 +127,13 @@
   --ink-muted-start: #5e88c2; --ink-muted-end: #395c8f;
   --ink-on-accent-start: #f2f7ff; --ink-on-accent-end: #d6e7ff;
 }
+[data-theme='1999'] {
+  --ink-primary-start: #ede2cc; --ink-primary-end: #c9b48d;
+  --ink-secondary-start: #d9ccb4; --ink-secondary-end: #ab9978;
+  --ink-accent-start: #f0c97a; --ink-accent-end: #c9963e;
+  --ink-muted-start: #bfb29b; --ink-muted-end: #8f816a;
+  --ink-on-accent-start: #1c150c; --ink-on-accent-end: #332615;
+}
 
 body { color: var(--ink-primary-end); }
 
@@ -193,3 +200,11 @@ h1, h2, h3, h4, h5, h6, p, label, small, .kpi-value { width: fit-content; max-wi
   color: #3a5b8c; -webkit-text-fill-color: #3a5b8c;
 }
 
+/* 红白拼贴：激活导航项采用高反差朱红实底，内部文字切换为冷白微渐变以保持清晰可读 */
+[data-theme='collage'] .sidebar .nav-item.active span,
+[data-theme='collage'] .sidebar .nav-item.active small,
+[data-theme='collage'] .sidebar .nav-item.active .t-grad-muted {
+  background-image: linear-gradient(96deg, #ffffff 0%, #ffe0e0 100%);
+  -webkit-background-clip: text; background-clip: text;
+  color: transparent; -webkit-text-fill-color: transparent;
+}

@@ -311,7 +311,7 @@ export const App: React.FC = () => {
                 <div style={{ flex: '1 1 150px' }}>
                   <label style={{ fontSize: 12 }}>采样策略</label>
                   <select className="input-field" value={strategy} onChange={(e) => setStrategy(e.target.value as SamplingStrategy)}>
-                    <option value="active_threads">active_threads（近期活跃）</option><option value="member_list">member_list（会员列表）</option><option value="rank_list">rank_list（等级排行）</option>
+                    <option value="active_threads">active_threads（最新主题帖，按发帖时间）</option><option value="member_list">member_list（会员列表）</option><option value="rank_list">rank_list（等级排行）</option>
                   </select>
                 </div>
                 <div style={{ width: 82 }}><label style={{ fontSize: 12 }}>页数</label><input className="input-field" type="number" value={forumPages} onChange={(e) => setForumPages(Number(e.target.value))} /></div>

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 import uuid
 from typing import Any, Callable
 
@@ -20,6 +21,9 @@ from .user_collector import UserCollector, _extract_profile
 from ..config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_PAGES, MAX_MEMBER_SAMPLES
 
 logger = logging.getLogger(__name__)
+
+# ThreadSortType.CREATE = 1（aiotieba 的 get_threads 默认 REPLY = 6，本模块一律不用）
+_THREAD_SORT_CREATE = 1
 
 #: Above this share of failed member fetches the snapshot is refused rather
 #: than cached as complete; below it the loss is recorded in the metadata.
@@ -48,7 +52,8 @@ class ForumCollector:
     Supports three sampling strategies:
     - `member_list`: Recent followers via `client.get_member_users` (preserves original tiebachengfen behavior)
     - `rank_list`: High-level core members via `client.get_rank_users`
-    - `active_threads`: Recently active posters/repliers via `client.get_threads`
+    - `active_threads`: 按**发帖时间**倒序取最新主题帖，采集这些帖子的作者
+      （不使用 aiotieba 默认的「按回复时间」排序）
     """
 
     def __init__(self, gateway: TiebaGateway) -> None:
@@ -62,6 +67,7 @@ class ForumCollector:
         strategy: str = "member_list",
         pages: int = 10,
         level_to_out: int = 4,
+        active_threads_window_hours: int = 0,
     ) -> tuple[list[tuple[UserProfile, int]], int]:
         """Sample forum users and return `(qualified_users_with_level, filtered_low_level_count)`."""
         client = self.gateway.client
@@ -121,20 +127,38 @@ class ForumCollector:
 
         elif strategy == "active_threads":
             page_results, failed_pages = await fetch_pages(
-                lambda pn: self.gateway.call(client.get_threads, forum_name, pn=pn, rn=30),
+                # 必须显式指定按「发帖时间」排序：aiotieba 的 get_threads 默认是
+                # ThreadSortType.REPLY(6)，即「最近被回复的帖子」——那会把大量
+                # 只有新回复的老帖也算进来，样本量不可控且不代表近期活跃人群。
+                lambda pn: self.gateway.call(
+                    client.get_threads, forum_name, pn=pn, rn=30, sort=_THREAD_SORT_CREATE
+                ),
                 max_pages=pages,
                 concurrency=concurrency,
             )
             if failed_pages:
                 raise RuntimeError(f"活跃线程有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
+            # 按发帖时间倒序翻页后，若指定了时间窗口则只保留窗口内发帖的作者；
+            # 整页都早于窗口时提前结束，避免无谓翻页。
+            window_start = 0
+            if active_threads_window_hours and active_threads_window_hours > 0:
+                window_start = int(time.time()) - int(active_threads_window_hours) * 3600
             for res in page_results:
-                for th in getattr(res, "objs", []) or []:
+                objs = getattr(res, "objs", []) or []
+                page_all_older = bool(objs)
+                for th in objs:
+                    created = int(getattr(th, "create_time", 0) or 0)
+                    if window_start and created and created < window_start:
+                        continue
+                    page_all_older = False
                     author = getattr(th, "user", None)
                     if author is None:
                         continue
                     lvl = _level_of(author)
                     prof = _extract_profile(author)
                     _add(prof, lvl)
+                if page_all_older:
+                    break
 
         else:
             raise ValueError(f"Unsupported sampling strategy: {strategy}")
@@ -155,6 +179,7 @@ class ForumCollector:
         level_to_valid: int = 4,
         enrich_profile: bool = True,
         follow_forum_pages: int = 5,
+        active_threads_window_hours: int = 0,
         max_members: int | None = DEFAULT_SAMPLE_CAP,
         existing_samples: list[ForumMemberSample] | None = None,
         on_sample: Callable[[ForumMemberSample], None] | None = None,
@@ -169,7 +194,11 @@ class ForumCollector:
                 fid = 0
 
         qualified, filtered_low = await self.sample_members(
-            forum_name, strategy=strategy, pages=pages, level_to_out=level_to_out
+            forum_name,
+            strategy=strategy,
+            pages=pages,
+            level_to_out=level_to_out,
+            active_threads_window_hours=active_threads_window_hours,
         )
         existing = list(existing_samples or [])
         dedup_existing: dict[str, ForumMemberSample] = {}

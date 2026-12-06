@@ -62,6 +62,7 @@ class ForumAnalyzeRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     forum_name: str = Field(..., min_length=1, description="目标吧名")
+    # active_threads 按「发帖时间」倒序取最新主题帖（不使用 aiotieba 默认的按回复排序）
     strategy: Literal["member_list", "rank_list", "active_threads"] = Field(
         "member_list", description="采样策略"
     )

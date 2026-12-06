@@ -36,3 +36,6 @@ family_run.log
 family_stdout.log
 family_report.json
 .tmp_family_run.py
+
+# 用户旧仓库副本
+untitled/

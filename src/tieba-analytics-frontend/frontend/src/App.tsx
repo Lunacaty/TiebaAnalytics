@@ -188,6 +188,25 @@ export const App: React.FC = () => {
     });
   }, [client]);
 
+  // 归档总览的数据在每次切入该页时重新拉取：否则查询过用户/快照后
+  // 回到总览仍是启动时的 0，让人以为没有归档。
+  useEffect(() => {
+    if (nav !== 'overview') return;
+    void runTask(async () => {
+      const settleOne = async <T,>(p: Promise<T>): Promise<T | null> => {
+        try { return await p; } catch { return null; }
+      };
+      const [st, snaps, forums] = await Promise.all([
+        settleOne(client.archiveStats()),
+        settleOne(client.listSnapshots(50, 0)),
+        settleOne(client.archiveForums('')),
+      ]);
+      if (st) setStats(st);
+      if (snaps) setSnapshots(snaps);
+      if (forums) setArchiveRows(forums.items);
+    });
+  }, [nav, client]);
+
   /** 拉取用户发言时间线（主题帖 + 回复 + 楼中楼合并，分页）。 */
   const loadUserActivity = async (userKey: string, kind: 'all' | 'thread' | 'reply' | 'comment', page: number) => {
     const res = await client.userActivity(userKey, kind, activityPageSize, page * activityPageSize);
@@ -491,9 +510,30 @@ export const App: React.FC = () => {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
               <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <div style={{ flex: '2 1 220px' }}><label style={{ fontSize: 12 }}>用户标识（用户名 / user_id / portrait）</label><input className="input-field" value={userIdent} onChange={(e) => setUserIdent(e.target.value)} placeholder="例如 108492731 或 tb.1.xxx 或 用户名" /></div>
-                <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>主帖页</label><input className="input-field" type="number" value={userThreadPages} onChange={(e) => setUserThreadPages(Number(e.target.value))} /></div>
-                <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>回复页</label><input className="input-field" type="number" value={userPostPages} onChange={(e) => setUserPostPages(Number(e.target.value))} /></div>
-                <div style={{ width: 88 }}><label style={{ fontSize: 12 }}>关注页</label><input className="input-field" type="number" value={userFollowPages} onChange={(e) => setUserFollowPages(Number(e.target.value))} /></div>
+                <div style={{ width: 100 }}>
+                  <label style={{ fontSize: 12 }}>
+                    主帖页
+                  </label>
+                  <input className="input-field" type="number" min={1} max={200} value={userThreadPages} onChange={(e) => setUserThreadPages(Number(e.target.value))} />
+                </div>
+                <div style={{ width: 100 }}>
+                  <label style={{ fontSize: 12 }}>
+                    回复页
+                  </label>
+                  <input className="input-field" type="number" min={1} max={200} value={userPostPages} onChange={(e) => setUserPostPages(Number(e.target.value))} />
+                </div>
+                <div style={{ width: 100 }}>
+                  <label style={{ fontSize: 12 }}>
+                    关注页
+                  </label>
+                  <input className="input-field" type="number" min={1} max={200} value={userFollowPages} onChange={(e) => setUserFollowPages(Number(e.target.value))} />
+                </div>
+                <button className="btn" onClick={() => void runTask(async () => {
+                  const res = await client.collectUser({ identifier: userIdent, thread_pages: 200, post_pages: 200, follow_forum_pages: 200, with_ai: false, refresh: true, restart: false, max_age_hours: 0 });
+                  setUserData(res);
+                  await loadUserActivity(res.user_key, userActivityKind, 0);
+                  notify('已尝试抓取全部关注 / 主帖 / 回复');
+                })}><span>爬取全部</span></button>
                 <button className="btn btn-primary" onClick={() => void runTask(async () => {
                   const res = await client.collectUser({ identifier: userIdent, thread_pages: userThreadPages, post_pages: userPostPages, follow_forum_pages: userFollowPages, with_ai: true, refresh: false, restart: false, max_age_hours: 168 });
                   setUserData(res);

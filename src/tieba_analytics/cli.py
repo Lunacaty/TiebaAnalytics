@@ -248,9 +248,9 @@ def drilldown(cfg: AppConfig, snapshot_id: str, sub_forum_name: str, level_valid
 
 @main.command()
 @click.argument("identifier")
-@click.option("--thread-pages", default=5, type=click.IntRange(1, 20), show_default=True)
-@click.option("--post-pages", default=5, type=click.IntRange(1, 20), show_default=True)
-@click.option("--follow-pages", default=10, type=click.IntRange(1, 20), show_default=True)
+@click.option("--thread-pages", default=5, type=click.IntRange(1, 200), show_default=True, help="主帖最多抓取页数（200=尽量抓全）")
+@click.option("--post-pages", default=5, type=click.IntRange(1, 200), show_default=True, help="回复最多抓取页数（200=尽量抓全）")
+@click.option("--follow-pages", default=10, type=click.IntRange(1, 200), show_default=True, help="关注吧最多抓取页数（200=尽量抓全）")
 @click.option("--no-ai", is_flag=True, help="禁用 AI 深度画像")
 @click.option("--refresh", is_flag=True, help="忽略缓存，强制重新采集（仍可从断点续采）")
 @click.option("--restart", is_flag=True, help="忽略断点，从头重新采集")

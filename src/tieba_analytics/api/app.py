@@ -79,9 +79,11 @@ class UserAnalyzeRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     identifier: str = Field(..., min_length=1, description="user_id / portrait / user_name")
-    thread_pages: int = Field(5, ge=1, le=20)
-    post_pages: int = Field(5, ge=1, le=20)
-    follow_forum_pages: int = Field(10, ge=1, le=20)
+    # 上限放到 200 页是为了支持前端「爬取全部」一次性抓完；
+    # 正常按需查询仍可用小值（默认 5/5/10）。
+    thread_pages: int = Field(5, ge=1, le=200)
+    post_pages: int = Field(5, ge=1, le=200)
+    follow_forum_pages: int = Field(10, ge=1, le=200)
     with_ai: bool = True
     refresh: bool = False
     restart: bool = False

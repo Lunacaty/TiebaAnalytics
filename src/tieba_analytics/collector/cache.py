@@ -51,6 +51,36 @@ DEFAULT_MAX_AGE_SECONDS = 7 * 24 * 3600
 PARTIAL_SAMPLE_BATCH = 200
 
 
+
+
+def periods_fully_archived(
+    periods: list[Any],
+    ranges: list[dict[str, Any]],
+    *,
+    depth_ok: Any,
+    fresh: Any,
+) -> bool:
+    """True when every requested period already lies inside archived coverage.
+
+    Activity history periods nest: a newer period usually spans all older ones.
+    Reuse is only valid when **each** period is independently covered by some
+    archived range at sufficient depth, otherwise the newest segment would be
+    returned from data that never scanned it.
+    """
+    for period in periods:
+        start = int(period.start_ts)
+        end = int(period.end_ts)
+        hit = any(
+            depth_ok(row)
+            and int(row.get("start_ts", 0)) <= start
+            and int(row.get("end_ts", 0)) >= end
+            and fresh(row)
+            for row in ranges
+        )
+        if not hit:
+            return False
+    return True
+
 class _PartialSampleBuffer:
     """Buffer checkpoint samples and flush them in batches."""
 
@@ -840,6 +870,28 @@ class CollectionService:
             None,
         )
         covered = covering is not None
+        if (
+            covered
+            and not refresh
+            and not restart
+            and not has_resume
+            and periods_fully_archived(
+                periods, ranges, depth_ok=_depth_ok, fresh=_fresh
+            )
+        ):
+            cached = self._dataset_from_events(
+                forum_name, periods, sort, max_users_per_period, activity_window_hours,
+                with_comments=with_comments,
+            )
+            target_met = all(
+                cohort.sampled >= (
+                    min(cohort.member_count, max_users_per_period)
+                    if max_users_per_period > 0 else cohort.member_count
+                )
+                for cohort in cached.cohorts
+            )
+            if target_met:
+                return cached
         if covered and not refresh and not restart and not has_resume:
             cached = self._dataset_from_events(
                 forum_name, periods, sort, max_users_per_period, activity_window_hours,

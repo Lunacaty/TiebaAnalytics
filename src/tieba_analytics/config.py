@@ -167,8 +167,10 @@ class TiebaConfig:
         self.proxy = (str(self.proxy).strip() if self.proxy is not None else "") or None
         # NaN/inf would hang the rate limiter or the retry backoff, so every
         # numeric field is coerced to a finite value and falls back to default.
-        self.max_concurrency = _finite_int(self.max_concurrency, 12, minimum=1)
-        self.rate_limit_per_sec = _finite_float(self.rate_limit_per_sec, 8.0, minimum=0.1)
+        # 0 表示「不限制」：速率与并发都由用户按网络情况自行决定。
+        # 0 会被下游解释为「跳过令牌桶 / 不建信号量」，不再有隐式下限。
+        self.max_concurrency = _finite_int(self.max_concurrency, 12, minimum=0)
+        self.rate_limit_per_sec = _finite_float(self.rate_limit_per_sec, 8.0, minimum=0.0)
         self.request_timeout = _finite_float(self.request_timeout, 15.0, minimum=1.0)
         self.max_retries = _finite_int(self.max_retries, 3, minimum=0)
         self.retry_base_delay = _finite_float(self.retry_base_delay, 0.6, minimum=0.0)
@@ -284,8 +286,8 @@ class AppConfig:
             tieba=TiebaConfig(
                 bduss=bduss,
                 stoken=stoken,
-                max_concurrency=_env_int("TIEBA_MAX_CONCURRENCY", 12, minimum=1),
-                rate_limit_per_sec=_env_float("TIEBA_RATE_LIMIT_PER_SEC", 8.0, minimum=0.1),
+                max_concurrency=_env_int("TIEBA_MAX_CONCURRENCY", 12, minimum=0),
+                rate_limit_per_sec=_env_float("TIEBA_RATE_LIMIT_PER_SEC", 8.0, minimum=0.0),
                 request_timeout=_env_float("TIEBA_REQUEST_TIMEOUT", 15.0, minimum=1.0),
                 max_retries=_env_int("TIEBA_MAX_RETRIES", 3, minimum=0),
                 retry_base_delay=_env_float("TIEBA_RETRY_BASE_DELAY", 0.6, minimum=0.0),

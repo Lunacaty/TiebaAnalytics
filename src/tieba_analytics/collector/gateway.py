@@ -172,12 +172,17 @@ class AsyncRateLimiter:
     """Simple token-bucket rate limiter for polite Tieba API crawling."""
 
     def __init__(self, rate_per_sec: float) -> None:
-        self.rate = max(float(rate_per_sec), 0.1)
-        self.interval = 1.0 / self.rate
+        # <=0 表示不限速：interval=0 时 acquire 直接返回，不做任何 sleep。
+        rate = float(rate_per_sec)
+        self.unlimited = rate <= 0
+        self.rate = rate if rate > 0 else 0.0
+        self.interval = 0.0 if self.unlimited else 1.0 / self.rate
         self._lock = asyncio.Lock()
         self._next_slot = 0.0
 
     async def acquire(self) -> None:
+        if self.unlimited:
+            return
         async with self._lock:
             now = time.monotonic()
             wait = self._next_slot - now
@@ -204,7 +209,10 @@ class TiebaGateway:
         self._client_factory = client_factory
         self._client: Any = None
         self._session_net_core: _SessionNetCore | None = None
-        self._semaphore = asyncio.Semaphore(max(1, self.config.max_concurrency))
+        # max_concurrency <= 0 表示不限制并发：用一个足够大的上限代替信号量，
+        # 避免为「无限」单独写一条代码路径。
+        concurrency = int(self.config.max_concurrency)
+        self._semaphore = asyncio.Semaphore(concurrency if concurrency > 0 else 10000)
         self._limiter = AsyncRateLimiter(self.config.rate_limit_per_sec)
 
     async def __aenter__(self) -> "TiebaGateway":
@@ -328,6 +336,12 @@ class TiebaGateway:
                     # every retry, and the resulting ValueError then marked the
                     # checkpoint as a permanent failure. Treat it as transient.
                     last_exc = exc
+                except IndexError:
+                    # aiotieba 对「成员列表为空」的贴吧会抛 list index out of range。
+                    # 这是可预期的空结果（小吧/已关闭），不是上游故障：直接返回
+                    # None 让调用方按空页处理，避免整吧采集被误判失败。
+                    logger.debug("empty page for %r (IndexError), treated as empty", args)
+                    return None  # type: ignore[return-value]
                 except (TypeError, AttributeError, KeyError, ValueError):
                     # Local programming errors: a retry cannot fix them and would
                     # only hide the traceback behind a wrapped 502.

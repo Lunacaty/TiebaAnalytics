@@ -16,7 +16,7 @@ from ..models import (
     expand_target_forums,
 )
 from .concurrency import fetch_pages, run_bounded
-from .gateway import TiebaGateway, _PermanentUpstreamError
+from .gateway import TiebaGateway, UpstreamCollectionError, _PermanentUpstreamError
 from .user_collector import UserCollector, _extract_profile
 from ..config import DEFAULT_SAMPLE_CAP, MAX_MEMBER_PAGES, MAX_MEMBER_SAMPLES
 
@@ -24,6 +24,19 @@ logger = logging.getLogger(__name__)
 
 # ThreadSortType.CREATE = 1（aiotieba 的 get_threads 默认 REPLY = 6，本模块一律不用）
 _THREAD_SORT_CREATE = 1
+
+async def _safe_get_member_users(client: Any, forum_name: str, pn: int) -> Any:
+    """Wrap ``get_member_users`` so an empty member list does not abort the crawl.
+
+    aiotieba raises ``IndexError: list index out of range`` for forums whose
+    member list is empty (closed/small/renamed bars). An empty page is a valid
+    result for our purposes, so turn that specific failure into an empty page.
+    """
+    try:
+        return await client.get_member_users(forum_name, pn=pn)
+    except IndexError:
+        logger.warning("get_member_users(%r, pn=%d) 返回空列表，按 0 名成员处理", forum_name, pn)
+        return None
 
 #: Above this share of failed member fetches the snapshot is refused rather
 #: than cached as complete; below it the loss is recorded in the metadata.
@@ -68,10 +81,16 @@ class ForumCollector:
         pages: int = 10,
         level_to_out: int = 4,
         active_threads_window_hours: int = 0,
+        with_comments: bool = True,
+        comment_limit: int = 10,
+        max_reply_pages: int = 3,
+        max_threads: int = 400,
     ) -> tuple[list[tuple[UserProfile, int]], int]:
         """Sample forum users and return `(qualified_users_with_level, filtered_low_level_count)`."""
         client = self.gateway.client
         seen: dict[str, tuple[UserProfile, int]] = {}
+        # active_threads 委托成分历史采集后，窗口对数权重从这里传给下游样本。
+        self._member_weights: dict[str, float] = {}
         filtered_low = 0
         concurrency = max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
 
@@ -96,14 +115,25 @@ class ForumCollector:
         low_seen: set[str] = set()
 
         if strategy == "member_list":
-            page_results, failed_pages = await fetch_pages(
-                lambda pn: self.gateway.call(client.get_member_users, forum_name, pn=pn),
-                max_pages=pages,
-                concurrency=concurrency,
-            )
+            try:
+                page_results, failed_pages = await fetch_pages(
+                    lambda pn: self.gateway.call(client.get_member_users, forum_name, pn=pn),
+                    max_pages=pages,
+                    concurrency=concurrency,
+                )
+            except (UpstreamCollectionError, RuntimeError) as exc:
+                # 空壳吧（有 fid 但无成员列表页）会让 aiotieba 抛
+                # "list index out of range"。这类吧本质就是 0 名成员，
+                # 记为 0 人快照而非让整批统计失败。
+                if "list index out of range" in str(exc):
+                    logger.warning("贴吧 %r 无成员列表（空壳吧），记为 0 名成员", forum_name)
+                    return [], 0
+                raise
             if failed_pages:
                 raise RuntimeError(f"成员列表有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
             for res in page_results:
+                if res is None:
+                    continue
                 for m in getattr(res, "objs", []) or []:
                     lvl = _level_of(m)
                     # NEW-02: 与 _extract_profile 统一归一化——空白 portrait/负 id
@@ -126,39 +156,45 @@ class ForumCollector:
                     _add(prof, lvl)
 
         elif strategy == "active_threads":
-            page_results, failed_pages = await fetch_pages(
-                # 必须显式指定按「发帖时间」排序：aiotieba 的 get_threads 默认是
-                # ThreadSortType.REPLY(6)，即「最近被回复的帖子」——那会把大量
-                # 只有新回复的老帖也算进来，样本量不可控且不代表近期活跃人群。
-                lambda pn: self.gateway.call(
-                    client.get_threads, forum_name, pn=pn, rn=30, sort=_THREAD_SORT_CREATE
-                ),
+            # 与「成分历史」完全一致的采集口径：按发帖时间二分定位起始页、
+            # 逐帖抓回复与楼中楼、按 activity_window_hours 做 1+log2(N) 对数加权。
+            # 只保留窗口内发帖/回复/楼中楼的用户，绝不按回复时间排序。
+            from .activity_history import ActivityPeriod, ForumActivityHistoryCollector
+
+            window_hours = float(active_threads_window_hours or 24.0)
+            now = int(time.time())
+            periods = [
+                ActivityPeriod(
+                    label=f"近 {window_hours:g} 小时",
+                    start_ts=now - int(window_hours * 3600),
+                    end_ts=now + 1,
+                )
+            ]
+            act = ForumActivityHistoryCollector(self.gateway)
+            dataset = await act.collect_forum_activity_history(
+                forum_name,
+                periods,
+                sort="create",
+                rn=30,
                 max_pages=pages,
-                concurrency=concurrency,
+                max_threads=max_threads,
+                with_comments=with_comments,
+                comment_limit=comment_limit,
+                max_reply_pages=max_reply_pages,
+                max_users_per_period=MAX_MEMBER_SAMPLES,
+                follow_forum_pages=1,
+                activity_window_hours=window_hours,
             )
-            if failed_pages:
-                raise RuntimeError(f"活跃线程有 {failed_pages} 页抓取失败，拒绝写入不完整快照")
-            # 按发帖时间倒序翻页后，若指定了时间窗口则只保留窗口内发帖的作者；
-            # 整页都早于窗口时提前结束，避免无谓翻页。
-            window_start = 0
-            if active_threads_window_hours and active_threads_window_hours > 0:
-                window_start = int(time.time()) - int(active_threads_window_hours) * 3600
-            for res in page_results:
-                objs = getattr(res, "objs", []) or []
-                page_all_older = bool(objs)
-                for th in objs:
-                    created = int(getattr(th, "create_time", 0) or 0)
-                    if window_start and created and created < window_start:
-                        continue
-                    page_all_older = False
-                    author = getattr(th, "user", None)
-                    if author is None:
-                        continue
-                    lvl = _level_of(author)
-                    prof = _extract_profile(author)
+            for cohort in dataset.cohorts:
+                for sample in cohort.samples:
+                    lvl = int(getattr(sample, "target_forum_level", 0) or 0)
+                    prof = sample.profile
                     _add(prof, lvl)
-                if page_all_older:
-                    break
+                    key = prof.canonical_key
+                    w = float(getattr(sample, "weight", 1.0) or 1.0)
+                    prev = self._member_weights.get(key)
+                    if prev is None or w > prev:
+                        self._member_weights[key] = w
 
         else:
             raise ValueError(f"Unsupported sampling strategy: {strategy}")
@@ -180,6 +216,10 @@ class ForumCollector:
         enrich_profile: bool = True,
         follow_forum_pages: int = 5,
         active_threads_window_hours: int = 0,
+        with_comments: bool = True,
+        comment_limit: int = 10,
+        max_reply_pages: int = 3,
+        max_threads: int = 400,
         max_members: int | None = DEFAULT_SAMPLE_CAP,
         existing_samples: list[ForumMemberSample] | None = None,
         on_sample: Callable[[ForumMemberSample], None] | None = None,
@@ -199,6 +239,10 @@ class ForumCollector:
             pages=pages,
             level_to_out=level_to_out,
             active_threads_window_hours=active_threads_window_hours,
+            with_comments=with_comments,
+            comment_limit=comment_limit,
+            max_reply_pages=max_reply_pages,
+            max_threads=max_threads,
         )
         existing = list(existing_samples or [])
         dedup_existing: dict[str, ForumMemberSample] = {}
@@ -268,6 +312,7 @@ class ForumCollector:
                     target_forum_level=target_level,
                     followed_forums=[],
                     privacy_hidden=True,
+                    weight=float(getattr(self, "_member_weights", {}).get(prof.canonical_key, 1.0)),
                 )
             except Exception as exc:  # noqa: BLE001
                 # 瞬态错误返回 None：计入失败数并要求续采重试该成员。
@@ -280,12 +325,16 @@ class ForumCollector:
                 target_forum_level=target_level,
                 followed_forums=follows,
                 privacy_hidden=hidden,
+                weight=float(getattr(self, "_member_weights", {}).get(prof.canonical_key, 1.0)),
             )
 
         # Process members in bounded batches: many profiles fetched concurrently,
         # but never thousands of pending tasks at once, and one failure never
         # aborts the whole collection.
-        batch_size = max(1, int(getattr(self.gateway.config, "max_concurrency", 8)) * 4)
+        concurrency_cfg = int(getattr(self.gateway.config, "max_concurrency", 8))
+        # max_concurrency <= 0 = 不限并发：批大小取成员总数，run_bounded 内部
+        # 的信号量同样设为上限极大，等价于全部同时发起。
+        batch_size = max(1, total if concurrency_cfg <= 0 else concurrency_cfg * 4)
         samples: list[ForumMemberSample] = []
         failures = 0
         consecutive_all_failed = 0

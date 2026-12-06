@@ -35,7 +35,8 @@ async def run_bounded(
     """
     seq = list(items)
     out: list[R | None] = [None] * len(seq)
-    width = max(1, int(limit))
+    # limit <= 0 表示不限制并发：直接用 len(seq) 作为信号量容量。
+    width = max(1, int(limit)) if int(limit) > 0 else max(1, len(seq))
     sem = asyncio.Semaphore(width)
 
     async def _one(index: int, item: T) -> tuple[int, R | None]:
@@ -66,6 +67,9 @@ def has_page_error(result: Any) -> bool:
     "权限不足" or "贴吧不存在". Such a result must never be read as a normal
     empty page, or a temporary auth failure gets cached as a 0-sample snapshot.
     """
+    if result is None:
+        # None 表示调用方已把该页归一化为「空页」（例如空成员列表），不算错误。
+        return False
     return getattr(result, "err", None) is not None
 
 

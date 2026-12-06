@@ -70,7 +70,7 @@ class ForumAnalyzeRequest(BaseModel):
     level_to_out: int = Field(4, ge=1, le=18, description="目标吧准出等级")
     level_to_valid: int = Field(4, ge=1, le=18, description="关联吧准入等级")
     max_members: int = Field(7000, ge=0, le=12000, description="成员采样上限，0=不限（仍受 12000 硬上限）")
-    follow_forum_pages: int = Field(200, ge=1, le=200, description="每个成员最多抓取关注吧页数，200=尽量抓全（遇 has_more=false 会提前结束）")
+    follow_forum_pages: int = Field(5, ge=1, le=200, description="每个成员最多抓取关注吧页数；查吧成分默认只取前 5 页")
     with_ai: bool = True
     refresh: bool = Field(False, description="忽略缓存重新采集（仍可断点续采）")
     restart: bool = Field(False, description="忽略断点从头采集")
@@ -100,7 +100,7 @@ class FamilyAnalyzeRequest(BaseModel):
     discover: int = Field(0, ge=0, le=30, description="从中心吧成分自动发现 Top N 关联吧")
     match: str = Field("", description="discover 时只保留名字含该子串的吧")
     pages: int = Field(3, ge=1, le=500)
-    follow_forum_pages: int = Field(200, ge=1, le=200, description="每个成员最多抓取关注吧页数，200=尽量抓全")
+    follow_forum_pages: int = Field(5, ge=1, le=200, description="每个成员最多抓取关注吧页数；查家族默认只取前 5 页")
     sample_per_forum: int = Field(7000, ge=0, le=12000)
     level_valid: int = Field(4, ge=1, le=18)
     distance_metric: Literal["hellinger", "jsd", "aitchison", "cosine"] = "hellinger"

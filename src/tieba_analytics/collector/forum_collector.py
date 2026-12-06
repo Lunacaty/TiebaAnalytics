@@ -85,6 +85,7 @@ class ForumCollector:
         comment_limit: int = 10,
         max_reply_pages: int = 3,
         max_threads: int = 400,
+        follow_forum_pages: int = 5,
     ) -> tuple[list[tuple[UserProfile, int]], int]:
         """Sample forum users and return `(qualified_users_with_level, filtered_low_level_count)`."""
         client = self.gateway.client
@@ -92,7 +93,10 @@ class ForumCollector:
         # active_threads 委托成分历史采集后，窗口对数权重从这里传给下游样本。
         self._member_weights: dict[str, float] = {}
         filtered_low = 0
-        concurrency = max(2, int(getattr(self.gateway.config, "max_concurrency", 8)))
+        # max_concurrency <= 0 = 不限制：翻页也全部同时发起。
+        # 之前 max(2, 0) 会把「不限」悄悄变成「只并发 2 页」。
+        _cc = int(getattr(self.gateway.config, "max_concurrency", 8))
+        concurrency = _cc if _cc > 0 else 0
 
         # Tieba's member/rank list redirects pages > 500 back to page 1.
         if strategy in ("member_list", "rank_list"):
@@ -182,7 +186,9 @@ class ForumCollector:
                 comment_limit=comment_limit,
                 max_reply_pages=max_reply_pages,
                 max_users_per_period=MAX_MEMBER_SAMPLES,
-                follow_forum_pages=1,
+                # 与成分历史完全一致的口径：复用调用方传入的关注吧页数，
+                # 不再写死 1 —— 否则 active_threads 抓到的成分永远只有第一页。
+                follow_forum_pages=follow_forum_pages,
                 activity_window_hours=window_hours,
             )
             for cohort in dataset.cohorts:
@@ -243,6 +249,7 @@ class ForumCollector:
             comment_limit=comment_limit,
             max_reply_pages=max_reply_pages,
             max_threads=max_threads,
+            follow_forum_pages=follow_forum_pages,
         )
         existing = list(existing_samples or [])
         dedup_existing: dict[str, ForumMemberSample] = {}
@@ -296,7 +303,8 @@ class ForumCollector:
 
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(
-                    prof.canonical_key, id_arg, max_pages=follow_forum_pages
+                    prof.canonical_key, id_arg, max_pages=follow_forum_pages,
+                    user_name_hint=prof.user_name or "",
                 )
             except asyncio.CancelledError:
                 raise

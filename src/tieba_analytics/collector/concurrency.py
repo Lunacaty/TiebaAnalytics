@@ -102,6 +102,11 @@ async def fetch_pages(
     """
     if int(max_pages) <= 0:
         return [], 0
+    # concurrency <= 0 表示「不人为限制单页并发」，但一次发上百个请求会被
+    # 贴吧直接 302/限流（实测 419 页同时发起时大面积失败），因此仍用一个
+    # 足够高但不失控的窗口。
+    if int(concurrency) <= 0:
+        concurrency = 32
     first = await fetch_page(1)
     if has_page_error(first):
         logger.warning("fetch_pages page 1 returned err: %r", getattr(first, "err", None))
@@ -116,7 +121,12 @@ async def fetch_pages(
                 range(2, last + 1), fetch_page, limit=concurrency
             )
             for page in extras:
-                if page is None or has_page_error(page):
+                if page is None:
+                    # None = 该页为空（页码越界 / 空壳吧）。贴吧的页不保证连续，
+                    # 空页只跳过该页，不能当成「已到末尾」直接中断，
+                    # 也不能计入 failed（否则整吧被判为抓取不完整）。
+                    continue
+                if has_page_error(page):
                     failed += 1
                 else:
                     pages.append(page)

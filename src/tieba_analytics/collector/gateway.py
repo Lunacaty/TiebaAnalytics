@@ -282,6 +282,60 @@ class TiebaGateway:
             raise RuntimeError("TiebaGateway must be used inside an `async with` block.")
         return self._client
 
+
+    async def fetch_honor_grade(self, user_name: str) -> dict[str, list[str]]:
+        """抓 /home/get/panel 的 honor.grade —— 隐藏关注用户也能看到的高等级关注吧。
+
+        该接口必须用**用户名**（un=），传数字 uid 会返回 no=1130025。
+        返回 {等级: [吧名...]}，失败返回空 dict。
+        """
+        if not user_name or not str(user_name).strip():
+            return {}
+        import ssl as _ssl
+
+        import aiohttp
+
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"https://tieba.baidu.com/home/main?un={user_name}",
+        }
+        cookie = f"BDUSS={self.config.bduss}" if self.config.bduss else ""
+        if cookie:
+            headers["Cookie"] = cookie
+        proxy = None if self.config.proxy_bypass else self.config.proxy
+        await self._limiter.acquire()
+        try:
+            conn = aiohttp.TCPConnector(ssl=ctx)
+            async with aiohttp.ClientSession(connector=conn, trust_env=False) as session:
+                async with session.get(
+                    "https://tieba.baidu.com/home/get/panel",
+                    params={"un": str(user_name).strip()},
+                    headers=headers,
+                    proxy=proxy,
+                    timeout=aiohttp.ClientTimeout(total=self.config.request_timeout),
+                ) as resp:
+                    if resp.status != 200:
+                        return {}
+                    payload = await resp.json(content_type=None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("honor grade failed for %r: %s", user_name, exc)
+            return {}
+        grade = ((payload.get("data") or {}).get("honor") or {}).get("grade")
+        out: dict[str, list[str]] = {}
+        if isinstance(grade, dict):
+            for level, block in grade.items():
+                names = (block or {}).get("forum_list") if isinstance(block, dict) else None
+                if names:
+                    out[str(level)] = [str(n) for n in names if str(n).strip()]
+        return out
     async def call(
         self,
         fn: Callable[..., Coroutine[Any, Any, T]],
@@ -337,9 +391,11 @@ class TiebaGateway:
                     # checkpoint as a permanent failure. Treat it as transient.
                     last_exc = exc
                 except IndexError:
-                    # aiotieba 对「成员列表为空」的贴吧会抛 list index out of range。
-                    # 这是可预期的空结果（小吧/已关闭），不是上游故障：直接返回
-                    # None 让调用方按空页处理，避免整吧采集被误判失败。
+                    # aiotieba 对「空页」会抛 list index out of range（页面结构里
+                    # 取不到成员数组）。实测这类页码同时伴随 err=(302,'Found')、
+                    # total_page=0，说明已经翻过真实末页。
+                    # 视为空页返回 None，由 fetch_pages 按 total_page 收尾，
+                    # 不要重试（重试只会白烧超时预算）。
                     logger.debug("empty page for %r (IndexError), treated as empty", args)
                     return None  # type: ignore[return-value]
                 except (TypeError, AttributeError, KeyError, ValueError):

@@ -157,6 +157,9 @@ class TiebaConfig:
     max_retries: int = 3
     retry_base_delay: float = 0.6
     proxy: str | None = field(default=None, repr=False)
+    # 贴吧是国内站点，直连通常更快也更稳。开这个开关会忽略 proxy，
+    # 用于「代理只对境外站有意义」的机器。
+    proxy_bypass: bool = False
 
     def __post_init__(self) -> None:
         # Credentials read from .env routinely carry a trailing newline; an
@@ -165,6 +168,10 @@ class TiebaConfig:
         self.stoken = str(self.stoken or "").strip()
         # 空白 proxy 归一化为 None（而非空串），与“未配置代理”语义一致。
         self.proxy = (str(self.proxy).strip() if self.proxy is not None else "") or None
+        self.proxy_bypass = bool(self.proxy_bypass)
+        if self.proxy_bypass:
+            # bypass 时不给客户端任何代理，确保真的直连。
+            self.proxy = None
         # NaN/inf would hang the rate limiter or the retry backoff, so every
         # numeric field is coerced to a finite value and falls back to default.
         # 0 表示「不限制」：速率与并发都由用户按网络情况自行决定。
@@ -292,6 +299,8 @@ class AppConfig:
                 max_retries=_env_int("TIEBA_MAX_RETRIES", 3, minimum=0),
                 retry_base_delay=_env_float("TIEBA_RETRY_BASE_DELAY", 0.6, minimum=0.0),
                 proxy=_env_str("TIEBA_PROXY") or None,
+                proxy_bypass=_env_str("TIEBA_PROXY_BYPASS").strip().lower()
+                in {"1", "true", "yes", "on"},
             ),
             llm=LLMConfig(
                 provider=provider,

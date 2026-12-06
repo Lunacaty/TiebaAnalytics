@@ -238,15 +238,15 @@ export class TiebaAnalyticsClient {
   }
 
   /** 查询凭证配置状态（后端只返回布尔值，不回显内容）。 */
-  async getCredentials(): Promise<{ bduss_configured: boolean; stoken_configured: boolean; proxy: string }> {
-    if (this.config.demoMode) return { bduss_configured: false, stoken_configured: false, proxy: '' };
+  async getCredentials(): Promise<{ bduss_configured: boolean; stoken_configured: boolean; proxy: string; proxy_bypass?: boolean }> {
+    if (this.config.demoMode) return { bduss_configured: false, stoken_configured: false, proxy: '', proxy_bypass: false };
     return this.request('/api/v1/settings/credentials');
   }
 
   /** 保存贴吧凭证与代理：运行时生效并写入 .env。 */
-  async saveCredentials(bduss: string, stoken: string, proxy = ''): Promise<{ bduss_configured: boolean; stoken_configured: boolean; proxy?: string; persisted: boolean }> {
-    if (this.config.demoMode) return { bduss_configured: !!bduss, stoken_configured: !!stoken, proxy, persisted: false };
-    return this.request('/api/v1/settings/credentials', { method: 'POST', body: JSON.stringify({ bduss, stoken, proxy }) });
+  async saveCredentials(bduss: string, stoken: string, proxy = '', proxyBypass = false): Promise<{ bduss_configured: boolean; stoken_configured: boolean; proxy?: string; proxy_bypass?: boolean; persisted: boolean }> {
+    if (this.config.demoMode) return { bduss_configured: !!bduss, stoken_configured: !!stoken, proxy, proxy_bypass: proxyBypass, persisted: false };
+    return this.request('/api/v1/settings/credentials', { method: 'POST', body: JSON.stringify({ bduss, stoken, proxy, proxy_bypass: proxyBypass }) });
   }
 
   /** 用户发言时间线：主题帖 + 回复 + 楼中楼合并，支持分页。 */
@@ -255,11 +255,19 @@ export class TiebaAnalyticsClient {
     kind: 'all' | 'thread' | 'reply' | 'comment' = 'all',
     limit = 20,
     offset = 0,
-  ): Promise<{ user_key: string; kind: string; total: number; limit: number; offset: number; items: Array<Record<string, unknown>> }> {
+    forum = '',
+    keyword = '',
+  ): Promise<{
+    user_key: string; kind: string; forum?: string; keyword?: string;
+    forums_available?: string[]; total: number; limit: number; offset: number;
+    items: Array<Record<string, unknown>>;
+  }> {
     if (this.config.demoMode) {
-      return { user_key: userKey, kind, total: 0, limit, offset, items: [] };
+      return { user_key: userKey, kind, forum, keyword, forums_available: [], total: 0, limit, offset, items: [] };
     }
-    return this.request(`/api/v1/archive/users/${encodeURIComponent(userKey)}/activity`, {}, { kind, limit, offset });
+    return this.request(`/api/v1/archive/users/${encodeURIComponent(userKey)}/activity`, {}, {
+      kind, limit, offset, forum, keyword,
+    });
   }
 
   /** 查询 LLM 配置（不回显 api_key，只回布尔）。 */

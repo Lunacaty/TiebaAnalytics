@@ -2388,6 +2388,8 @@ class AnalyticsDatabase:
         user_key: str,
         *,
         kind: str = "all",
+        forum: str = "",
+        keyword: str = "",
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -2413,17 +2415,40 @@ class AnalyticsDatabase:
             union = post_sql + f" AND is_comment = {flag}"
         else:
             union = thread_sql + " UNION ALL " + post_sql
+        # 吧筛选与关键词搜索在外层套一层：合并后的行都用同样的列名，
+        # 无需在两个子查询里各写一遍过滤条件。
+        where: list[str] = []
+        params: dict[str, Any] = {"k": user_key, "limit": limit, "offset": offset}
+        if forum.strip():
+            where.append("fname = :forum")
+            params["forum"] = forum.strip()
+        if keyword.strip():
+            where.append("(title LIKE :kw ESCAPE '!' OR text LIKE :kw ESCAPE '!')")
+            params["kw"] = "%" + keyword.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        outer = f"SELECT * FROM ({union})"
+        if where:
+            outer += " WHERE " + " AND ".join(where)
         with self._connect() as conn:
             conn.execute("BEGIN")
             if conn.execute("SELECT 1 FROM users WHERE user_key = ?", (user_key,)).fetchone() is None:
                 raise KeyError(f"User not found: {user_key}")
             total = conn.execute(
-                f"SELECT COUNT(*) FROM ({union})", {"k": user_key}
+                f"SELECT COUNT(*) FROM ({outer})", params
             ).fetchone()[0]
+            # 可用吧列表供前端做下拉筛选（全量，不受当前筛选影响）。
+            forums_available = [
+                r[0] for r in conn.execute(
+                    "SELECT DISTINCT fname FROM ("
+                    "  SELECT fname FROM user_threads WHERE user_key = :k "
+                    "  UNION SELECT fname FROM user_posts WHERE user_key = :k"
+                    ") WHERE fname <> '' ORDER BY fname",
+                    {"k": user_key},
+                ).fetchall()
+            ]
             rows = conn.execute(
-                f"SELECT * FROM ({union}) ORDER BY create_time DESC, tid DESC, pid DESC "
+                f"{outer} ORDER BY create_time DESC, tid DESC, pid DESC "
                 "LIMIT :limit OFFSET :offset",
-                {"k": user_key, "limit": limit, "offset": offset},
+                params,
             ).fetchall()
         items = [dict(r) for r in rows]
         for item in items:
@@ -2432,6 +2457,9 @@ class AnalyticsDatabase:
         return {
             "user_key": user_key,
             "kind": kind,
+            "forum": forum.strip(),
+            "keyword": keyword.strip(),
+            "forums_available": forums_available,
             "total": int(total),
             "limit": limit,
             "offset": offset,

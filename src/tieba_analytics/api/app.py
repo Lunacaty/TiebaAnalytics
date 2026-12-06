@@ -180,6 +180,7 @@ class CredentialRequest(BaseModel):
     bduss: str = Field("", description="百度贴吧 BDUSS cookie 值")
     stoken: str = Field("", description="百度贴吧 STOKEN cookie 值（可选）")
     proxy: str = Field("", description="HTTP 代理，如 http://127.0.0.1:7897（可选）")
+    proxy_bypass: bool = Field(False, description="直连贴吧（忽略代理）；国内站点通常更快")
 
 
 class LlmSettingsRequest(BaseModel):
@@ -616,6 +617,7 @@ def create_app(
             "bduss_configured": bool(cfg.tieba.bduss),
             "stoken_configured": bool(cfg.tieba.stoken),
             "proxy": cfg.tieba.proxy or "",
+            "proxy_bypass": cfg.tieba.proxy_bypass,
         }
 
     @app.post("/api/v1/settings/credentials", tags=["meta"], summary="设置贴吧凭证")
@@ -625,6 +627,9 @@ def create_app(
         cfg.tieba.stoken = (req.stoken or "").strip()
         if req.proxy.strip():
             cfg.tieba.proxy = req.proxy.strip()
+        cfg.tieba.proxy_bypass = bool(req.proxy_bypass)
+        if cfg.tieba.proxy_bypass:
+            cfg.tieba.proxy = None
         # 网关是懒创建的，清掉缓存让下次采集用新凭证
         lazy["runtime"] = None
         # 落盘到 .env 只在该文件已存在时进行：否则测试或一次性运行会凭空
@@ -635,6 +640,7 @@ def create_app(
                 "bduss_configured": bool(cfg.tieba.bduss),
                 "stoken_configured": bool(cfg.tieba.stoken),
                 "proxy": cfg.tieba.proxy or "",
+            "proxy_bypass": cfg.tieba.proxy_bypass,
                 "persisted": False,
             }
         try:
@@ -657,6 +663,7 @@ def create_app(
             "bduss_configured": bool(cfg.tieba.bduss),
             "stoken_configured": bool(cfg.tieba.stoken),
             "proxy": cfg.tieba.proxy or "",
+            "proxy_bypass": cfg.tieba.proxy_bypass,
             "persisted": env_path.is_file(),
         }
 
@@ -1256,11 +1263,16 @@ def create_app(
     def archive_user_activity(
         user_key: str,
         kind: Literal["all", "thread", "reply", "comment"] = Query("all"),
+        forum: str = Query("", description="按吧筛选，留空=全部"),
+        keyword: str = Query("", description="关键词搜索（标题或正文）"),
         limit: int = Query(20, ge=1, le=500),
         offset: int = Query(0, ge=0, le=MAX_SQLITE_INT),
     ) -> dict[str, Any]:
         try:
-            return db.list_user_activity(user_key, kind=kind, limit=limit, offset=offset)
+            return db.list_user_activity(
+                user_key, kind=kind, forum=forum, keyword=keyword,
+                limit=limit, offset=offset,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"User not found: {user_key}") from exc
     @app.get("/api/v1/archive/users/{user_key:path}", tags=["archive"], summary="用户档案详情")

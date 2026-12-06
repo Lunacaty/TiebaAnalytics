@@ -111,6 +111,11 @@ export const App: React.FC = () => {
   const [userActivityKind, setUserActivityKind] = useState<'all' | 'thread' | 'reply' | 'comment'>('all');
   const [userActivityPage, setUserActivityPage] = useState(0);
   const [activityPageSize] = useState(20);
+  // 发言时间线的筛选与跳页
+  const [activityForum, setActivityForum] = useState('');
+  const [activityKeyword, setActivityKeyword] = useState('');
+  const [activityForums, setActivityForums] = useState<string[]>([]);
+  const [activityPageInput, setActivityPageInput] = useState('1');
   // 从归档中挑选目标（用户画像 / 单吧成分的复用入口）
   const [archivedUsers, setArchivedUsers] = useState<Array<Record<string, unknown>>>([]);
   const [archivedSnapshots, setArchivedSnapshots] = useState<Array<Record<string, unknown>>>([]);
@@ -128,7 +133,9 @@ export const App: React.FC = () => {
   const [bduss, setBduss] = useState('');
   const [stoken, setStoken] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
-  const [credStatus, setCredStatus] = useState<{ bduss: boolean; stoken: boolean; proxy: string }>({ bduss: false, stoken: false, proxy: '' });
+  // 贴吧是国内站点：默认直连，不走代理
+  const [proxyBypass, setProxyBypass] = useState(true);
+  const [credStatus, setCredStatus] = useState<{ bduss: boolean; stoken: boolean; proxy: string; proxy_bypass?: boolean }>({ bduss: false, stoken: false, proxy: '' });
 
   const client = useMemo(() => new TiebaAnalyticsClient({ baseUrl, token, demoMode }), [baseUrl, token, demoMode]);
   const activeTheme = useMemo(() => ACTIVE_THEMES.find((t) => t.id === themeId) ?? ACTIVE_THEMES[0], [themeId]);
@@ -177,8 +184,9 @@ export const App: React.FC = () => {
       }
       const cred = await settle(client.getCredentials());
       if (cred) {
-        setCredStatus({ bduss: cred.bduss_configured, stoken: cred.stoken_configured, proxy: cred.proxy ?? '' });
+        setCredStatus({ bduss: cred.bduss_configured, stoken: cred.stoken_configured, proxy: cred.proxy ?? '', proxy_bypass: cred.proxy_bypass });
         setProxyUrl(cred.proxy ?? '');
+        setProxyBypass(cred.proxy_bypass !== false);
       }
       if (st) setStats(st);
       if (snaps) setSnapshots(snaps);
@@ -208,11 +216,21 @@ export const App: React.FC = () => {
   }, [nav, client]);
 
   /** 拉取用户发言时间线（主题帖 + 回复 + 楼中楼合并，分页）。 */
-  const loadUserActivity = async (userKey: string, kind: 'all' | 'thread' | 'reply' | 'comment', page: number) => {
-    const res = await client.userActivity(userKey, kind, activityPageSize, page * activityPageSize);
+  const loadUserActivity = async (
+    userKey: string,
+    kind: 'all' | 'thread' | 'reply' | 'comment',
+    page: number,
+    forum = activityForum,
+    keyword = activityKeyword,
+  ) => {
+    const res = await client.userActivity(
+      userKey, kind, activityPageSize, page * activityPageSize, forum, keyword,
+    );
     setUserActivity(res.items);
     setUserActivityTotal(res.total);
     setUserActivityPage(page);
+    setActivityPageInput(String(page + 1));
+    if (res.forums_available) setActivityForums(res.forums_available);
   };
   const handleExport = async (format: 'json' | 'csv' | 'gexf') => {
     if (!forumData) return;
@@ -617,6 +635,31 @@ export const App: React.FC = () => {
                     ))}
                   </div>
                 </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
+                  <select className="input-field" style={{ width: 160 }} value={activityForum}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setActivityForum(v);
+                      if (userData) void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, 0, v, activityKeyword); });
+                    }}>
+                    <option value="">全部贴吧</option>
+                    {activityForums.map((f) => <option key={f} value={f}>{f}</option>)}
+                  </select>
+                  <input className="input-field" style={{ flex: '1 1 200px' }}
+                    value={activityKeyword}
+                    onChange={(e) => setActivityKeyword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && userData) void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, 0, activityForum, activityKeyword); });
+                    }}
+                    placeholder="搜索标题或正文，回车执行" />
+                  <button className="btn" onClick={() => userData && void runTask(async () => {
+                    await loadUserActivity(userData.user_key, userActivityKind, 0, activityForum, activityKeyword);
+                  })}><span>搜索</span></button>
+                  <button className="btn" onClick={() => {
+                    setActivityForum(''); setActivityKeyword('');
+                    if (userData) void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, 0, '', ''); });
+                  }}><span>重置</span></button>
+                </div>
                 {userActivity.length === 0 && <p className="t-grad-muted" style={{ margin: 0, fontSize: 13 }}>该用户在当前筛选下没有已归档的发言。</p>}
                 {userActivity.length > 0 && (
                 <div style={{ overflowX: 'auto' }}>
@@ -648,8 +691,19 @@ export const App: React.FC = () => {
                       onClick={() => void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, userActivityPage - 1); })}>
                       <span>上一页</span>
                     </button>
+                    <span className="t-grad-muted" style={{ fontSize: 12 }}>第</span>
+                    <input className="input-field" style={{ width: 64, padding: '4px 8px', fontSize: 12, textAlign: 'center' }}
+                      value={activityPageInput}
+                      onChange={(e) => setActivityPageInput(e.target.value.replace(/[^0-9]/g, ''))}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return;
+                        const total = Math.max(1, Math.ceil(userActivityTotal / activityPageSize));
+                        const n = Math.min(total, Math.max(1, parseInt(activityPageInput || '1', 10) || 1));
+                        setActivityPageInput(String(n));
+                        void runTask(async () => { await loadUserActivity(userData.user_key, userActivityKind, n - 1); });
+                      }} />
                     <span className="t-grad-muted" style={{ fontSize: 12 }}>
-                      第 {userActivityPage + 1} / {Math.max(1, Math.ceil(userActivityTotal / activityPageSize))} 页
+                      / {Math.max(1, Math.ceil(userActivityTotal / activityPageSize))} 页（回车跳转）
                     </span>
                     <button className="btn" style={{ padding: '4px 10px', fontSize: 12 }}
                       disabled={(userActivityPage + 1) * activityPageSize >= userActivityTotal}
@@ -858,7 +912,11 @@ export const App: React.FC = () => {
               <label style={{ fontSize: 12 }}>
                 网络代理 {credStatus.proxy ? <span className="t-grad-accent">（{credStatus.proxy}）</span> : <span className="t-grad-muted">（未配置）</span>}
               </label>
-              <input className="input-field" value={proxyUrl} onChange={(e) => setProxyUrl(e.target.value)} placeholder="例如 http://127.0.0.1:7897，留空则不修改" />
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0', fontSize: 12.5, cursor: 'pointer' }}>
+                <input type="checkbox" checked={proxyBypass} onChange={(e) => setProxyBypass(e.target.checked)} />
+                <span>直连贴吧（推荐，国内站点不走代理更快）</span>
+              </label>
+              <input className="input-field" value={proxyUrl} onChange={(e) => setProxyUrl(e.target.value)} placeholder="例如 http://127.0.0.1:7897，留空则不修改" disabled={proxyBypass} />
               <p className="t-grad-muted" style={{ margin: '4px 0 0', fontSize: 11.5, lineHeight: 1.6 }}>
                 若采集时报连接超时，多半是代理把 tiebac.baidu.com 解析成了假 IP。填入本机代理地址可解决。
               </p>
@@ -901,9 +959,9 @@ export const App: React.FC = () => {
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button className="btn" onClick={() => setShowSettings(false)}><span>关闭</span></button>
               <button className="btn btn-primary" onClick={() => void runTask(async () => {
-                if (bduss.trim() || stoken.trim() || proxyUrl.trim()) {
-                  const res = await client.saveCredentials(bduss.trim(), stoken.trim(), proxyUrl.trim());
-                  setCredStatus({ bduss: res.bduss_configured, stoken: res.stoken_configured, proxy: res.proxy ?? '' });
+                if (bduss.trim() || stoken.trim() || proxyUrl.trim() || proxyBypass) {
+                  const res = await client.saveCredentials(bduss.trim(), stoken.trim(), proxyUrl.trim(), proxyBypass);
+                  setCredStatus({ bduss: res.bduss_configured, stoken: res.stoken_configured, proxy: res.proxy ?? '', proxy_bypass: res.proxy_bypass });
                   setBduss(''); setStoken('');
                 }
                 const payload: Record<string, unknown> = { provider: llmProvider };

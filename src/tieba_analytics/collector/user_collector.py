@@ -138,6 +138,7 @@ class UserCollector:
         id_arg: str | int,
         max_pages: int = 20,
         rn: int = 50,
+        user_name_hint: str = "",
     ) -> tuple[list[FollowForumRecord], bool]:
         """Fetch all followed forums for a user with automatic PC-API fallback.
 
@@ -258,6 +259,34 @@ class UserCollector:
                 # 降级成失败样本（否则隐藏关注列表的成员会触发整吧 5% 熔断）。
                 if not app_completed:
                     network_error = network_error or exc
+
+        # 主接口与 PC 回退都拿不到时（用户隐藏了关注列表），用 /home/get/panel
+        # 的 honor.grade 兜底：它只暴露等级 >=6 的关注吧，虽不完整但远好于空。
+        # 该接口必须用**用户名**，不能用 uid —— 传 uid 会返回 no=1130025。
+        if not records and user_name_hint:
+            try:
+                grade = await self.gateway.fetch_honor_grade(user_name_hint)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("honor grade fallback failed for %s: %s", id_arg, exc)
+                grade = {}
+            for level_text, names in grade.items():
+                try:
+                    level = int(level_text)
+                except (TypeError, ValueError):
+                    level = 1
+                for name in names:
+                    records.setdefault(
+                        name,
+                        FollowForumRecord(
+                            user_key=user_key,
+                            fname=name,
+                            level=level,
+                            exp=0,
+                            source="honor_grade",
+                        ),
+                    )
+            if records:
+                privacy_hidden = False
 
         # Any transient failure on a later page must abort: a partial follow list
         # would be cached as complete. Only a fully successful PC fallback may

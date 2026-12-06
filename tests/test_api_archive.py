@@ -102,6 +102,19 @@ class TestArchiveApi(unittest.TestCase):
         for key in ("limit", "offset", "total", "items"):
             self.assertIn(key, data)
 
+
+    def test_user_activity_forum_filter_and_search(self) -> None:
+        """发言时间线支持按吧筛选与关键词搜索。"""
+        base = "/api/v1/archive/users/tb.1.u1/activity"
+        res = self.client.get(base, params={"forum": "显卡"})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIn("forums_available", res.json())
+        # 关键词命中
+        hit = self.client.get(base, params={"keyword": "回复测试"})
+        self.assertEqual(hit.status_code, 200, hit.text)
+        # 关键词不命中
+        miss = self.client.get(base, params={"keyword": "绝对不存在的串xyz"})
+        self.assertEqual(miss.json()["total"], 0)
     def test_user_activity_kind_filter_and_paging(self) -> None:
         res = self.client.get("/api/v1/archive/users/tb.1.u1/activity", params={"kind": "thread"})
         self.assertEqual(res.status_code, 200, res.text)

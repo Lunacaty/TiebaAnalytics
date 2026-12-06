@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Whole-Paragraph Subtle Text-Gradient System — All 19 Themes
+   Whole-Paragraph Subtle Text-Gradient System — All 20 Themes
    ========================================================================== */
 :root, [data-theme='jasmine'] {
   --ink-primary-start: #3e8a66; --ink-primary-end: #1d4d37;
@@ -134,6 +134,13 @@
   --ink-muted-start: #bfb29b; --ink-muted-end: #8f816a;
   --ink-on-accent-start: #1c150c; --ink-on-accent-end: #332615;
 }
+[data-theme='pop-art'] {
+  --ink-primary-start: #2d3561; --ink-primary-end: #111324;
+  --ink-secondary-start: #475285; --ink-secondary-end: #242b4d;
+  --ink-accent-start: #eb2876; --ink-accent-end: #a80c4c;
+  --ink-muted-start: #5e6a94; --ink-muted-end: #384266;
+  --ink-on-accent-start: #ffffff; --ink-on-accent-end: #ffe5f0;
+}
 
 body { color: var(--ink-primary-end); }
 
@@ -213,6 +220,19 @@ h1, h2, h3, h4, h5, h6, p, label, small, .kpi-value { width: fit-content; max-wi
 [data-theme='collage'] .sidebar .nav-item.active small,
 [data-theme='collage'] .sidebar .nav-item.active .t-grad-muted {
   background-image: linear-gradient(96deg, #ffffff 0%, #ffe0e0 100%);
+  -webkit-background-clip: text; background-clip: text;
+  color: transparent; -webkit-text-fill-color: transparent;
+}
+
+/* 波普艺术：激活导航项采用高饱和明黄底+墨黑硬描边，保持高对比深墨字 */
+[data-theme='pop-art'] .sidebar .nav-item.active span {
+  background-image: linear-gradient(96deg, #1b2244 0%, #0b0d1a 100%);
+  -webkit-background-clip: text; background-clip: text;
+  color: transparent; -webkit-text-fill-color: transparent;
+}
+[data-theme='pop-art'] .sidebar .nav-item.active small,
+[data-theme='pop-art'] .sidebar .nav-item.active .t-grad-muted {
+  background-image: linear-gradient(96deg, #3c4673 0%, #1d2442 100%);
   -webkit-background-clip: text; background-clip: text;
   color: transparent; -webkit-text-fill-color: transparent;
 }

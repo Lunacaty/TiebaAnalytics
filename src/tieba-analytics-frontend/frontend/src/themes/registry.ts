@@ -2,7 +2,8 @@ export type ActiveThemeId =
   | 'jasmine' | 'hydrangea' | 'ink-wash' | 'snow-night'
   | 'sketch' | 'collage' | 'parchment' | 'ukiyo-e'
   | 'cosmos' | 'cyberpunk' | 'vaporwave' | 'modern-tech'
-  | 'adventure' | 'anime-fantasy' | 'chibi' | 'pixel-art' | 'egyptian' | 'winxp' | '1999';
+  | 'adventure' | 'anime-fantasy' | 'chibi' | 'pixel-art'
+  | 'egyptian' | 'winxp' | '1999' | 'pop-art';
 
 export interface TextGradientPair {
   start: string;
@@ -29,7 +30,7 @@ export interface ThemeSpec {
 export const ACTIVE_THEMES: ThemeSpec[] = [
   {
     id: 'jasmine', name: '白绿茉莉', enName: 'White-Green Jasmine', category: '花卉自然', mode: 'light',
-    tagline: '温润宣白与清雅翠玉，满幅藤蔓花枝、远景叶影与微风花瓣',
+    tagline: '温润宣白与清雅翠玉，满幅舒展花枝、枝头重瓣茉莉、含苞花蕾与微风飘瓣',
     previewSwatches: ['#f3f8f1', '#237a57', '#183729'],
     textGradients: {
       primary: { start: '#3e8a66', end: '#1d4d37' },
@@ -41,7 +42,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'hydrangea', name: '蓝白绣球', enName: 'Blue-White Hydrangea', category: '花卉自然', mode: 'light',
-    tagline: '梅雨晴空下的满屏绣球花丛、细雨斜丝与涟漪露珠光晕',
+    tagline: '梅雨晴空下的层叠四瓣绣球花团、锯齿翠叶、斜丝细雨与水面露珠涟漪',
     previewSwatches: ['#eef5fc', '#2b6cb0', '#153459'],
     textGradients: {
       primary: { start: '#336eb8', end: '#173a66' },
@@ -53,7 +54,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'ink-wash', name: '水墨国风', enName: 'Chinese Ink Wash', category: '东方雅韵', mode: 'light',
-    tagline: '留白宣纸、远山层峦、松枝飞鸟与朱砂印记，淡墨徐徐晕入焦墨',
+    tagline: '留白宣纸、远山层峦、苍松劲枝、归雁孤舟与朱砂篆印，淡墨徐徐晕入焦墨',
     previewSwatches: ['#f4efe6', '#9e3328', '#1f1c19'],
     textGradients: {
       primary: { start: '#756a60', end: '#38322c' },
@@ -65,7 +66,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'snow-night', name: '蓝黑雪夜', enName: 'Midnight Snow Night', category: '夜色星海', mode: 'dark',
-    tagline: '深靛霜夜、月晕极光、雪松林脊与三层视差飘雪',
+    tagline: '深靛霜夜、流动极光绸带、霜月星海、雪松林脊与三层晶莹飘雪',
     previewSwatches: ['#081121', '#5ea8eb', '#dcebfa'],
     textGradients: {
       primary: { start: '#cfe4fa', end: '#82b4e8' },
@@ -77,7 +78,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'sketch', name: '简笔画', enName: 'Hand-Drawn Sketch', category: '纸艺手绘', mode: 'light',
-    tagline: '点阵速写本上的铅笔涂鸦、手绘太阳、纸飞机航迹与小山丘',
+    tagline: '点阵速写本上的活页装订孔、铅笔涂鸦云朵、纸飞机回环航迹与手绘小屋山丘',
     previewSwatches: ['#fbf9f2', '#3565a8', '#222630'],
     textGradients: {
       primary: { start: '#55678a', end: '#29354d' },
@@ -89,7 +90,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'collage', name: '红白拼贴', enName: 'Red-White Collage', category: '纸艺手绘', mode: 'light',
-    tagline: '高反差朱红与冷白撕纸拼贴、波普网点、斜切胶带与硬边版画投影',
+    tagline: '高反差朱红与冷白撕纸拼贴、波普网点、邮戳票根、斜切胶带与硬边版画投影',
     previewSwatches: ['#f5f1ea', '#d91e26', '#161414'],
     textGradients: {
       primary: { start: '#3d3436', end: '#141011' },
@@ -101,7 +102,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'parchment', name: '羊皮纸', enName: 'Antique Parchment', category: '纸艺手绘', mode: 'light',
-    tagline: '古典航海手稿羊皮卷、旋转罗盘星盘、经纬刻度与火漆鹅毛笔',
+    tagline: '古典航海手稿羊皮卷、十六方位旋转罗盘星盘、恒向经纬线、鹅毛笔与火漆纹章',
     previewSwatches: ['#f2e7d0', '#9c4128', '#2e1f12'],
     textGradients: {
       primary: { start: '#94683d', end: '#4f351c' },
@@ -113,7 +114,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'ukiyo-e', name: '日式浮世绘', enName: 'Japanese Ukiyo-e', category: '东方雅韵', mode: 'light',
-    tagline: '和纸版画肌理、普鲁士蓝翻涌浪涛、远眺富士雪顶与绯红霞云',
+    tagline: '和纸版画肌理、神奈川普鲁士蓝浪爪飞沫、远眺富士雪顶、绯红霞云与丹顶双鹤',
     previewSwatches: ['#f3ead5', '#224c78', '#152538'],
     textGradients: {
       primary: { start: '#3c6799', end: '#1b3657' },
@@ -125,7 +126,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'cosmos', name: '群星太空', enName: 'Deep Cosmos', category: '夜色星海', mode: 'dark',
-    tagline: '深空螺旋星云、环状行星轨道、星座连线与漫天微光星尘',
+    tagline: '深空旋涡星系、多层土星光环与卫星、星座连线、划空流星与漫天星尘',
     previewSwatches: ['#070a18', '#7d78f2', '#dfe6ff'],
     textGradients: {
       primary: { start: '#d2dbff', end: '#8b9be8' },
@@ -137,7 +138,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'cyberpunk', name: '赛博朋克', enName: 'Cyberpunk', category: '未来霓虹', mode: 'dark',
-    tagline: '霓虹雨夜巨型都市剪影、透视激光网格、全息雷达与赛博切角',
+    tagline: '霓虹雨夜巨型摩天都市、全息灯牌、透视激光地网、扫描雷达与电子雨丝',
     previewSwatches: ['#0b0714', '#e83895', '#ccf5ff'],
     textGradients: {
       primary: { start: '#bdf0fc', end: '#63c7e0' },
@@ -149,7 +150,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'vaporwave', name: '蒸汽波', enName: 'Vaporwave', category: '未来霓虹', mode: 'light',
-    tagline: '复古条纹落日、粉紫透视网格、棕榈剪影与梦幻霓虹棱柱',
+    tagline: '80年代复古条纹落日、粉紫透视合成器地网、摇曳棕榈剪影与悬浮线框棱柱',
     previewSwatches: ['#f6ecfc', '#b83280', '#2b1647'],
     textGradients: {
       primary: { start: '#6e46a6', end: '#381f5c' },
@@ -161,7 +162,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'modern-tech', name: '现代科技', enName: 'Modern Tech', category: '未来霓虹', mode: 'light',
-    tagline: '极简建筑蓝图网格、脉冲光纤回路与同心精密雷达环',
+    tagline: '精密建筑蓝图坐标网、脉冲光纤数据流、双向旋转陀螺仪与雷达扫描环',
     previewSwatches: ['#f1f5fa', '#1e66d0', '#142236'],
     textGradients: {
       primary: { start: '#3d6496', end: '#1b3557' },
@@ -173,7 +174,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'adventure', name: '冒险卡通', enName: 'Adventure Cartoon', category: '幻想趣味', mode: 'light',
-    tagline: '手绘热气球、奇遇藏宝路线、卡通云朵与翠绿远丘',
+    tagline: '彩条手绘热气球、奇遇藏宝虚线与红叉标记、蓬松卡通云朵与雪峰绿丘',
     previewSwatches: ['#fdf6e3', '#c95e20', '#2b1c0e'],
     textGradients: {
       primary: { start: '#966335', end: '#4f3116' },
@@ -185,7 +186,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'anime-fantasy', name: '奇幻二次元', enName: 'Anime Fantasy', category: '幻想趣味', mode: 'light',
-    tagline: '浮空晶岛、旋转星辉魔法阵、流光丝带与魔力星芒',
+    tagline: '浮空水晶群岛、双层逆转星辉魔法阵、流光极光丝带与璀璨四芒星芒',
     previewSwatches: ['#f2effc', '#6e3cc9', '#231747'],
     textGradients: {
       primary: { start: '#6148a6', end: '#31215e' },
@@ -197,7 +198,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'chibi', name: '萌系Q版', enName: 'Cute Chibi', category: '幻想趣味', mode: 'light',
-    tagline: '草莓奶霜云朵、软萌彩虹桥、闪耀小星与漂浮小心心',
+    tagline: '草莓奶霜云朵、五彩糖果彩虹桥、闪耀圆润小星、漂浮爱心与梦幻花丘',
     previewSwatches: ['#fff5f8', '#d44874', '#3d1c27'],
     textGradients: {
       primary: { start: '#9c4664', end: '#542133' },
@@ -209,7 +210,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'pixel-art', name: '像素艺术', enName: '8-Bit Pixel Art', category: '复古经典', mode: 'light',
-    tagline: '8-Bit 像素云朵、阶梯草坪、迷你像素城堡与硬朗方角阴影',
+    tagline: '8-Bit 像素云朵、阶梯棋盘草坪、红旗像素古堡、像素松林与金币方砖',
     previewSwatches: ['#f2f4e8', '#237d4c', '#1a242b'],
     textGradients: {
       primary: { start: '#4d7082', end: '#243a45' },
@@ -221,7 +222,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'egyptian', name: '埃及壁画', enName: 'Egyptian Mural', category: '复古经典', mode: 'light',
-    tagline: '砂岩壁画肌理、太阳翼盘、大漠金字塔、尼罗河波纹与荷鲁斯之眼',
+    tagline: '砂岩壁画莲花纹带、展翅太阳翼盘、吉萨三金字塔、方尖碑、纸莎草与荷鲁斯之眼',
     previewSwatches: ['#f4e6c8', '#1d5680', '#2e1d0d'],
     textGradients: {
       primary: { start: '#996833', end: '#523516' },
@@ -233,7 +234,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: 'winxp', name: 'WinXP', enName: 'WinXP Luna', category: '复古经典', mode: 'light',
-    tagline: '经典蓝天白云与翠绿 Bliss 山丘，Luna 湛蓝顶栏与立体微浮雕',
+    tagline: '经典晴空层积白云与翠绿 Bliss 起伏草丘，Luna 湛蓝顶栏与立体微浮雕',
     previewSwatches: ['#e8f0fa', '#1e60c4', '#102545'],
     textGradients: {
       primary: { start: '#2d62b8', end: '#133369' },
@@ -245,7 +246,7 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
   },
   {
     id: '1999', name: '1999', enName: 'Reverse: 1999', category: '复古经典', mode: 'dark',
-    tagline: '重返未来复古神秘学、鎏金星盘纺轮、箱中暖褐暗房与逆升暴雨雨丝',
+    tagline: '重返未来复古神秘学、双层鎏金星盘纺轮、伦敦钟楼雾影与逆升暴雨雨丝',
     previewSwatches: ['#13100d', '#c99a4b', '#ede2cc'],
     textGradients: {
       primary: { start: '#ede2cc', end: '#c9b48d' },
@@ -254,5 +255,17 @@ export const ACTIVE_THEMES: ThemeSpec[] = [
       muted: { start: '#bfb29b', end: '#8f816a' },
     },
     chartPalette: ['#d4a24c', '#c2523e', '#4b8a78', '#8c6bb8', '#c97b4b', '#6d94b5'],
+  },
+  {
+    id: 'pop-art', name: '波普艺术', enName: 'Pop Art Comic', category: '纸艺手绘', mode: 'light',
+    tagline: '安迪·沃霍尔与利希滕斯坦经典波普：本戴网点、漫画速度线、星爆对话气泡与高饱和三原色粗描边',
+    previewSwatches: ['#fffdf2', '#ff1e7a', '#0057e7'],
+    textGradients: {
+      primary: { start: '#2d3561', end: '#111324' },
+      secondary: { start: '#475285', end: '#242b4d' },
+      accent: { start: '#eb2876', end: '#a80c4c' },
+      muted: { start: '#5e6a94', end: '#384266' },
+    },
+    chartPalette: ['#ff1e7a', '#0057e7', '#ffb800', '#00b4d8', '#8b2cf5', '#ff5722'],
   },
 ];

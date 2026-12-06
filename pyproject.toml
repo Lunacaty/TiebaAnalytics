@@ -36,3 +36,8 @@ tieba-analytics = "tieba_analytics.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# chat/ 下是外部解压的仓库副本，不能被当作测试收集（重名模块会干扰根目录测试）。
+norecursedirs = ['chat', '.venv', 'desktop', 'node_modules', '.rollback_*', '.pytest_cache', '__pycache__']
+testpaths = ['tests']

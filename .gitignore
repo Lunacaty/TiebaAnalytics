@@ -30,3 +30,9 @@ desktop/release/
 desktop/dist/
 desktop/build/
 desktop/*.log
+
+# 运行产物
+family_run.log
+family_stdout.log
+family_report.json
+.tmp_family_run.py

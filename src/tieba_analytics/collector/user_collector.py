@@ -144,23 +144,21 @@ class UserCollector:
 
         Returns `(records, privacy_hidden)`.
         """
-        client = self.gateway.client
-        # aiotieba 收到 id=0 / 空字符串时会把它当成「当前登录用户」，返回的是
-        # BDUSS 所属账号的关注列表——那会把别人的数据写成目标用户的，污染整份
-        # 统计。这里把无效 id 统一归一为 None，交给下面的兜底逻辑处理。
+        # 防护：aiotieba.get_follow_forums(0) 会返回当前 BDUSS 登录账号自身的关注列表！
         if isinstance(id_arg, int) and id_arg <= 0:
             logger.warning(
-                "fetch_follow_forums(%r) 收到无效 uid=%r，改用用户名/portrait 查询",
-                user_key, id_arg,
+                "fetch_follow_forums(%r) 收到无效 uid=%d，改用 user_name_hint",
+                user_key,
+                id_arg,
             )
-            id_arg = (user_name_hint or "").strip() or ""
+            id_arg = (user_name_hint or "").strip()
         elif isinstance(id_arg, str) and not id_arg.strip():
-            id_arg = (user_name_hint or "").strip() or ""
+            id_arg = (user_name_hint or "").strip()
         if not id_arg:
-            # 既没有 uid 也没有 portrait/用户名：无法查询，直接按「不可见」返回，
-            # 绝不发起一个会落到当前登录账号上的请求。
             logger.warning("fetch_follow_forums(%r) 无任何可用身份，跳过", user_key)
             return [], True
+
+        client = self.gateway.client
         records: dict[str, FollowForumRecord] = {}
         privacy_hidden = False
         network_error: Exception | None = None
@@ -540,10 +538,7 @@ class UserCollector:
         profile = await self.resolve_profile(identifier)
         if not profile.has_identity:
             raise ValueError(f"无法解析用户身份: {identifier!r}")
-        # user_id=0 会被 aiotieba 当成当前登录用户，必须排除
-        id_arg: str | int = (
-            profile.user_id if profile.user_id and profile.user_id > 0 else ""
-        ) or profile.portrait or identifier
+        id_arg: str | int = (profile.user_id if profile.user_id > 0 else "") or profile.portrait or identifier
         ukey = profile.canonical_key
         completed = set(skip_resources or [])
         base = base_dataset or UserDataset(profile=profile)

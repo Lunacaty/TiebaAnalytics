@@ -348,9 +348,7 @@ class ForumCollector:
 
         async def _fetch_member_uncached(prof: UserProfile) -> tuple[UserProfile, list[Any], bool] | None:
             # 优先传 user_id (int)：aiotieba.get_follow_forums 遇到 str 会每页额外发一次 get_user_info!
-            enrich_id_arg: str | int = (
-                prof.user_id if prof.user_id and prof.user_id > 0 else ""
-            ) or prof.portrait or prof.user_name
+            enrich_id_arg: str | int = prof.portrait or (prof.user_id if prof.user_id > 0 else "") or prof.user_name
             if enrich_profile and (not prof.age and not prof.ip_location and prof.gender == "unknown"):
                 try:
                     enriched = await self.user_collector.resolve_profile(enrich_id_arg)
@@ -365,11 +363,7 @@ class ForumCollector:
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Profile enrich failed for %s: %s", enrich_id_arg, exc)
 
-            # user_id 可能为 0（成员列表不带 uid）；传 0 会被 aiotieba 当成
-            # 「当前登录用户」，返回的是我们自己的关注列表。必须显式排除。
-            follow_id_arg: str | int = (
-                prof.user_id if prof.user_id and prof.user_id > 0 else ""
-            ) or prof.portrait or prof.user_name
+            follow_id_arg: str | int = (prof.user_id if prof.user_id > 0 else "") or prof.portrait or prof.user_name
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(
                     prof.canonical_key, follow_id_arg, max_pages=follow_forum_pages,

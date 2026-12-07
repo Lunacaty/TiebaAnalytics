@@ -8,10 +8,12 @@ import logging
 import random
 import socket
 import ssl
+import sys
 import time
 from typing import Any, Callable, Coroutine, TypeVar
 
 from ..config import TiebaConfig
+from .panel_fetcher import PanelFetcher
 
 logger = logging.getLogger(__name__)
 
@@ -85,14 +87,16 @@ class _SessionNetCore:
         import aiohttp
 
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(
-                ssl=_build_permissive_ssl_context(),
-                family=socket.AF_UNSPEC,
-                limit=0,
-                keepalive_timeout=getattr(self.timeout, "http_keepalive", 30.0),
-                ttl_dns_cache=getattr(self.timeout, "dns_ttl", 600),
-                enable_cleanup_closed=True,
-            )
+            conn_kwargs: dict[str, Any] = {
+                "ssl": _build_permissive_ssl_context(),
+                "family": socket.AF_UNSPEC,
+                "limit": 0,
+                "keepalive_timeout": getattr(self.timeout, "http_keepalive", 30.0),
+                "ttl_dns_cache": getattr(self.timeout, "dns_ttl", 600),
+            }
+            if sys.version_info < (3, 12, 7):
+                conn_kwargs["enable_cleanup_closed"] = True
+            connector = aiohttp.TCPConnector(**conn_kwargs)
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 cookie_jar=aiohttp.DummyCookieJar(),
@@ -208,7 +212,7 @@ class TiebaGateway:
         self._client_factory = client_factory
         self._client: Any = None
         self._session_net_core: _SessionNetCore | None = None
-        self._panel_session: Any = None
+        self._panel_fetcher: PanelFetcher | None = None
         self._panel_inflight: dict[str, asyncio.Future[dict[str, list[str]]]] = {}
         # max_concurrency <= 0 表示不限制并发：用一个足够大的上限代替信号量，
         # 避免为「无限」单独写一条代码路径。
@@ -268,13 +272,13 @@ class TiebaGateway:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         client = self._client
         session_net_core = self._session_net_core
-        panel_session = self._panel_session
+        panel_fetcher = self._panel_fetcher
         self._client = None
         self._session_net_core = None
-        self._panel_session = None
+        self._panel_fetcher = None
         try:
-            if panel_session is not None and not panel_session.closed:
-                await panel_session.close()
+            if panel_fetcher is not None:
+                await panel_fetcher.aclose()
         finally:
             try:
                 if session_net_core is not None:
@@ -297,25 +301,21 @@ class TiebaGateway:
         return self._client
 
 
-    def _ensure_panel_session(self) -> Any:
-        import aiohttp
-
-        if self._panel_session is None or self._panel_session.closed:
-            panel_conc = int(getattr(self.config, "panel_max_concurrency", 6))
-            conn = aiohttp.TCPConnector(
-                ssl=_build_permissive_ssl_context(),
-                family=socket.AF_UNSPEC,
-                limit=max(16, panel_conc * 2) if panel_conc > 0 else 0,
-                keepalive_timeout=30.0,
-                ttl_dns_cache=600,
-                enable_cleanup_closed=True,
+    def _ensure_panel_fetcher(self) -> PanelFetcher:
+        if self._panel_fetcher is None:
+            proxy = None if self.config.proxy_bypass else self.config.proxy
+            self._panel_fetcher = PanelFetcher(
+                mode=getattr(self.config, "panel_mode", "auto"),
+                bduss=self.config.bduss,
+                proxy=proxy,
+                timeout=self.config.request_timeout,
+                concurrency=int(getattr(self.config, "panel_max_concurrency", 6)),
+                driver_fallback=bool(getattr(self.config, "panel_driver_fallback", True)),
+                driver_pool_size=int(getattr(self.config, "panel_driver_pool_size", 1)),
+                headless=bool(getattr(self.config, "panel_headless", True)),
+                driver_path=getattr(self.config, "panel_driver_path", None),
             )
-            self._panel_session = aiohttp.ClientSession(
-                connector=conn,
-                cookie_jar=aiohttp.DummyCookieJar(),
-                trust_env=False,
-            )
-        return self._panel_session
+        return self._panel_fetcher
 
     async def fetch_honor_grade(self, user_name: str) -> dict[str, list[str]]:
         """抓 /home/get/panel 的 honor.grade —— 隐藏关注用户也能看到的高等级关注吧。
@@ -353,64 +353,11 @@ class TiebaGateway:
                 self._panel_inflight.pop(clean_name, None)
 
     async def _fetch_honor_grade_once(self, clean_name: str) -> dict[str, list[str]]:
-        import aiohttp
+        fetcher = self._ensure_panel_fetcher()
+        async with self._panel_semaphore:
+            await self._panel_limiter.acquire()
+            return await fetcher.fetch(clean_name)
 
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Accept-Encoding": "gzip, deflate",
-            "Connection": "keep-alive",
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"https://tieba.baidu.com/home/main?un={clean_name}",
-        }
-        cookie = f"BDUSS={self.config.bduss}" if self.config.bduss else ""
-        if cookie:
-            headers["Cookie"] = cookie
-        proxy = None if self.config.proxy_bypass else self.config.proxy
-        session = self._ensure_panel_session()
-        timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
-
-        payload: Any = None
-        for attempt in range(2):
-            async with self._panel_semaphore:
-                await self._panel_limiter.acquire()
-                try:
-                    async with session.get(
-                        "https://tieba.baidu.com/home/get/panel",
-                        params={"un": clean_name},
-                        headers=headers,
-                        proxy=proxy,
-                        timeout=timeout,
-                    ) as resp:
-                        if resp.status == 429 or resp.status >= 500:
-                            if attempt == 0:
-                                await asyncio.sleep(random.uniform(0.8, 1.5))
-                                continue
-                            return {}
-                        if resp.status != 200:
-                            return {}
-                        payload = await resp.json(content_type=None)
-                        break
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("honor grade failed for %r (attempt %d): %s", clean_name, attempt + 1, exc)
-                    if attempt == 0:
-                        await asyncio.sleep(random.uniform(0.3, 0.7))
-                        continue
-                    return {}
-        if not isinstance(payload, dict):
-            return {}
-        grade = ((payload.get("data") or {}).get("honor") or {}).get("grade")
-        out: dict[str, list[str]] = {}
-        if isinstance(grade, dict):
-            for level, block in grade.items():
-                names = (block or {}).get("forum_list") if isinstance(block, dict) else None
-                if names:
-                    out[str(level)] = [str(n) for n in names if str(n).strip()]
-        return out
     async def call(
         self,
         fn: Callable[..., Coroutine[Any, Any, T]],

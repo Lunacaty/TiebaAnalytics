@@ -291,6 +291,7 @@ class CollectionService:
         refresh: bool = False,
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+        progress_cb: Callable[[int, int], None] | None = None,
     ):
         # BUG-10.1/二次审计: <=0 与 None 都表示不限成员，归一后再派生 key/run_key。
         if max_members is not None and max_members <= 0:
@@ -343,6 +344,7 @@ class CollectionService:
                 follow_forum_pages=follow_forum_pages,
                 existing_samples=existing,
                 on_sample=buffer.add,
+                progress_cb=progress_cb,
                 user_cache_loader=cache_loader,
                 shared_user_cache=self._shared_user_cache if use_user_cache else None,
                 shared_inflight=self._shared_inflight,

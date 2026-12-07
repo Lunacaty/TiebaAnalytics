@@ -155,6 +155,11 @@ class TiebaConfig:
     rate_limit_per_sec: float = 40.0
     panel_max_concurrency: int = 6
     panel_rate_limit_per_sec: float = 6.0
+    panel_mode: str = "auto"  # "auto" | "http" | "curl_cffi" | "playwright" | "selenium"
+    panel_driver_fallback: bool = True
+    panel_driver_pool_size: int = 1
+    panel_headless: bool = True
+    panel_driver_path: str | None = None
     request_timeout: float = 15.0
     max_retries: int = 3
     retry_base_delay: float = 0.6
@@ -182,6 +187,16 @@ class TiebaConfig:
         self.rate_limit_per_sec = _finite_float(self.rate_limit_per_sec, 40.0, minimum=0.0)
         self.panel_max_concurrency = _finite_int(self.panel_max_concurrency, 6, minimum=0)
         self.panel_rate_limit_per_sec = _finite_float(self.panel_rate_limit_per_sec, 6.0, minimum=0.0)
+        mode = str(self.panel_mode or "auto").strip().lower()
+        if mode not in {"auto", "http", "curl_cffi", "playwright", "selenium"}:
+            mode = "auto"
+        self.panel_mode = mode
+        self.panel_driver_fallback = bool(self.panel_driver_fallback)
+        self.panel_driver_pool_size = _finite_int(self.panel_driver_pool_size, 1, minimum=1)
+        self.panel_headless = bool(self.panel_headless)
+        self.panel_driver_path = (
+            str(self.panel_driver_path).strip() if self.panel_driver_path is not None else ""
+        ) or None
         self.request_timeout = _finite_float(self.request_timeout, 15.0, minimum=1.0)
         self.max_retries = _finite_int(self.max_retries, 3, minimum=0)
         self.retry_base_delay = _finite_float(self.retry_base_delay, 0.6, minimum=0.0)
@@ -301,6 +316,13 @@ class AppConfig:
                 rate_limit_per_sec=_env_float("TIEBA_RATE_LIMIT_PER_SEC", 40.0, minimum=0.0),
                 panel_max_concurrency=_env_int("TIEBA_PANEL_MAX_CONCURRENCY", 6, minimum=0),
                 panel_rate_limit_per_sec=_env_float("TIEBA_PANEL_RATE_LIMIT_PER_SEC", 6.0, minimum=0.0),
+                panel_mode=_env_str("TIEBA_PANEL_MODE", "auto"),
+                panel_driver_fallback=_env_str("TIEBA_PANEL_DRIVER_FALLBACK", "1").strip().lower()
+                not in {"0", "false", "no", "off"},
+                panel_driver_pool_size=_env_int("TIEBA_PANEL_DRIVER_POOL_SIZE", 1, minimum=1),
+                panel_headless=_env_str("TIEBA_PANEL_HEADLESS", "1").strip().lower()
+                not in {"0", "false", "no", "off"},
+                panel_driver_path=_env_str("TIEBA_PANEL_DRIVER_PATH") or _env_str("CHROME_DRIVER_PATH") or None,
                 request_timeout=_env_float("TIEBA_REQUEST_TIMEOUT", 15.0, minimum=1.0),
                 max_retries=_env_int("TIEBA_MAX_RETRIES", 3, minimum=0),
                 retry_base_delay=_env_float("TIEBA_RETRY_BASE_DELAY", 0.6, minimum=0.0),

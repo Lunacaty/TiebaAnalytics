@@ -1017,8 +1017,7 @@ class ForumActivityHistoryCollector:
                 try:
                     follows, hidden = await self.user_collector.fetch_follow_forums(
                         profile.canonical_key,
-                        (profile.user_id if profile.user_id and profile.user_id > 0 else "")
-                        or profile.portrait or ident,
+                        (profile.user_id if profile.user_id > 0 else "") or profile.portrait or ident,
                         max_pages=follow_forum_pages,
                     )
                     profile.follow_forums_fetched = True

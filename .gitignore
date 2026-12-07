@@ -39,9 +39,3 @@ family_report.json
 
 # 用户旧仓库副本
 untitled/
-
-# 打包产物
-desktop/release*/
-desktop/dist/
-desktop/build/
-desktop/node_modules/

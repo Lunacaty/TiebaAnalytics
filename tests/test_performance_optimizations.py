@@ -1,4 +1,4 @@
-"""Regression & concurrency tests for forum/circle collection performance optimizations."""
+"""Regression & concurrency tests for forum/circle collection & 3-tier panel fetcher."""
 
 from __future__ import annotations
 
@@ -13,8 +13,15 @@ import pytest
 import yarl
 
 from tieba_analytics.collector.cache import CollectionService
-from tieba_analytics.collector.forum_collector import ForumCollector
 from tieba_analytics.collector.gateway import TiebaGateway
+from tieba_analytics.collector.panel_fetcher import (
+    PanelFetcher,
+    PanelFetchResult,
+    _AiohttpPanelBackend,
+    _BasePanelBackend,
+    is_degraded_panel_payload,
+)
+from tieba_analytics.collector.user_collector import UserCollector
 from tieba_analytics.config import TiebaConfig
 from tieba_analytics.storage.database import AnalyticsDatabase
 
@@ -51,16 +58,85 @@ async def test_session_net_core_runs_requests_concurrently() -> None:
             bodies = await asyncio.gather(*(hc.net_core.send(r) for r in reqs))
             elapsed = time.monotonic() - t0
             assert all(b == b"ok" for b in bodies)
-            # 8 concurrent 80ms requests would take >= 640ms if serialized; parallel should be << 400ms
             assert peak_active >= 4, f"Expected concurrent execution, peak_active={peak_active}"
             assert elapsed < 0.45, f"Requests appeared serialized: elapsed={elapsed:.3f}s"
     finally:
         await runner.cleanup()
 
 
+def test_degraded_panel_payload_detection() -> None:
+    """Verify silent 2-key degradation stub is accurately distinguished from healthy payloads."""
+    # Exact degraded payload observed in CURRENT_STATE_2026-12-07.md
+    assert is_degraded_panel_payload(
+        {"no": 0, "error": "成功", "data": {"tb_vip": False, "followed_count": 0}}
+    ) is True
+    # Healthy payload with honor.grade
+    assert is_degraded_panel_payload(
+        {"no": 0, "error": "成功", "data": {"honor": {"grade": {"6": {"forum_list": ["拉康"]}}}}}
+    ) is False
+    # Healthy payload where user simply has no Lv>=6 forums (honor key present as empty dict/list)
+    assert is_degraded_panel_payload(
+        {"no": 0, "error": "成功", "data": {"id": 123, "name": "u1", "honor": {}}}
+    ) is False
+    # Business error (no != 0) is NOT degradation
+    assert is_degraded_panel_payload({"no": 1130025, "error": "用户不存在", "data": {}}) is False
+
+
+@pytest.mark.asyncio
+async def test_panel_fetcher_auto_escalates_three_tiers() -> None:
+    """Verify automatic escalation: Tier 1 (degraded) -> Tier 2 (playwright) -> Tier 3 (selenium)."""
+    calls: list[tuple[str, str]] = []
+
+    class _FakeTier(_BasePanelBackend):
+        def __init__(self, name: str, degraded: bool, grade: dict[str, list[str]]) -> None:
+            self.name = name
+            self._degraded = degraded
+            self._grade = grade
+            self.closed = False
+
+        async def fetch(self, user_name: str) -> PanelFetchResult:
+            calls.append((self.name, user_name))
+            return PanelFetchResult(
+                grade={} if self._degraded else dict(self._grade),
+                degraded=self._degraded,
+                backend=self.name,
+                raw_ok=not self._degraded,
+            )
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    t1 = _FakeTier("curl_cffi", degraded=True, grade={})
+    t2 = _FakeTier("playwright", degraded=True, grade={})
+    t3 = _FakeTier("selenium", degraded=False, grade={"8": ["拉康", "哲学"]})
+
+    fetcher = PanelFetcher(mode="auto", backends=[t1, t2, t3], degrade_threshold=2)
+    assert fetcher.active_backend_name == "curl_cffi"
+
+    # 1st degraded hit on t1: still below threshold=2
+    assert await fetcher.fetch("u1") == {}
+    assert fetcher.active_backend_name == "curl_cffi"
+
+    # 2nd degraded hit on t1: escalates to t2 and immediately retries u2 on t2
+    assert await fetcher.fetch("u2") == {}
+    assert fetcher.active_backend_name == "playwright"
+
+    # 1st degraded hit on t2 (during normal fetch of u3)
+    assert await fetcher.fetch("u3") == {}
+    assert fetcher.active_backend_name == "playwright"
+
+    # 2nd degraded hit on t2 -> escalates to t3 (selenium) and returns full honor grade!
+    res = await fetcher.fetch("u4")
+    assert res == {"8": ["拉康", "哲学"]}
+    assert fetcher.active_backend_name == "selenium"
+
+    await fetcher.aclose()
+    assert t1.closed and t2.closed and t3.closed
+
+
 @pytest.mark.asyncio
 async def test_fetch_honor_grade_reuses_session_and_deduplicates_inflight() -> None:
-    """Verify /home/get/panel reuses one pooled ClientSession and coalesces concurrent calls."""
+    """Verify gateway.fetch_honor_grade reuses pooled aiohttp backend and coalesces inflight calls."""
     calls = 0
 
     async def panel_handler(request: web.Request) -> web.Response:
@@ -81,11 +157,13 @@ async def test_fetch_honor_grade_reuses_session_and_deduplicates_inflight() -> N
     base = f"http://127.0.0.1:{port}"
 
     try:
-        cfg = TiebaConfig(panel_max_concurrency=6, panel_rate_limit_per_sec=0.0)
+        cfg = TiebaConfig(panel_mode="http", panel_max_concurrency=6, panel_rate_limit_per_sec=0.0)
         async with TiebaGateway(cfg, client_factory=lambda: SimpleNamespace()) as gw:
-            session = gw._ensure_panel_session()
-
-            # Redirect panel URL to local test server by wrapping session.get
+            fetcher = gw._ensure_panel_fetcher()
+            backend = fetcher._backends[0]
+            assert isinstance(backend, _AiohttpPanelBackend)
+            session = backend._ensure_session()
+            backend._warmed = True  # skip live tieba.baidu.com warmup in offline test
             orig_get = session.get
 
             def _local_get(url, **kwargs):
@@ -93,17 +171,38 @@ async def test_fetch_honor_grade_reuses_session_and_deduplicates_inflight() -> N
 
             session.get = _local_get  # type: ignore[method-assign]
 
-            # 5 concurrent requests for the same username must coalesce into 1 HTTP request
             results = await asyncio.gather(*(gw.fetch_honor_grade("alice") for _ in range(5)))
             assert calls == 1
             assert all(r == {"10": ["拉康", "哲学"]} for r in results)
-            # Session is still the exact same reused instance
-            assert gw._ensure_panel_session() is session
+            assert backend._ensure_session() is session
 
-        # Panel session must be closed cleanly on gateway exit
         assert session.closed
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_fetch_follow_forums_guards_against_zero_user_id() -> None:
+    """Verify id_arg=0 never hits aiotieba.get_follow_forums(0) (which leaks self account)."""
+    called_ids: list[object] = []
+
+    class _Client:
+        async def get_follow_forums(self, id_arg, pn=1, rn=200):
+            called_ids.append(id_arg)
+            return SimpleNamespace(objs=[], has_more=False, err=None)
+
+    cfg = TiebaConfig(max_retries=0, rate_limit_per_sec=0.0)
+    async with TiebaGateway(cfg, client_factory=_Client) as gw:
+        uc = UserCollector(gw)
+        # uid=0 with no hint -> skipped completely, 0 upstream calls
+        recs, hidden = await uc.fetch_follow_forums("k0", 0)
+        assert recs == [] and hidden is True
+        assert called_ids == []
+
+        # uid=0 with user_name_hint -> falls back to user_name_hint, never passes 0
+        recs2, hidden2 = await uc.fetch_follow_forums("k1", 0, user_name_hint="alice_un")
+        assert recs2 == [] and hidden2 is True
+        assert called_ids == ["alice_un"]
 
 
 @pytest.mark.asyncio
@@ -117,7 +216,6 @@ async def test_forum_collector_prefers_int_uid_and_rn_200_and_cross_forum_cache(
             return 100 if fname == "吧A" else 200
 
         async def get_member_users(self, fname: str, pn: int = 1):
-            # Shared members u1..u5 appear in both 吧A and 吧B
             objs = [
                 SimpleNamespace(
                     user_id=1000 + i,
@@ -152,7 +250,6 @@ async def test_forum_collector_prefers_int_uid_and_rn_200_and_cross_forum_cache(
         cfg = TiebaConfig(max_concurrency=16, rate_limit_per_sec=0.0)
         async with TiebaGateway(cfg, client_factory=_MockClient) as gw:
             svc = CollectionService(db, gw)
-            # First forum: enrich_profile=False -> 0 homepage calls, 5 follow calls with int uid & rn=200
             meta_a, samples_a = await svc.forum_composition(
                 "吧A", strategy="member_list", pages=1, level_to_out=1, level_to_valid=4, enrich_profile=False
             )
@@ -161,17 +258,15 @@ async def test_forum_collector_prefers_int_uid_and_rn_200_and_cross_forum_cache(
             assert len(recorded_follow_calls) == 5
             assert all(isinstance(uid, int) and rn == 200 for uid, rn in recorded_follow_calls)
 
-            # Second forum with identical overlapping members: 0 additional follow calls!
             meta_b, samples_b = await svc.forum_composition(
                 "吧B", strategy="member_list", pages=1, level_to_out=1, level_to_valid=4, enrich_profile=False
             )
             assert len(samples_b) == 5
-            assert len(recorded_follow_calls) == 5  # Reused from shared cache!
+            assert len(recorded_follow_calls) == 5
 
-            # Fresh CollectionService (empty memory cache) still reuses SQLite DB cache!
             svc2 = CollectionService(db, gw)
             meta_c, samples_c = await svc2.forum_composition(
                 "吧C", strategy="member_list", pages=1, level_to_out=1, level_to_valid=4, enrich_profile=False
             )
             assert len(samples_c) == 5
-            assert len(recorded_follow_calls) == 5  # Reused from SQLite!
+            assert len(recorded_follow_calls) == 5

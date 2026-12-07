@@ -39,3 +39,6 @@ family_report.json
 
 # 用户旧仓库副本
 untitled/
+
+# 打包前的数据备份
+.backup_data/

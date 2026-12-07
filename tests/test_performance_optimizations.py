@@ -110,7 +110,7 @@ async def test_panel_fetcher_auto_escalates_three_tiers() -> None:
     t2 = _FakeTier("playwright", degraded=True, grade={})
     t3 = _FakeTier("selenium", degraded=False, grade={"8": ["拉康", "哲学"]})
 
-    fetcher = PanelFetcher(mode="auto", backends=[t1, t2, t3], degrade_threshold=2)
+    fetcher = PanelFetcher(mode="auto", backends=[t1, t2, t3], degrade_threshold=2, human_verify=False)
     assert fetcher.active_backend_name == "curl_cffi"
 
     # 1st degraded hit on t1: still below threshold=2
@@ -163,7 +163,6 @@ async def test_fetch_honor_grade_reuses_session_and_deduplicates_inflight() -> N
             backend = fetcher._backends[0]
             assert isinstance(backend, _AiohttpPanelBackend)
             session = backend._ensure_session()
-            backend._warmed = True  # skip live tieba.baidu.com warmup in offline test
             orig_get = session.get
 
             def _local_get(url, **kwargs):
@@ -270,3 +269,101 @@ async def test_forum_collector_prefers_int_uid_and_rn_200_and_cross_forum_cache(
             )
             assert len(samples_c) == 5
             assert len(recorded_follow_calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_selenium_ensure_pool_timeout_never_deadlocks() -> None:
+    """Regression for INCIDENT_2026-12-07_DEADLOCK: hung driver init must time out cleanly."""
+    from tieba_analytics.collector.panel_fetcher import _SeleniumPanelBackend
+
+    backend = _SeleniumPanelBackend(timeout=1.0, init_timeout=0.15, pool_size=1)
+    # Override _init_timeout directly for fast test (ctor clamps to 10.0)
+    backend._init_timeout = 0.15
+
+    def _hung_driver():
+        time.sleep(5.0)
+        return object()
+
+    backend._create_one_driver = _hung_driver  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    res = await backend.fetch("wkyyaaa")
+    elapsed = time.monotonic() - t0
+    assert res.timed_out is True
+    assert res.degraded is True
+    assert elapsed < 1.5
+    # Critical: _drivers must remain None (never an empty Queue that would deadlock next caller)
+    assert backend._drivers is None
+    await backend.aclose()
+
+
+@pytest.mark.asyncio
+async def test_panel_fetcher_human_verify_injects_cookies_and_recovers() -> None:
+    """Verify Option 3 human-in-the-loop verification injects cookies and stays on Tier 1."""
+    verify_calls = 0
+
+    class _CookieAwareTier(_BasePanelBackend):
+        name = "curl_cffi"
+
+        def __init__(self) -> None:
+            self.cookies: dict[str, str] = {}
+
+        def apply_cookies(self, cookies: dict[str, str]) -> None:
+            self.cookies.update(cookies)
+
+        async def fetch(self, user_name: str) -> PanelFetchResult:
+            if self.cookies.get("BAIDUID") == "verified_cookie":
+                return PanelFetchResult(
+                    grade={"9": ["拉康"]}, degraded=False, backend=self.name, raw_ok=True
+                )
+            return PanelFetchResult(grade={}, degraded=True, backend=self.name, raw_ok=False)
+
+    async def _fake_human_verify(probe_user: str) -> dict[str, str]:
+        nonlocal verify_calls
+        verify_calls += 1
+        return {"BAIDUID": "verified_cookie"}
+
+    tier1 = _CookieAwareTier()
+    fetcher = PanelFetcher(
+        mode="auto",
+        backends=[tier1],
+        degrade_threshold=2,
+        human_verify=True,
+        human_verifier=_fake_human_verify,
+    )
+    assert await fetcher.fetch("u1") == {}
+    assert verify_calls == 0
+    # 2nd degraded response triggers human verification once, injects cookies, and immediately succeeds!
+    assert await fetcher.fetch("u2") == {"9": ["拉康"]}
+    assert verify_calls == 1
+    assert fetcher.active_backend_name == "curl_cffi"
+    assert await fetcher.fetch("u3") == {"9": ["拉康"]}
+    assert verify_calls == 1
+    await fetcher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_panel_inflight_owner_cancellation_does_not_leak_future() -> None:
+    """Regression for Section 10: cancelled owner must resolve inflight Future so waiters never hang."""
+    started = asyncio.Event()
+
+    class _SlowBackend(_BasePanelBackend):
+        name = "slow"
+
+        async def fetch(self, user_name: str) -> PanelFetchResult:
+            started.set()
+            await asyncio.sleep(10.0)
+            return PanelFetchResult(grade={"6": ["x"]}, degraded=False, backend=self.name)
+
+    cfg = TiebaConfig(panel_mode="http", panel_rate_limit_per_sec=0.0, panel_timeout=5.0)
+    async with TiebaGateway(cfg, client_factory=lambda: SimpleNamespace()) as gw:
+        gw._panel_fetcher = PanelFetcher(mode="auto", backends=[_SlowBackend()], human_verify=False)
+        owner = asyncio.create_task(gw.fetch_honor_grade("bob"))
+        await started.wait()
+        waiter = asyncio.create_task(gw.fetch_honor_grade("bob"))
+        await asyncio.sleep(0.02)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        # Waiter must wake up immediately instead of hanging forever
+        res = await asyncio.wait_for(waiter, timeout=1.0)
+        assert res == {}

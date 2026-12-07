@@ -239,8 +239,23 @@ class ForumCollector:
         if hasattr(self.gateway.client, "get_fid"):
             try:
                 fid = int(await self.gateway.call(self.gateway.client.get_fid, forum_name) or 0)
+            except _PermanentUpstreamError:
+                # 吧不存在（错误码 3「该吧还未创建」）时绝不能继续：
+                # get_member_users 对不存在的吧不报错，而是返回全站随机用户
+                # （实测 total_page=56059），会把整份成分统计污染成无关人群。
+                raise
             except Exception:  # noqa: BLE001
                 fid = 0
+
+        # 成员列表接口对不存在的吧会返回全站随机用户（实测 total_page=56059），
+        # 必须先确认吧真实存在。get_forum 对不存在的吧抛 _PermanentUpstreamError，
+        # 这里直接向上抛，让调用方按「该吧不可采」跳过而不是写入脏数据。
+        try:
+            await self.gateway.call(self.gateway.client.get_forum, forum_name)
+        except _PermanentUpstreamError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_forum(%r) 失败（非永久错误，继续尝试采集）: %s", forum_name, exc)
 
         qualified, filtered_low = await self.sample_members(
             forum_name,
@@ -402,9 +417,16 @@ class ForumCollector:
 
             ukey = prof.canonical_key
             if shared_inflight is not None:
+                wait_cap = max(
+                    60.0,
+                    float(getattr(self.gateway.config, "request_timeout", 30.0)) * 2.0,
+                )
                 existing_fut = shared_inflight.get(ukey)
                 if existing_fut is not None:
-                    res = await asyncio.shield(existing_fut)
+                    try:
+                        res = await asyncio.wait_for(asyncio.shield(existing_fut), timeout=wait_cap)
+                    except asyncio.TimeoutError:
+                        return None
                     if res is None:
                         return None
                     r_prof, r_follows, r_hidden = res
@@ -418,18 +440,17 @@ class ForumCollector:
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[tuple[UserProfile, list[Any], bool] | None] = loop.create_future()
                 shared_inflight[ukey] = fut
+                res = None
                 try:
                     res = await _fetch_member_uncached(prof)
                     if res is not None and shared_user_cache is not None:
                         for k in _profile_keys(res[0]):
                             shared_user_cache[k] = res
+                finally:
+                    # 无论正常完成、异常还是 owner 被取消，都必须 resolve fut，
+                    # 彻底杜绝 waiter 在 asyncio.shield(fut) 上永久挂起。
                     if not fut.done():
                         fut.set_result(res)
-                except BaseException as exc:
-                    if not fut.done():
-                        fut.set_result(None)
-                    raise
-                finally:
                     if shared_inflight.get(ukey) is fut:
                         shared_inflight.pop(ukey, None)
             else:

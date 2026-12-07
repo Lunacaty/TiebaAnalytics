@@ -18,7 +18,18 @@ from .panel_fetcher import PanelFetcher
 logger = logging.getLogger(__name__)
 
 #: Answers that will not change on retry (missing forum/user, no permission).
-_PERMANENT_ERROR_HINTS = ("不存在", "已被封", "无权", "not exist", "banned")
+_PERMANENT_ERROR_HINTS = (
+    "不存在",
+    "已被封",
+    "无权",
+    "not exist",
+    "banned",
+    # 错误码 3「该吧还未创建，去创建这个吧」：吧不存在时 get_forum 的唯一答复。
+    # 不识别它会让 get_member_users 退化成「返回全站随机用户」（total_page=56059），
+    # 把整份成分统计污染成无关人群。
+    "还未创建",
+    "去创建这个吧",
+)
 
 #: Auth/login errors that will not change on retry with the same credentials,
 #: but are NOT permanent user/forum errors (callers may still fall back to
@@ -308,12 +319,16 @@ class TiebaGateway:
                 mode=getattr(self.config, "panel_mode", "auto"),
                 bduss=self.config.bduss,
                 proxy=proxy,
-                timeout=self.config.request_timeout,
+                timeout=float(getattr(self.config, "panel_timeout", 20.0)),
                 concurrency=int(getattr(self.config, "panel_max_concurrency", 6)),
                 driver_fallback=bool(getattr(self.config, "panel_driver_fallback", True)),
                 driver_pool_size=int(getattr(self.config, "panel_driver_pool_size", 1)),
                 headless=bool(getattr(self.config, "panel_headless", True)),
                 driver_path=getattr(self.config, "panel_driver_path", None),
+                human_verify=bool(getattr(self.config, "panel_human_verify", True)),
+                verify_timeout=float(getattr(self.config, "panel_verify_timeout", 180.0)),
+                recovery_interval=float(getattr(self.config, "panel_recovery_interval", 90.0)),
+                cooldown_seconds=float(getattr(self.config, "panel_cooldown_seconds", 45.0)),
             )
         return self._panel_fetcher
 
@@ -329,26 +344,34 @@ class TiebaGateway:
         if not clean_name:
             return {}
         # 并发去重：圈子查询中多个吧同时命中同一隐藏用户时只发一次请求。
+        wait_cap = max(
+            float(getattr(self.config, "panel_timeout", 20.0)) + 15.0,
+            float(getattr(self.config, "panel_verify_timeout", 180.0)) + 15.0
+            if getattr(self.config, "panel_human_verify", True)
+            else 35.0,
+        )
         existing_fut = self._panel_inflight.get(clean_name)
         if existing_fut is not None:
-            result = await asyncio.shield(existing_fut)
+            try:
+                result = await asyncio.wait_for(asyncio.shield(existing_fut), timeout=wait_cap)
+            except asyncio.TimeoutError:
+                return {}
             return {k: list(v) for k, v in result.items()}
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, list[str]]] = loop.create_future()
         self._panel_inflight[clean_name] = fut
+        result: dict[str, list[str]] = {}
         try:
-            result = await self._fetch_honor_grade_once(clean_name)
-            if not fut.done():
-                fut.set_result(result)
+            result = await asyncio.wait_for(self._fetch_honor_grade_once(clean_name), timeout=wait_cap)
             return {k: list(v) for k, v in result.items()}
-        except BaseException as exc:
-            if not fut.done():
-                fut.set_result({})
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
             return {}
         finally:
+            if not fut.done():
+                fut.set_result(result)
             if self._panel_inflight.get(clean_name) is fut:
                 self._panel_inflight.pop(clean_name, None)
 
@@ -390,6 +413,15 @@ class TiebaGateway:
                         err_text = str(err).lower()
                         if allow_soft_errors and any(k in err_text for k in SOFT_ERROR_HINTS):
                             return res
+                        # 错误码 3 = 该吧还未创建。中文 err 文本经过 GBK/UTF-8
+                        # 往返后常常变成乱码，关键词匹配不可靠，必须优先按码判断。
+                        _err_args = getattr(err, "args", None) or ()
+                        if getattr(err, "code", None) == 3 or (
+                            _err_args and _err_args[0] == 3
+                        ):
+                            raise _PermanentUpstreamError(
+                                f"贴吧不存在（错误码 3）: {err}"
+                            )
                         if any(k in err_text for k in _PERMANENT_ERROR_HINTS):
                             # Retrying a "forum does not exist" style answer only
                             # burns the retry budget and delays the real failure.

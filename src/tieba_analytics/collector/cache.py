@@ -48,7 +48,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_AGE_SECONDS = 7 * 24 * 3600
 # Per-sample checkpoint writes are buffered and flushed in one executemany,
 # so a 12,000-sample crawl does not open 12,000 SQLite connections.
-PARTIAL_SAMPLE_BATCH = 200
+# 每个用户采集完成立刻落库：中断时最多丢 1 个人，而不是 200 个。
+# 单条 upsert 的开销远小于一次网络请求，这里不做批量攒批。
+PARTIAL_SAMPLE_BATCH = 1
 
 
 
@@ -291,7 +293,6 @@ class CollectionService:
         refresh: bool = False,
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
-        progress_cb: Callable[[int, int], None] | None = None,
     ):
         # BUG-10.1/二次审计: <=0 与 None 都表示不限成员，归一后再派生 key/run_key。
         if max_members is not None and max_members <= 0:
@@ -344,7 +345,6 @@ class CollectionService:
                 follow_forum_pages=follow_forum_pages,
                 existing_samples=existing,
                 on_sample=buffer.add,
-                progress_cb=progress_cb,
                 user_cache_loader=cache_loader,
                 shared_user_cache=self._shared_user_cache if use_user_cache else None,
                 shared_inflight=self._shared_inflight,

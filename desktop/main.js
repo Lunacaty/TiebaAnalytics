@@ -66,11 +66,23 @@ function resolveBackendExe() {
 async function startBackend(port) {
   const exe = resolveBackendExe();
   if (!exe) throw new Error('找不到后端可执行文件，请先运行 desktop/build.ps1 构建');
+  // 数据必须跟着程序走，不写用户目录（%APPDATA%）：
+  // 显式指定 cwd 为程序所在目录，并给出绝对 TIEBA_DB_PATH，
+  // 避免相对路径随启动方式变化导致「数据写进另一个库」。
+  const appDir = path.dirname(app.getPath('exe'));
+  const dataDir = path.join(appDir, 'data');
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+  } catch (err) {
+    console.error('[backend] 无法创建数据目录:', dataDir, err);
+  }
   backendProc = spawn(exe, [], {
+    cwd: appDir,
     env: {
       ...process.env,
       TIEBA_ANALYTICS_PORT: String(port),
       TIEBA_ANALYTICS_HOST: '127.0.0.1',
+      TIEBA_DB_PATH: path.join(dataDir, 'tieba_analytics.db'),
     },
     stdio: 'ignore',
     windowsHide: true,
@@ -155,8 +167,44 @@ app.whenReady().then(async () => {
   });
 });
 
+let backendStopped = false;
+
+// Windows 上 child.kill() 只结束 wrapper 进程，PyInstaller 单文件 exe
+// 解压出的 python 子进程会留在后台（实测关掉 App 后面端仍在跑）。
+// 必须用 taskkill /T 连整棵进程树一起结束。
 function killBackend() {
-  if (backendProc && !backendProc.killed) backendProc.kill();
+  if (backendStopped) return;
+  backendStopped = true;
+  if (!backendProc || backendProc.killed) return;
+  const pid = backendProc.pid;
+  if (process.platform === 'win32' && pid) {
+    try {
+      spawn('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore', windowsHide: true,
+      });
+    } catch (err) {
+      console.error('[backend] taskkill failed:', err);
+    }
+  }
+  try {
+    backendProc.kill();
+  } catch (err) {
+    // 已经退出就忽略
+  }
 }
+
 app.on('window-all-closed', () => { killBackend(); app.quit(); });
-app.on('before-quit', killBackend);
+
+// before-quit 可能在窗口关闭前触发；preventDefault 让清理跑完再真正退出，
+// 否则 Electron 会直接结束而 taskkill 还没来得及执行。
+app.on('before-quit', (event) => {
+  if (backendStopped) return;
+  event.preventDefault();
+  killBackend();
+  setTimeout(() => app.quit(), 150);
+});
+
+// 进程被强杀 / 崩溃时的最后一道清理。
+process.on('exit', killBackend);
+process.on('SIGINT', () => { killBackend(); process.exit(0); });
+process.on('SIGTERM', () => { killBackend(); process.exit(0); });

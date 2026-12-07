@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -39,6 +40,39 @@ CST = timezone(timedelta(hours=8))
 
 # ThreadSortType / PostSortType integer values (avoids importing aiotieba here)
 _THREAD_SORT_CREATE = 1
+#: 纯水回复：整条只有数字 / 符号 / 中文数字，且很短。
+#: 例：3、+3.6、+6、三、六、11、+1
+_WATER_TEXT_PATTERN = re.compile(r"^[+\-0-9.．]+$")
+_WATER_CN_DIGITS = set("一二三四五六七八九十百千万零两")
+
+
+#: 标题里出现这些词，整帖跳过（盖楼/签到/水帖，不产出有意义成分）。
+_WATER_THREAD_HINTS = (
+    "水楼", "水贴", "水帖", "水塔", "盖楼", "刷经验", "水经验",
+    "签到楼", "打卡楼", "经验楼", "经验+3", "经验+三", "水一贴",
+)
+
+
+def is_water_text(text: Any) -> bool:
+    """判断一条回复是不是纯水（数字盖楼），是则不计入成分。
+
+    只匹配「整条就是一个数字或带符号数字」以及「整条都是中文数字」两种形态，
+    不碰「好」「嗯」这类短但真实的回复，避免误杀。
+    """
+    t = str(text or "").strip()
+    if not t or len(t) > 8:
+        return False
+    if _WATER_TEXT_PATTERN.match(t):
+        return True
+    return all(ch in _WATER_CN_DIGITS for ch in t)
+
+
+def is_water_thread_title(title: Any) -> bool:
+    """标题命中水楼关键字时整帖跳过。"""
+    t = str(title or "").strip()
+    if not t:
+        return False
+    return any(hint in t for hint in _WATER_THREAD_HINTS)
 _POST_SORT_DESC = 1
 
 
@@ -462,7 +496,7 @@ class ForumActivityHistoryCollector:
         return start_page
 
     async def _locate_post_page(
-        self, tid: int, end_ts: int, total_page: int, rn: int, max_reply_pages: int
+        self, tid: int, end_ts: int, total_page: int, rn: int
     ) -> int:
         """Find the first reply page whose oldest floor is at/older than ``end_ts``.
 
@@ -470,7 +504,9 @@ class ForumActivityHistoryCollector:
         post-window replies would exhaust the page budget on newer pages and
         miss every in-window floor.
         """
-        if total_page <= max_reply_pages:
+        # 没有页数上限后，二分只在「确实需要跳页」时才有意义：
+        # 单页帖子不必探测，其余一律二分定位到时间窗口边界。
+        if total_page <= 1:
             return 1
         client = self.gateway.client
         lo, hi = 1, total_page
@@ -549,14 +585,16 @@ class ForumActivityHistoryCollector:
                 f"帖子 {tid} 楼层页 1 返回错误: {getattr(first, 'err', None)!r}"
             )
         total_page = int(getattr(getattr(first, "page", None), "total_page", 1) or 1)
-        start_page = await self._locate_post_page(tid, end_ts, total_page, rn, max_reply_pages)
+        start_page = await self._locate_post_page(tid, end_ts, total_page, rn)
 
         counted = 0
         pn = start_page
         scanned = 0
         truncated = False
         exhausted = False  # a normal termination path was reached
-        while pn <= total_page and scanned < max_reply_pages:
+        # 不设页数上限：一直翻到「最旧楼层早于时间窗口起点」或翻完真实页码为止。
+        # 之前用 max_reply_pages 硬砍，窗口内的长楼会被静默截断。
+        while pn <= total_page:
             res = await self.gateway.call(
                 client.get_posts,
                 tid,
@@ -591,19 +629,25 @@ class ForumActivityHistoryCollector:
                 idx = self._period_index(periods, pt)
                 # 倒序抓楼层时第 1 页内嵌的 1 楼（楼主发帖）已在主题扫描阶段按
                 # kind="thread" 记录；去重键含 kind，这里再记一次会让楼主权重翻倍。
-                if idx is not None and int(getattr(post, "floor", 0) or 0) != 1:
+                if (
+                    idx is not None
+                    and int(getattr(post, "floor", 0) or 0) != 1
+                    and not is_water_text(getattr(post, "text", ""))
+                ):
                     self._record(stores[idx], events, getattr(post, "user", None), pt, "post")
                 for comment in getattr(post, "comments", []) or []:
                     ct = int(getattr(comment, "create_time", 0) or 0)
                     cidx = self._period_index(periods, ct)
-                    if cidx is not None:
+                    if cidx is not None and not is_water_text(
+                        getattr(comment, "text", "")
+                    ):
                         self._record(stores[cidx], events, getattr(comment, "user", None), ct, "comment")
             if not getattr(res, "has_more", False):
                 exhausted = True
                 break
             pn += 1
-        # Only a budget cut-off (not a natural end) counts as truncation.
-        if not exhausted and pn <= total_page and scanned >= max_reply_pages:
+        # 没有页数预算，只剩「真实页码翻完但上游说还有更多」这一种异常截断。
+        if not exhausted and pn <= total_page:
             truncated = True
         return counted, truncated
 
@@ -839,6 +883,8 @@ class ForumActivityHistoryCollector:
             for thread in threads:
                 if getattr(thread, "is_top", False):
                     continue  # skip pinned announcements (old create_time, not activity)
+                if is_water_thread_title(getattr(thread, "title", "")):
+                    continue  # 水楼/签到楼整帖跳过，不产出有意义成分
                 if done_threads >= max_threads:
                     truncated = True
                     thread_budget_hit = True

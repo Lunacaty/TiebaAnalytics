@@ -180,10 +180,10 @@ export class TiebaAnalyticsClient {
   }
 
   /** 按吧名对比：后端自动取最新快照，过期（默认 15 天）或从未采集则重新采集。 */
-  async compareForums(forumA: string, forumB: string, maxAgeDays = 15): Promise<ForumComparisonReport> {
+  async compareForums(forumA: string, forumB: string, maxAgeDays = 15, pages = 500): Promise<ForumComparisonReport> {
     if (this.config.demoMode) return MOCK_DATA.comparison;
     return this.request('/api/v1/compare/forums', {}, {
-      forum_a: forumA, forum_b: forumB, max_age_days: maxAgeDays,
+      forum_a: forumA, forum_b: forumB, max_age_days: maxAgeDays, pages,
     });
   }
 

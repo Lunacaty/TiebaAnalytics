@@ -160,6 +160,11 @@ class TiebaConfig:
     panel_driver_pool_size: int = 1
     panel_headless: bool = True
     panel_driver_path: str | None = None
+    panel_human_verify: bool = True
+    panel_verify_timeout: float = 180.0
+    panel_timeout: float = 20.0
+    panel_cooldown_seconds: float = 45.0
+    panel_recovery_interval: float = 90.0
     request_timeout: float = 15.0
     max_retries: int = 3
     retry_base_delay: float = 0.6
@@ -197,6 +202,11 @@ class TiebaConfig:
         self.panel_driver_path = (
             str(self.panel_driver_path).strip() if self.panel_driver_path is not None else ""
         ) or None
+        self.panel_human_verify = bool(self.panel_human_verify)
+        self.panel_verify_timeout = _finite_float(self.panel_verify_timeout, 180.0, minimum=15.0)
+        self.panel_timeout = _finite_float(self.panel_timeout, 20.0, minimum=3.0)
+        self.panel_cooldown_seconds = _finite_float(self.panel_cooldown_seconds, 45.0, minimum=1.0)
+        self.panel_recovery_interval = _finite_float(self.panel_recovery_interval, 90.0, minimum=5.0)
         self.request_timeout = _finite_float(self.request_timeout, 15.0, minimum=1.0)
         self.max_retries = _finite_int(self.max_retries, 3, minimum=0)
         self.retry_base_delay = _finite_float(self.retry_base_delay, 0.6, minimum=0.0)
@@ -323,6 +333,12 @@ class AppConfig:
                 panel_headless=_env_str("TIEBA_PANEL_HEADLESS", "1").strip().lower()
                 not in {"0", "false", "no", "off"},
                 panel_driver_path=_env_str("TIEBA_PANEL_DRIVER_PATH") or _env_str("CHROME_DRIVER_PATH") or None,
+                panel_human_verify=_env_str("TIEBA_PANEL_HUMAN_VERIFY", "1").strip().lower()
+                not in {"0", "false", "no", "off"},
+                panel_verify_timeout=_env_float("TIEBA_PANEL_VERIFY_TIMEOUT", 180.0, minimum=15.0),
+                panel_timeout=_env_float("TIEBA_PANEL_TIMEOUT", 20.0, minimum=3.0),
+                panel_cooldown_seconds=_env_float("TIEBA_PANEL_COOLDOWN_SECONDS", 45.0, minimum=1.0),
+                panel_recovery_interval=_env_float("TIEBA_PANEL_RECOVERY_INTERVAL", 90.0, minimum=5.0),
                 request_timeout=_env_float("TIEBA_REQUEST_TIMEOUT", 15.0, minimum=1.0),
                 max_retries=_env_int("TIEBA_MAX_RETRIES", 3, minimum=0),
                 retry_base_delay=_env_float("TIEBA_RETRY_BASE_DELAY", 0.6, minimum=0.0),

@@ -81,7 +81,7 @@ export const App: React.FC = () => {
   // Form inputs
   const [forumName, setForumName] = useState('显卡');
   const [strategy, setStrategy] = useState<SamplingStrategy>('active_threads');
-  const [forumPages, setForumPages] = useState(10);
+  const [forumPages, setForumPages] = useState(500);
   const [levelOut, setLevelOut] = useState(4);
   const [levelValid, setLevelValid] = useState(4);
   const [drillSub, setDrillSub] = useState('图拉丁');
@@ -432,7 +432,7 @@ export const App: React.FC = () => {
                   <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => void runTask(async () => {
                     const res = await client.collectFamily({
                       center_forum: famCenter, forums: famForums.split(',').map((s) => s.trim()).filter(Boolean),
-                      discover: 0, match: '', pages: 3, sample_per_forum: 7000, level_valid: 4,
+                      discover: 0, match: '', pages: 500, sample_per_forum: 12000, level_valid: 4,
                       distance_metric: famMetric, weight: famWeight, embedding_method: famEmbed,
                       cluster_threshold: 0.25, manual_center: '', axes: famAxes.split(',').map((s) => s.trim()).filter(Boolean),
                       dims: 0, min_share: 0.02, min_count: 0, centrifugality_k: 3.0, exclude_stopwords: famStopwords, extra_stopwords: [], refresh: false, restart: false, max_age_hours: 168,
@@ -444,7 +444,7 @@ export const App: React.FC = () => {
               </div>
               {!familyData && <EmptyState text="还没有家族分析结果。填写中心吧与成员吧后点「分析家族图谱」。" />}
               {familyData && <>
-              <div className="grid-2">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
                 <div className="card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
                     <h3 style={{ margin: 0, fontSize: 16 }}>

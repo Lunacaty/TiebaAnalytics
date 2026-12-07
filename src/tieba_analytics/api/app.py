@@ -66,7 +66,7 @@ class ForumAnalyzeRequest(BaseModel):
     strategy: Literal["member_list", "rank_list", "active_threads"] = Field(
         "member_list", description="采样策略"
     )
-    pages: int = Field(10, ge=1, le=500, description="成员/列表页数")
+    pages: int = Field(500, ge=1, le=500, description="成员/列表页数（默认 500 页 ≈ 12000 人）")
     level_to_out: int = Field(4, ge=1, le=18, description="目标吧准出等级")
     level_to_valid: int = Field(4, ge=1, le=18, description="关联吧准入等级")
     max_members: int = Field(7000, ge=0, le=12000, description="成员采样上限，0=不限（仍受 12000 硬上限）")
@@ -97,10 +97,14 @@ class FamilyAnalyzeRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
 
     center_forum: str = Field(..., min_length=1, description="中心吧")
-    forums: list[str] = Field(default_factory=list, max_length=30, description="其它成员吧")
-    discover: int = Field(0, ge=0, le=30, description="从中心吧成分自动发现 Top N 关联吧")
+    forums: list[str] = Field(
+        default_factory=list,
+        max_length=200,
+        description="其它成员吧（上限 200，含中心吧共 201 个）",
+    )
+    discover: int = Field(0, ge=0, le=200, description="从中心吧成分自动发现 Top N 关联吧")
     match: str = Field("", description="discover 时只保留名字含该子串的吧")
-    pages: int = Field(3, ge=1, le=500)
+    pages: int = Field(500, ge=1, le=500, description="每个成员吧的成员列表页数（默认 500 页 ≈ 12000 人）")
     follow_forum_pages: int = Field(5, ge=1, le=200, description="每个成员最多抓取关注吧页数；查家族默认只取前 5 页")
     sample_per_forum: int = Field(7000, ge=0, le=12000)
     level_valid: int = Field(4, ge=1, le=18)
@@ -1087,7 +1091,7 @@ def create_app(
         max_age_days: int = Query(15, ge=0, le=3650, description="快照超过该天数视为过期并重采，0=总是重采"),
         level_to_out: int = Query(4, ge=1, le=18),
         level_to_valid: int = Query(4, ge=1, le=18),
-        pages: int = Query(10, ge=1, le=500),
+        pages: int = Query(500, ge=1, le=500),
     ) -> dict[str, Any]:
         """Compare two forums by name; refresh a stale snapshot automatically."""
         import datetime as _dt

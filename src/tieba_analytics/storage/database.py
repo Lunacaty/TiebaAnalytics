@@ -2915,6 +2915,29 @@ class AnalyticsDatabase:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
+            # 断点样本同时写入 users / user_follow_forums：这两个表才是
+            # load_fresh_profiles_and_follows 的读取来源。只写 partial 表的话，
+            # 中断后再跑仍然要把同一批用户重新抓一遍。
+            for sample in samples:
+                try:
+                    sample.profile.canonical_key
+                except ValueError:
+                    continue
+                ukey = self._upsert_user_cur(conn, sample.profile)
+                for ff in sample.followed_forums:
+                    conn.execute(
+                        """
+                        INSERT INTO user_follow_forums (
+                            user_key, fname, fid, level, exp, source
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_key, fname) DO UPDATE SET
+                            fid = CASE WHEN excluded.fid > 0 THEN excluded.fid ELSE user_follow_forums.fid END,
+                            level = MAX(user_follow_forums.level, excluded.level),
+                            exp = MAX(user_follow_forums.exp, excluded.exp),
+                            source = CASE WHEN excluded.source != '' THEN excluded.source ELSE user_follow_forums.source END
+                        """,
+                        (ukey, ff.fname, ff.fid, ff.level, ff.exp, ff.source),
+                    )
         return len(rows)
 
     def load_partial_samples(self, run_key: str, period_index: int | None = None) -> list[ForumMemberSample]:

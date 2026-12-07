@@ -76,6 +76,9 @@ async function startBackend(port) {
   } catch (err) {
     console.error('[backend] 无法创建数据目录:', dataDir, err);
   }
+  // stdin 用 pipe：后端监视管道 EOF，Electron 退出（含崩溃）时 OS 关闭管道，
+  // 后端读 EOF 后自杀。这是唯一实测可靠的「父进程死 → 后端死」机制；
+  // taskkill /F /T 杀不掉 PyInstaller onefile 解出的 python 子进程。
   backendProc = spawn(exe, [], {
     cwd: appDir,
     env: {
@@ -84,7 +87,7 @@ async function startBackend(port) {
       TIEBA_ANALYTICS_HOST: '127.0.0.1',
       TIEBA_DB_PATH: path.join(dataDir, 'tieba_analytics.db'),
     },
-    stdio: 'ignore',
+    stdio: ['pipe', 'ignore', 'ignore'],
     windowsHide: true,
   });
   backendProc.on('error', (err) => console.error('[backend] spawn failed:', err));

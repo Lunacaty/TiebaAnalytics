@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import __version__
 from ..ai.profiler import AIProfiler
-from ..analytics.affinity import analyze_affinity
+from ..analytics.affinity import analyze_affinity, analyze_affinity_from_snapshots
 from ..analytics.forum_stats import (
     analyze_forum_snapshot,
     compare_forum_snapshots,
@@ -855,9 +855,9 @@ def create_app(
             async with _shared_service() as runtime:
                 sem = asyncio.Semaphore(8)  # concurrent forum fan-out
 
-                async def _collect(name: str):
+                async def _collect(name: str, *, need_samples: bool = False):
                     async with sem:
-                        _, samples = await runtime.call(
+                        meta, samples = await runtime.call(
                             "forum_composition",
                             name,
                             strategy="member_list",
@@ -870,16 +870,18 @@ def create_app(
                             refresh=req.refresh,
                             restart=req.restart,
                             max_age_seconds=req.max_age_hours * 3600,
+                            load_samples=need_samples,
+                            max_load_samples=req.max_samples_per_forum if need_samples else 0,
                         )
-                    return samples
+                    return meta.snapshot_id, samples
 
                 try:
-                    center_samples = await _collect(center)
+                    center_sid, center_samples = await _collect(center, need_samples=bool(req.discover))
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
                 except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
                     raise _upstream_failure(exc) from exc
-                samples_by_forum: dict[str, Any] = {center: center_samples}
+                snapshot_ids_by_forum: dict[str, str] = {center: center_sid}
                 failed_forums = 0
                 skipped: list[str] = []
 
@@ -889,24 +891,25 @@ def create_app(
                     if req.match:
                         candidates = [n for n in candidates if req.match in n]
                     names += [n for n in candidates if n not in names][: req.discover]
+                    center_samples = []  # release RAM immediately after discovery
 
                 others = names[1:]
                 if others:
                     collected = await asyncio.gather(
-                        *(_collect(n) for n in others), return_exceptions=True
+                        *(_collect(n, need_samples=False) for n in others), return_exceptions=True
                     )
-                    for name, samples in zip(others, collected):
-                        if isinstance(samples, asyncio.CancelledError):
+                    for name, result in zip(others, collected):
+                        if isinstance(result, asyncio.CancelledError):
                             # gather(return_exceptions=True) also catches cancellation;
                             # a disconnect must still unwind the whole fan-out.
-                            raise samples
-                        if isinstance(samples, BaseException):
-                            logger.warning("family collect failed for %s: %s", name, samples)
+                            raise result
+                        if isinstance(result, BaseException):
+                            logger.warning("family collect failed for %s: %s", name, result)
                             skipped.append(name)
                             failed_forums += 1
                             continue
-                        samples_by_forum[name] = samples
-                    if len(samples_by_forum) < 2:
+                        snapshot_ids_by_forum[name] = result[0]
+                    if len(snapshot_ids_by_forum) < 2:
                         raise HTTPException(
                             status_code=502,
                             detail=f"可用贴吧不足 2 个（失败 {failed_forums} 个）",
@@ -914,12 +917,13 @@ def create_app(
 
         except (UpstreamCollectionError, RuntimeError, TimeoutError, OSError) as exc:
             raise _upstream_failure(exc) from exc
-        if len(samples_by_forum) < 2:
+        if len(snapshot_ids_by_forum) < 2:
             raise HTTPException(status_code=400, detail="至少需要 2 个贴吧")
         try:
             report = await asyncio.to_thread(
-                analyze_affinity,
-                samples_by_forum,
+                analyze_affinity_from_snapshots,
+                db,
+                snapshot_ids_by_forum,
                 level_to_valid=req.level_valid,
                 weight=req.weight,
                 distance_metric=req.distance_metric,

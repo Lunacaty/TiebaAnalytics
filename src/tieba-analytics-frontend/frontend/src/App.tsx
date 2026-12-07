@@ -432,7 +432,7 @@ export const App: React.FC = () => {
                   <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => void runTask(async () => {
                     const res = await client.collectFamily({
                       center_forum: famCenter, forums: famForums.split(',').map((s) => s.trim()).filter(Boolean),
-                      discover: 0, match: '', pages: 500, sample_per_forum: 12000, level_valid: 4,
+                      discover: 0, match: '', pages: 500, sample_per_forum: 12000, level_valid: 1,
                       distance_metric: famMetric, weight: famWeight, embedding_method: famEmbed,
                       cluster_threshold: 0.25, manual_center: '', axes: famAxes.split(',').map((s) => s.trim()).filter(Boolean),
                       dims: 0, min_share: 0.02, min_count: 0, centrifugality_k: 3.0, exclude_stopwords: famStopwords, extra_stopwords: [], refresh: false, restart: false, max_age_hours: 168, max_samples_per_forum: 0,

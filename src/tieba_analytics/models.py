@@ -207,6 +207,7 @@ class ForumMemberSample:
     privacy_hidden: bool = False
     # Contribution weight (e.g. temporal-dampened activity count). 1.0 = one unit.
     weight: float = 1.0
+    _from_cache: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(slots=True)

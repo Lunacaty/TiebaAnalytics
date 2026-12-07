@@ -137,7 +137,7 @@ def _lock_key(method, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
     Positional/keyword/default/type variants of the same collection must map to
     one lock; control switches (refresh/restart/max_age) are excluded.
     """
-    controlled = {"self", "refresh", "restart", "max_age_seconds"}
+    controlled = {"self", "refresh", "restart", "max_age_seconds", "load_samples", "max_load_samples"}
     try:
         bound = inspect.signature(method).bind(None, *args, **kwargs)
         bound.apply_defaults()
@@ -293,12 +293,20 @@ class CollectionService:
         refresh: bool = False,
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+        load_samples: bool = True,
+        max_load_samples: int = 0,
     ):
         # BUG-10.1/二次审计: <=0 与 None 都表示不限成员，归一后再派生 key/run_key。
         if max_members is not None and max_members <= 0:
             max_members = None
+        # level_to_valid 是**分析期过滤参数**（build_composition_table 里按
+        # f.level >= level_to_valid 过滤），不影响采集产物：成员列表与每条
+        # 关注的 level/exp 在两种口径下完全一致，且 user_follow_forums 表
+        # 按用户存全量等级。因此键里用规范值 v1，不同分析口径共享同一份采集。
+        # （实测教训：v1/v4 键不同曾导致家族查询把 30 个已缓存吧全部重采，
+        # 20+ 分钟无结果。）
         key = (f"forum:{forum_name}|{strategy}|p{pages}|o{level_to_out}"
-               f"|v{level_to_valid}|m{max_members}|fp{follow_forum_pages}")
+               f"|v1|m{max_members}|fp{follow_forum_pages}")
         run_key = f"run:forum:{key}"
         if restart:
             self.db.clear_run(run_key)
@@ -308,7 +316,14 @@ class CollectionService:
             entry = self.db.get_cache(key)
             if self._reusable(entry, requested_end_ts=None, max_age_seconds=max_age_seconds, refresh=refresh) and entry.get("ref_id"):
                 try:
-                    return await self._off_loop(self.db.load_forum_snapshot, entry["ref_id"])
+                    if not load_samples:
+                        meta = await self._off_loop(self.db.load_forum_snapshot_meta, entry["ref_id"])
+                        return meta, []
+                    return await self._off_loop(
+                        self.db.load_forum_snapshot,
+                        entry["ref_id"],
+                        max_samples=max_load_samples,
+                    )
                 except KeyError:
                     pass
 
@@ -370,6 +385,8 @@ class CollectionService:
             coverage_end_ts=int(time.time()),
         )
         self.db.finish_run(run_key)
+        if not load_samples:
+            return meta, []
         return meta, samples
 
     # ------------------------------------------------------------------ #

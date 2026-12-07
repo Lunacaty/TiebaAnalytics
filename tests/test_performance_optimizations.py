@@ -367,3 +367,64 @@ async def test_panel_inflight_owner_cancellation_does_not_leak_future() -> None:
         # Waiter must wake up immediately instead of hanging forever
         res = await asyncio.wait_for(waiter, timeout=1.0)
         assert res == {}
+
+
+def test_sqlite_direct_affinity_matches_in_memory_exact() -> None:
+    """Verify analyze_affinity_from_snapshots matches analyze_affinity bit-for-bit (full & subsampled)."""
+    import random
+    from tieba_analytics.analytics.affinity import analyze_affinity, analyze_affinity_from_snapshots
+    from tieba_analytics.models import FollowForumRecord, ForumMemberSample, ForumSnapshotMeta, UserProfile
+
+    rng = random.Random(7)
+    popular = [f"hot_{i}" for i in range(40)]
+    tail = [f"tail_{i}" for i in range(500)]
+    with tempfile.TemporaryDirectory() as tmp:
+        db = AnalyticsDatabase(Path(tmp) / "aff.db")
+        snapshot_ids: dict[str, str] = {}
+        samples_by_forum: dict[str, list[ForumMemberSample]] = {}
+        for fi in range(5):
+            fname = f"bar_{fi}"
+            samples: list[ForumMemberSample] = []
+            for mi in range(80):
+                ukey = f"tb.1.{fi}_{mi}"
+                prof = UserProfile(user_id=fi * 1000 + mi + 1, portrait=ukey, user_name=f"u_{fi}_{mi}")
+                follows = {
+                    f.fname: f
+                    for f in (
+                        [FollowForumRecord(user_key=ukey, fname=rng.choice(popular), level=rng.randint(1, 10)) for _ in range(8)]
+                        + [FollowForumRecord(user_key=ukey, fname=rng.choice(tail), level=rng.randint(1, 10)) for _ in range(6)]
+                    )
+                }
+                samples.append(
+                    ForumMemberSample(
+                        profile=prof,
+                        target_forum_level=rng.randint(1, 10),
+                        followed_forums=list(follows.values()),
+                        privacy_hidden=(mi % 9 == 0),
+                        weight=1.0,
+                    )
+                )
+            meta = ForumSnapshotMeta(
+                snapshot_id=f"snap_{fi}",
+                forum_name=fname,
+                fid=fi + 1,
+                sampling_strategy="member_list",
+                pages_requested=5,
+                level_to_out=1,
+                level_to_valid=1,
+                total_sampled_users=len(samples),
+                valid_users=len(samples),
+            )
+            db.save_forum_snapshot(meta, samples)
+            snapshot_ids[fname] = meta.snapshot_id
+            samples_by_forum[fname] = samples
+
+        loaded_full = {f: db.load_forum_snapshot(sid)[1] for f, sid in snapshot_ids.items()}
+        r_mem = analyze_affinity(loaded_full, level_to_valid=3, axes=["hot_1", "hot_2"])
+        r_sql = analyze_affinity_from_snapshots(db, snapshot_ids, level_to_valid=3, axes=["hot_1", "hot_2"])
+        assert r_mem.to_dict() == r_sql.to_dict()
+
+        # Also verify subsampled pushdown matches exactly
+        r_mem_sub = analyze_affinity(loaded_full, level_to_valid=3, axes=["hot_1", "hot_2"], max_samples_per_forum=30)
+        r_sql_sub = analyze_affinity_from_snapshots(db, snapshot_ids, level_to_valid=3, axes=["hot_1", "hot_2"], max_samples_per_forum=30)
+        assert r_mem_sub.to_dict() == r_sql_sub.to_dict()

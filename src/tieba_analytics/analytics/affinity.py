@@ -78,7 +78,7 @@ def _normalized(v: np.ndarray) -> np.ndarray:
 
 
 def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
-    """Jensen-Shannon divergence in bits for two (non-negative) vectors."""
+    """Jensen-Shannon divergence in bits for two (non-negative) vectors (vectorized)."""
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
     ps, qs = _scaled_total(p), _scaled_total(q)
@@ -86,13 +86,14 @@ def _jsd(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
         return 1.0  # either distribution empty -> no similarity evidence
     p, q = _normalized(p), _normalized(q)
     m = 0.5 * (p + q)
+    mask_p = (p > eps) & (m > eps)
+    mask_q = (q > eps) & (m > eps)
     jsd = 0.0
-    for pi, qi, mi in zip(p, q, m):
-        if pi > eps and mi > eps:
-            jsd += 0.5 * pi * math.log2(pi / mi)
-        if qi > eps and mi > eps:
-            jsd += 0.5 * qi * math.log2(qi / mi)
-    return max(0.0, min(1.0, float(jsd)))
+    if mask_p.any():
+        jsd += 0.5 * float(np.sum(p[mask_p] * np.log2(p[mask_p] / m[mask_p])))
+    if mask_q.any():
+        jsd += 0.5 * float(np.sum(q[mask_q] * np.log2(q[mask_q] / m[mask_q])))
+    return max(0.0, min(1.0, jsd))
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -198,6 +199,55 @@ def subsample_forums(
     return out
 
 
+def _build_table_from_counters(
+    forums: list[str],
+    counters: dict[str, dict[str, float] | Counter[str]],
+    valid_members: list[float],
+    *,
+    min_component_share: float = 0.0,
+    min_component_count: int = 0,
+    protected_forums: set[str] | None = None,
+) -> CompositionTable:
+    """Materialize a CompositionTable by sparse-filtering each row BEFORE allocating NumPy.
+
+    Avoids allocating a dense (n_forums x 500k) matrix and pure-Python O(F*C)
+    filtering loop when rare tail forums exist across large member samples.
+    """
+    apply_filter = min_component_share > 0 or min_component_count > 0
+    protected = protected_forums or set()
+    filtered_rows: list[dict[str, float]] = []
+    context_set: set[str] = set()
+
+    for i, forum in enumerate(forums):
+        raw_row = counters[forum]
+        if apply_filter:
+            threshold = max(float(min_component_count), float(min_component_share) * valid_members[i])
+            row_dict = {
+                name: val
+                for name, val in raw_row.items()
+                if val > 0.0 and (val >= threshold or name in protected)
+            }
+        else:
+            row_dict = {name: val for name, val in raw_row.items() if val > 0.0}
+        filtered_rows.append(row_dict)
+        context_set.update(row_dict.keys())
+
+    contexts = sorted(context_set)
+    counts = np.zeros((len(forums), len(contexts)), dtype=float)
+    index = {name: j for j, name in enumerate(contexts)}
+    for i, row_dict in enumerate(filtered_rows):
+        row_arr = counts[i]
+        for name, value in row_dict.items():
+            row_arr[index[name]] = value
+
+    return CompositionTable(
+        forums=forums,
+        contexts=contexts,
+        counts=counts,
+        valid_members=np.asarray(valid_members, dtype=float),
+    )
+
+
 def build_composition_table(
     samples_by_forum: dict[str, Sequence[ForumMemberSample]],
     *,
@@ -215,11 +265,12 @@ def build_composition_table(
     and affinity metrics and cuts computation.
     """
     forums = list(samples_by_forum.keys())
-    counters: dict[str, Counter[str]] = {}
+    counters: dict[str, dict[str, float]] = {}
     valid_members: list[float] = []
+    excl = exclude_forums or set()
 
     for forum in forums:
-        counter: Counter[str] = Counter()
+        counter: dict[str, float] = {}
         valid_weight = 0.0
         for sample in samples_by_forum[forum]:
             if getattr(sample, "privacy_hidden", False):
@@ -228,51 +279,37 @@ def build_composition_table(
             weight = 1.0 if raw_weight is None else float(raw_weight)
             if not math.isfinite(weight) or weight <= 0:
                 continue
-            qualified = [f for f in sample.followed_forums if f.level >= level_to_valid]
-            usable = [
-                f for f in qualified
-                if f.fname
-                and not (exclude_self and f.fname == forum)
-                and not (exclude_forums and f.fname in exclude_forums)
-            ]
-            if not usable:
+            seen: set[str] = set()
+            for ff in sample.followed_forums:
+                if ff.level < level_to_valid:
+                    continue
+                fname = ff.fname
+                if not fname:
+                    continue
+                if exclude_self and fname == forum:
+                    continue
+                if excl and fname in excl:
+                    continue
+                seen.add(fname)
+            if not seen:
                 continue
             valid_weight += weight
-            seen: set[str] = set()
-            for ff in usable:
-                if ff.fname in seen:
-                    continue
-                seen.add(ff.fname)
-                counter[ff.fname] += weight
+            if weight == 1.0:
+                for fname in seen:
+                    counter[fname] = counter.get(fname, 0.0) + 1.0
+            else:
+                for fname in seen:
+                    counter[fname] = counter.get(fname, 0.0) + weight
         counters[forum] = counter
         valid_members.append(valid_weight)
 
-    contexts = sorted({name for counter in counters.values() for name in counter})
-    counts = np.zeros((len(forums), len(contexts)), dtype=float)
-    index = {name: j for j, name in enumerate(contexts)}
-    for i, forum in enumerate(forums):
-        for name, value in counters[forum].items():
-            counts[i, index[name]] = value
-
-    if min_component_share > 0 or min_component_count > 0:
-        filtered = np.zeros_like(counts)
-        for i in range(len(forums)):
-            threshold = max(float(min_component_count), float(min_component_share) * valid_members[i])
-            for j in range(len(contexts)):
-                if (
-                    contexts[j] in (protected_forums or set())
-                    or counts[i, j] >= threshold
-                ):
-                    filtered[i, j] = counts[i, j]
-        keep = [j for j in range(len(contexts)) if filtered[:, j].sum() > 0]
-        contexts = [contexts[j] for j in keep]
-        counts = filtered[:, keep]
-
-    return CompositionTable(
-        forums=forums,
-        contexts=contexts,
-        counts=counts,
-        valid_members=np.asarray(valid_members, dtype=float),
+    return _build_table_from_counters(
+        forums,
+        counters,
+        valid_members,
+        min_component_share=min_component_share,
+        min_component_count=min_component_count,
+        protected_forums=protected_forums,
     )
 
 
@@ -402,37 +439,97 @@ def _weighted_vectors(table: CompositionTable, weight: str) -> np.ndarray:
     raise ValueError(f"unsupported weight: {weight!r}")
 
 
+def _row_unit_l2(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Scale-invariant row L2 normalization (prevents overflow on 1e200 weights)."""
+    arr = np.asarray(mat, dtype=float)
+    n = arr.shape[0]
+    if arr.size == 0 or arr.shape[1] == 0:
+        return np.zeros_like(arr), np.zeros(n, dtype=bool)
+    scale = np.max(np.abs(arr), axis=1, keepdims=True)
+    nonzero = (scale.ravel() > 0.0)
+    safe_scale = np.where(scale > 0.0, scale, 1.0)
+    scaled = arr / safe_scale
+    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
+    valid = nonzero & (norms.ravel() > 0.0)
+    safe_norms = np.where(norms > 0.0, norms, 1.0)
+    return scaled / safe_norms, valid
+
+
+def _jsd_matrix_from_props(props: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    """Vectorized symmetric pairwise JSD matrix (in bits) from normalized rows."""
+    n = props.shape[0]
+    jsd_mat = np.zeros((n, n), dtype=float)
+    if n <= 1:
+        return jsd_mat
+    if props.shape[1] == 0:
+        jsd_mat.fill(1.0)
+        np.fill_diagonal(jsd_mat, 0.0)
+        return jsd_mat
+    row_sums = props.sum(axis=1)
+    empty = row_sums <= 0.0
+    # Compute upper triangle row-by-row with NumPy broadcasting (fast & low memory)
+    for i in range(n - 1):
+        if empty[i]:
+            jsd_mat[i, i + 1 :] = 1.0
+            jsd_mat[i + 1 :, i] = 1.0
+            continue
+        p = props[i : i + 1]  # (1, C)
+        q = props[i + 1 :]    # (n-1-i, C)
+        m = 0.5 * (p + q)
+        mp = (p > eps) & (m > eps)
+        mq = (q > eps) & (m > eps)
+        val = np.zeros(q.shape[0], dtype=float)
+        if mp.any():
+            ratio_p = np.where(mp, p / np.where(mp, m, 1.0), 1.0)
+            val += 0.5 * np.sum(np.where(mp, p * np.log2(ratio_p), 0.0), axis=1)
+        if mq.any():
+            ratio_q = np.where(mq, q / np.where(mq, m, 1.0), 1.0)
+            val += 0.5 * np.sum(np.where(mq, q * np.log2(ratio_q), 0.0), axis=1)
+        val = np.clip(val, 0.0, 1.0)
+        val = np.where(empty[i + 1 :], 1.0, val)
+        jsd_mat[i, i + 1 :] = val
+        jsd_mat[i + 1 :, i] = val
+    return jsd_mat
+
+
 def pairwise_affinity(
     table: CompositionTable,
     *,
     weight: str = "tfidf",
 ) -> list[PairwiseScore]:
-    """Compute pairwise affinity between every pair of forums.
-
-    ``weight`` controls the vectors used for cosine:
-    ``"tfidf"`` (recommended, down-weights ubiquitous forums), ``"proportion"``
-    or ``"count"``.
-    """
+    """Compute pairwise affinity between every pair of forums (vectorized)."""
     vectors = _weighted_vectors(table, weight)
     props = table.proportions()
+    n = len(table.forums)
+    if n <= 1:
+        return []
+
+    unit_v, valid_v = _row_unit_l2(vectors)
+    cos_mat = np.clip(unit_v @ unit_v.T, -1.0, 1.0) if unit_v.shape[1] > 0 else np.zeros((n, n))
+    cos_mat = np.where(np.outer(valid_v, valid_v), np.maximum(0.0, cos_mat), 0.0)
+
+    jsd_mat = _jsd_matrix_from_props(props)
+
+    prop_valid = (props.sum(axis=1) > 0.0) if props.shape[1] > 0 else np.zeros(n, dtype=bool)
+    if props.shape[1] > 0:
+        sqrt_p = np.sqrt(np.maximum(0.0, props))
+        bha_mat = np.clip(sqrt_p @ sqrt_p.T, 0.0, 1.0)
+        bha_mat = np.where(np.outer(prop_valid, prop_valid), bha_mat, 0.0)
+    else:
+        bha_mat = np.zeros((n, n), dtype=float)
 
     scores: list[PairwiseScore] = []
-    n = len(table.forums)
+    forums = table.forums
     for i in range(n):
+        fa = forums[i]
         for j in range(i + 1, n):
-            cos = _cosine(vectors[i], vectors[j])
-            jsd = _jsd(props[i], props[j])
-            if float(props[i].sum()) <= 0 or float(props[j].sum()) <= 0:
-                bha = 0.0
-            else:
-                bha = max(0.0, min(1.0, float(np.sum(np.sqrt(props[i] * props[j])))))
             scores.append(
                 PairwiseScore(
-                    a=table.forums[i],
-                    b=table.forums[j],
-                    cosine=max(0.0, cos),
-                    jsd_similarity=max(0.0, 1.0 - jsd),
-                    bhattacharyya=bha,
+                    a=fa,
+                    b=forums[j],
+                    cosine=float(cos_mat[i, j]),
+                    jsd_similarity=max(0.0, 1.0 - float(jsd_mat[i, j])),
+                    bhattacharyya=float(bha_mat[i, j]),
                 )
             )
     scores.sort(key=lambda s: (s.cosine + s.jsd_similarity) / 2.0, reverse=True)
@@ -440,51 +537,69 @@ def pairwise_affinity(
 
 
 def affinity_matrix(table: CompositionTable, *, weight: str = "tfidf") -> np.ndarray:
-    """Symmetric cosine-affinity matrix (diagonal = 1)."""
+    """Symmetric cosine-affinity matrix (diagonal = 1, vectorized)."""
     vectors = _weighted_vectors(table, weight)
     n = len(table.forums)
-    mat = np.eye(n)
-    for i in range(n):
-        for j in range(i + 1, n):
-            value = max(0.0, _cosine(vectors[i], vectors[j]))
-            mat[i, j] = mat[j, i] = value
+    if n == 0:
+        return np.zeros((0, 0), dtype=float)
+    unit_v, valid_v = _row_unit_l2(vectors)
+    if unit_v.shape[1] == 0:
+        return np.eye(n, dtype=float)
+    mat = np.clip(unit_v @ unit_v.T, 0.0, 1.0)
+    mat = np.where(np.outer(valid_v, valid_v), mat, 0.0)
+    np.fill_diagonal(mat, 1.0)
     return mat
 
 
 def distance_matrix(table: CompositionTable, *, metric: str = "hellinger") -> np.ndarray:
-    """Symmetric distance matrix between forums.
-
-    Metrics:
-    * ``hellinger`` (default, true metric on probability vectors)
-    * ``jsd`` (sqrt of Jensen-Shannon divergence, true metric)
-    * ``aitchison`` (Euclidean distance of centred-log-ratio transforms, the
-      statistically correct geometry for compositional data)
-    * ``cosine`` (cosine distance; not a true metric)
-    """
+    """Symmetric distance matrix between forums (vectorized)."""
     props = table.proportions()
     n = len(table.forums)
     if metric not in {"hellinger", "jsd", "aitchison", "cosine"}:
         raise ValueError(f"unsupported distance metric: {metric!r}")
-    dist = np.zeros((n, n))
-    for i in range(n):
-        for j in range(i + 1, n):
-            if metric == "hellinger":
-                d = _hellinger(props[i], props[j])
-            elif metric == "jsd":
-                d = math.sqrt(_jsd(props[i], props[j]))
-            elif metric == "aitchison":
-                # Aitchison geometry belongs on counts (only zero-free
-                # multiplicative replacement on raw counts is meaningful; adding
-                # 0.5 to already-normalised probabilities would swamp the signal).
-                d = _aitchison(table.counts[i], table.counts[j])
-            else:
-                d = 1.0 - max(0.0, _cosine(props[i], props[j]))
-            dist[i, j] = dist[j, i] = d
-    if metric == "aitchison":
-        sums = np.asarray(table.counts, dtype=float).sum(axis=1)
-        empty = sums <= 0
-        if empty.any():
-            dist = _fill_empty_aitchison(dist, empty, table.counts.shape[1])
+    if n <= 1:
+        return np.zeros((n, n), dtype=float)
+    if metric == "hellinger":
+        if props.shape[1] == 0:
+            dist = np.ones((n, n), dtype=float)
+            np.fill_diagonal(dist, 0.0)
+            return dist
+        valid = props.sum(axis=1) > 0.0
+        sqrt_p = np.sqrt(np.maximum(0.0, props))
+        dots = sqrt_p @ sqrt_p.T
+        dist = np.sqrt(np.clip(1.0 - dots, 0.0, 1.0))
+        dist = np.where(np.outer(valid, valid), dist, 1.0)
+        np.fill_diagonal(dist, 0.0)
+        return dist
+    if metric == "jsd":
+        dist = np.sqrt(np.maximum(0.0, _jsd_matrix_from_props(props)))
+        np.fill_diagonal(dist, 0.0)
+        return dist
+    if metric == "cosine":
+        unit_p, valid_p = _row_unit_l2(props)
+        if unit_p.shape[1] == 0:
+            dist = np.ones((n, n), dtype=float)
+            np.fill_diagonal(dist, 0.0)
+            return dist
+        cos = np.clip(unit_p @ unit_p.T, 0.0, 1.0)
+        cos = np.where(np.outer(valid_p, valid_p), cos, 0.0)
+        dist = 1.0 - cos
+        np.fill_diagonal(dist, 0.0)
+        return dist
+    # aitchison: compute CLR ONCE for all rows instead of O(N^2) times!
+    counts = np.asarray(table.counts, dtype=float)
+    sums = counts.sum(axis=1) if counts.shape[1] > 0 else np.zeros(n, dtype=float)
+    empty = sums <= 0.0
+    if counts.shape[1] == 0:
+        dist = np.ones((n, n), dtype=float)
+        np.fill_diagonal(dist, 0.0)
+        return _fill_empty_aitchison(dist, empty, 0) if empty.any() else dist
+    clr = _clr_rows(counts)
+    diff = clr[:, None, :] - clr[None, :, :]
+    dist = np.linalg.norm(diff, axis=2)
+    np.fill_diagonal(dist, 0.0)
+    if empty.any():
+        dist = _fill_empty_aitchison(dist, empty, counts.shape[1])
     return dist
 
 
@@ -1298,7 +1413,8 @@ def analyze_affinity(
     # 1000 样本的分布估计误差约 ±3%，重心与离心度判定已足够稳定。
     samples_by_forum = subsample_forums(samples_by_forum, max_samples_per_forum)
     requested_axes = list(axes) if axes else []
-    targets = set(samples_by_forum.keys())
+    forums_list = list(samples_by_forum.keys())
+    targets = set(forums_list)
     raw_stopwords: set[str] = set()
     if exclude_stopwords:
         raw_stopwords |= set(DEFAULT_STOPWORD_FORUMS)
@@ -1306,31 +1422,138 @@ def analyze_affinity(
         raw_stopwords |= {str(x).strip() for x in extra_stopwords if str(x).strip()}
     # Exempt target forums and explicitly requested axes from stopword removal.
     effective_stopwords = raw_stopwords - targets - set(requested_axes)
+    ext_exclude = targets | effective_stopwords
+
+    # Single fused pass computes external table, axis table, hit_stopwords, and self_rates together!
     hit_stopwords: set[str] = set()
-    if effective_stopwords:
-        for samples in samples_by_forum.values():
-            for sample in samples:
-                if getattr(sample, "privacy_hidden", False):
+    ext_counters: dict[str, dict[str, float]] = {}
+    ext_valid_members: list[float] = []
+    axis_counters: dict[str, dict[str, float]] = {}
+    axis_valid_members: list[float] = []
+    self_rates: dict[str, float] = {}
+
+    for forum in forums_list:
+        ext_c: dict[str, float] = {}
+        axis_c: dict[str, float] = {}
+        ext_vw = 0.0
+        axis_vw = 0.0
+        self_total_w = 0.0
+        self_qual_w = 0.0
+        any_level_recorded = False
+
+        for sample in samples_by_forum[forum]:
+            if getattr(sample, "privacy_hidden", False):
+                continue
+            raw_w = getattr(sample, "weight", 1.0)
+            s_weight = 1.0 if raw_w is None else float(raw_w)
+            if not math.isfinite(s_weight) or s_weight <= 0:
+                continue
+            self_total_w += s_weight
+            lvl = int(getattr(sample, "target_forum_level", 0) or 0)
+            if lvl > 0:
+                any_level_recorded = True
+            if lvl >= level_to_valid:
+                self_qual_w += s_weight
+
+            seen_axis: set[str] = set()
+            seen_ext: set[str] = set()
+            for ff in sample.followed_forums:
+                if ff.level < level_to_valid:
                     continue
-                for ff in sample.followed_forums:
-                    if ff.level >= level_to_valid and ff.fname in effective_stopwords:
-                        hit_stopwords.add(ff.fname)
-    # Main external-composition table excludes target forums and cross-circle stopwords.
-    table = build_composition_table(
-        samples_by_forum,
-        level_to_valid=level_to_valid,
+                fname = ff.fname
+                if not fname:
+                    continue
+                seen_axis.add(fname)
+                if effective_stopwords and fname in effective_stopwords:
+                    hit_stopwords.add(fname)
+                if fname not in ext_exclude:
+                    seen_ext.add(fname)
+
+            if seen_axis:
+                axis_vw += s_weight
+                if s_weight == 1.0:
+                    for fname in seen_axis:
+                        axis_c[fname] = axis_c.get(fname, 0.0) + 1.0
+                else:
+                    for fname in seen_axis:
+                        axis_c[fname] = axis_c.get(fname, 0.0) + s_weight
+            if seen_ext:
+                ext_vw += s_weight
+                if s_weight == 1.0:
+                    for fname in seen_ext:
+                        ext_c[fname] = ext_c.get(fname, 0.0) + 1.0
+                else:
+                    for fname in seen_ext:
+                        ext_c[fname] = ext_c.get(fname, 0.0) + s_weight
+
+        ext_counters[forum] = ext_c
+        ext_valid_members.append(ext_vw)
+        axis_counters[forum] = axis_c
+        axis_valid_members.append(axis_vw)
+        if self_total_w <= 0.0:
+            self_rates[forum] = 0.0
+        elif not any_level_recorded:
+            self_rates[forum] = 1.0
+        else:
+            self_rates[forum] = round(max(0.0, min(1.0, self_qual_w / self_total_w)), 5)
+
+    return _analyze_affinity_from_tables(
+        forums_list=forums_list,
+        ext_counters=ext_counters,
+        ext_valid_members=ext_valid_members,
+        axis_counters=axis_counters,
+        axis_valid_members=axis_valid_members,
+        self_rates=self_rates,
+        hit_stopwords=hit_stopwords,
+        weight=weight,
+        distance_metric=distance_metric,
+        embedding_method=embedding_method,
+        cluster_threshold=cluster_threshold,
+        center_forum=center_forum,
+        requested_axes=requested_axes,
+        top_k_components=top_k_components,
         min_component_share=min_component_share,
         min_component_count=min_component_count,
-        exclude_forums=targets | effective_stopwords,
+        centrifugality_k=centrifugality_k,
+    )
+
+
+def _analyze_affinity_from_tables(
+    *,
+    forums_list: list[str],
+    ext_counters: dict[str, dict[str, float]],
+    ext_valid_members: list[float],
+    axis_counters: dict[str, dict[str, float]],
+    axis_valid_members: list[float],
+    self_rates: dict[str, float],
+    hit_stopwords: set[str],
+    weight: str = "tfidf",
+    distance_metric: str = "hellinger",
+    embedding_method: str = "mds",
+    cluster_threshold: float = 0.25,
+    center_forum: str | None = None,
+    requested_axes: list[str] | None = None,
+    top_k_components: int | None = None,
+    min_component_share: float = 0.02,
+    min_component_count: int = 0,
+    centrifugality_k: float = 3.0,
+) -> AffinityReport:
+    requested_axes = list(requested_axes or [])
+    targets = set(forums_list)
+    table = _build_table_from_counters(
+        forums_list,
+        ext_counters,
+        ext_valid_members,
+        min_component_share=min_component_share,
+        min_component_count=min_component_count,
         protected_forums=set(requested_axes),
     )
-    # Separate table for internal mutual follows and user-requested axes.
-    axis_table = build_composition_table(
-        samples_by_forum,
-        level_to_valid=level_to_valid,
+    axis_table = _build_table_from_counters(
+        forums_list,
+        axis_counters,
+        axis_valid_members,
         min_component_share=min_component_share,
         min_component_count=min_component_count,
-        exclude_self=False,
         protected_forums=set(requested_axes) | targets,
     )
     if len(table.forums) < 2:
@@ -1381,7 +1604,6 @@ def analyze_affinity(
         cohesion_hub = center
     internal_relations = analyze_internal_relations(table.forums, internal_matrix, pairwise)
 
-    self_rates = _compute_self_qualification_rates(samples_by_forum, level_to_valid)
     axis_list = requested_axes
     axis_coords = (
         axis_projection(axis_table, axis_list, self_rates=self_rates)
@@ -1446,4 +1668,98 @@ def analyze_affinity(
         centrifugality_threshold=cent_threshold,
         selected_dimensions=len(table.contexts),
         excluded_stopwords=sorted(hit_stopwords),
+    )
+
+
+def analyze_affinity_from_snapshots(
+    db: Any,
+    snapshot_ids_by_forum: dict[str, str],
+    *,
+    level_to_valid: int = 1,
+    weight: str = "tfidf",
+    distance_metric: str = "hellinger",
+    embedding_method: str = "mds",
+    cluster_threshold: float = 0.25,
+    center_forum: str | None = None,
+    axes: Sequence[str] | None = None,
+    top_k_components: int | None = None,
+    min_component_share: float = 0.02,
+    min_component_count: int = 0,
+    centrifugality_k: float = 3.0,
+    exclude_stopwords: bool = True,
+    extra_stopwords: Sequence[str] | None = None,
+    max_samples_per_forum: int = 0,
+) -> AffinityReport:
+    """Run full circle affinity analysis directly from SQLite snapshots in C.
+
+    Avoids materializing tens of millions of Python FollowForumRecord objects
+    into RAM when analyzing large circles (e.g. 42 forums x 12,000 members).
+    Produces mathematically identical results to ``analyze_affinity``.
+    """
+    if embedding_method not in {"ca", "mds"}:
+        raise ValueError(f"unsupported embedding method: {embedding_method!r}")
+    requested_axes = list(axes) if axes else []
+    forums_list = list(snapshot_ids_by_forum.keys())
+    targets = set(forums_list)
+    raw_stopwords: set[str] = set()
+    if exclude_stopwords:
+        raw_stopwords |= set(DEFAULT_STOPWORD_FORUMS)
+    if extra_stopwords:
+        raw_stopwords |= {str(x).strip() for x in extra_stopwords if str(x).strip()}
+    effective_stopwords = raw_stopwords - targets - set(requested_axes)
+    ext_exclude = targets | effective_stopwords
+
+    ext_counters: dict[str, dict[str, float]] = {}
+    ext_valid_members: list[float] = []
+    axis_counters: dict[str, dict[str, float]] = {}
+    axis_valid_members: list[float] = []
+    self_rates: dict[str, float] = {}
+    hit_stopwords: set[str] = set()
+
+    def _agg_one(forum: str) -> tuple[str, dict[str, Any]]:
+        return forum, db.aggregate_snapshot_for_affinity(
+            snapshot_ids_by_forum[forum],
+            level_to_valid=level_to_valid,
+            ext_exclude=ext_exclude,
+            stopwords=effective_stopwords,
+            max_samples=max_samples_per_forum,
+        )
+
+    if len(forums_list) >= 4:
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = min(8, len(forums_list), max(2, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="affinity-sql") as pool:
+            agg_by_forum = dict(pool.map(_agg_one, forums_list))
+    else:
+        agg_by_forum = dict(_agg_one(f) for f in forums_list)
+
+    for forum in forums_list:
+        agg = agg_by_forum[forum]
+        ext_counters[forum] = agg["ext_counts"]
+        ext_valid_members.append(agg["ext_valid_weight"])
+        axis_counters[forum] = agg["axis_counts"]
+        axis_valid_members.append(agg["axis_valid_weight"])
+        self_rates[forum] = agg["self_qual_rate"]
+        hit_stopwords.update(agg["hit_stopwords"])
+
+    return _analyze_affinity_from_tables(
+        forums_list=forums_list,
+        ext_counters=ext_counters,
+        ext_valid_members=ext_valid_members,
+        axis_counters=axis_counters,
+        axis_valid_members=axis_valid_members,
+        self_rates=self_rates,
+        hit_stopwords=hit_stopwords,
+        weight=weight,
+        distance_metric=distance_metric,
+        embedding_method=embedding_method,
+        cluster_threshold=cluster_threshold,
+        center_forum=center_forum,
+        requested_axes=requested_axes,
+        top_k_components=top_k_components,
+        min_component_share=min_component_share,
+        min_component_count=min_component_count,
+        centrifugality_k=centrifugality_k,
     )

@@ -1207,8 +1207,33 @@ class AnalyticsDatabase:
                 self._recount_snapshot_stats(conn, meta.snapshot_id)
             self._fts_refresh_users(conn, resolved_keys)
 
+    def load_forum_snapshot_meta(self, snapshot_id: str) -> ForumSnapshotMeta:
+        """Load only ForumSnapshotMeta (1 row) without materializing member/follow objects."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM forum_snapshots WHERE snapshot_id = ?", (snapshot_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Snapshot not found: {snapshot_id}")
+            return ForumSnapshotMeta(
+                snapshot_id=row["snapshot_id"],
+                forum_name=row["forum_name"],
+                fid=row["fid"],
+                sampling_strategy=row["sampling_strategy"],
+                pages_requested=row["pages_requested"],
+                level_to_out=row["level_to_out"],
+                level_to_valid=row["level_to_valid"],
+                total_sampled_users=row["total_sampled_users"],
+                valid_users=row["valid_users"],
+                hidden_users=row["hidden_users"],
+                filtered_low_level_users=row["filtered_low_level_users"],
+                failed_users=row["failed_users"],
+                parent_snapshot_id=row["parent_snapshot_id"],
+                created_at=row["created_at"],
+            )
+
     def load_forum_snapshot(
-        self, snapshot_id: str
+        self, snapshot_id: str, *, max_samples: int = 0
     ) -> tuple[ForumSnapshotMeta, list[ForumMemberSample]]:
         with self._connect() as conn:
             conn.execute("BEGIN")
@@ -1243,36 +1268,71 @@ class AnalyticsDatabase:
                 (snapshot_id,),
             ).fetchall()
 
+            total_members = len(member_rows)
+            subsampled = False
+            if max_samples > 0 and total_members > max_samples:
+                step = math.ceil(total_members / max_samples)
+                member_rows = member_rows[::step][:max_samples]
+                subsampled = True
+
             member_keys = [m["user_key"] for m in member_rows]
             follows_by_user: dict[str, list[FollowForumRecord]] = {key: [] for key in member_keys}
             has_scoped = bool(row["scoped_follows"] if "scoped_follows" in row.keys() else 0) or conn.execute(
                 "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1", (snapshot_id,)
             ).fetchone() is not None
-            for start in range(0, len(member_keys), 500):
-                chunk = member_keys[start : start + 500]
-                if not chunk:
-                    continue
-                placeholders = ",".join("?" * len(chunk))
-                if has_scoped:
-                    rows = conn.execute(
-                        f"SELECT * FROM snapshot_member_follows WHERE snapshot_id = ? AND user_key IN ({placeholders})",
-                        [snapshot_id, *chunk],
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        f"SELECT * FROM user_follow_forums WHERE user_key IN ({placeholders})", chunk
-                    ).fetchall()
-                for r in rows:
-                    follows_by_user[r["user_key"]].append(
-                        FollowForumRecord(
-                            user_key=r["user_key"],
-                            fname=r["fname"],
-                            fid=r["fid"],
-                            level=r["level"],
-                            exp=r["exp"],
-                            source=r["source"],
+
+            # Use a raw tuple cursor (no sqlite3.Row dict overhead) for the large follows scan.
+            raw_cur = conn.cursor()
+            raw_cur.row_factory = None
+            if has_scoped and not subsampled:
+                # Single contiguous B-Tree range scan on PRIMARY KEY (snapshot_id, user_key, fname)
+                for ukey, fname, fid, level, exp, source in raw_cur.execute(
+                    "SELECT user_key, fname, fid, level, exp, source "
+                    "FROM snapshot_member_follows WHERE snapshot_id = ?",
+                    (snapshot_id,),
+                ):
+                    bucket = follows_by_user.get(ukey)
+                    if bucket is not None:
+                        bucket.append(
+                            FollowForumRecord(
+                                user_key=ukey,
+                                fname=fname,
+                                fid=fid,
+                                level=level,
+                                exp=exp,
+                                source=source,
+                            )
                         )
-                    )
+            else:
+                for start in range(0, len(member_keys), 500):
+                    chunk = member_keys[start : start + 500]
+                    if not chunk:
+                        continue
+                    placeholders = ",".join("?" * len(chunk))
+                    if has_scoped:
+                        q = (
+                            f"SELECT user_key, fname, fid, level, exp, source "
+                            f"FROM snapshot_member_follows "
+                            f"WHERE snapshot_id = ? AND user_key IN ({placeholders})"
+                        )
+                        params: list[Any] = [snapshot_id, *chunk]
+                    else:
+                        q = (
+                            f"SELECT user_key, fname, fid, level, exp, source "
+                            f"FROM user_follow_forums WHERE user_key IN ({placeholders})"
+                        )
+                        params = chunk
+                    for ukey, fname, fid, level, exp, source in raw_cur.execute(q, params):
+                        follows_by_user[ukey].append(
+                            FollowForumRecord(
+                                user_key=ukey,
+                                fname=fname,
+                                fid=fid,
+                                level=level,
+                                exp=exp,
+                                source=source,
+                            )
+                        )
 
             samples: list[ForumMemberSample] = []
             for m in member_rows:
@@ -1290,6 +1350,203 @@ class AnalyticsDatabase:
                     )
                 )
             return meta, samples
+
+    def aggregate_snapshot_for_affinity(
+        self,
+        snapshot_id: str,
+        *,
+        level_to_valid: int = 1,
+        ext_exclude: set[str] | frozenset[str] | None = None,
+        stopwords: set[str] | frozenset[str] | None = None,
+        max_samples: int = 0,
+    ) -> dict[str, Any]:
+        """Aggregate one forum snapshot for circle affinity analysis directly in SQLite (C).
+
+        Avoids allocating millions of Python FollowForumRecord / UserProfile objects
+        while producing mathematically identical counts and valid weights to
+        ``analyze_affinity``.
+        """
+        excl = set(ext_exclude or ())
+        sw = set(stopwords or ())
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            raw_cur = conn.cursor()
+            raw_cur.row_factory = None
+            snap_row = raw_cur.execute(
+                "SELECT scoped_follows FROM forum_snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if snap_row is None:
+                raise KeyError(f"Snapshot not found: {snapshot_id}")
+            has_scoped = bool(snap_row[0] or 0) or (
+                raw_cur.execute(
+                    "SELECT 1 FROM snapshot_member_follows WHERE snapshot_id = ? LIMIT 1",
+                    (snapshot_id,),
+                ).fetchone()
+                is not None
+            )
+
+            members = raw_cur.execute(
+                "SELECT user_key, target_forum_level, privacy_hidden, weight "
+                "FROM snapshot_members WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchall()
+
+            total_members = len(members)
+            subsampled = False
+            if max_samples > 0 and total_members > max_samples:
+                step = math.ceil(total_members / max_samples)
+                members = members[::step][:max_samples]
+                subsampled = True
+
+            self_total_w = 0.0
+            self_qual_w = 0.0
+            any_level_recorded = False
+            active_weights: dict[str, float] = {}
+            for ukey, tgt_lvl, hidden, raw_w in members:
+                if hidden:
+                    continue
+                w = 1.0 if raw_w is None else float(raw_w)
+                if not math.isfinite(w) or w <= 0.0:
+                    continue
+                self_total_w += w
+                lvl = int(tgt_lvl or 0)
+                if lvl > 0:
+                    any_level_recorded = True
+                if lvl >= level_to_valid:
+                    self_qual_w += w
+                active_weights[ukey] = w
+
+            if self_total_w <= 0.0:
+                self_qual_rate = 0.0
+            elif not any_level_recorded:
+                self_qual_rate = 1.0
+            else:
+                self_qual_rate = round(max(0.0, min(1.0, self_qual_w / self_total_w)), 5)
+
+            if not active_weights:
+                return {
+                    "ext_counts": {},
+                    "ext_valid_weight": 0.0,
+                    "axis_counts": {},
+                    "axis_valid_weight": 0.0,
+                    "self_qual_rate": self_qual_rate,
+                    "hit_stopwords": set(),
+                }
+
+            # Fast path: scoped snapshot without subsampling -> pure SQLite C GROUP BY!
+            axis_counts: dict[str, float] = {}
+            ext_counts: dict[str, float] = {}
+            hit_stopwords: set[str] = set()
+
+            if has_scoped and not subsampled:
+                for fname, total_w in raw_cur.execute(
+                    """
+                    SELECT f.fname, SUM(COALESCE(m.weight, 1.0))
+                    FROM snapshot_members m
+                    JOIN snapshot_member_follows f
+                      ON f.snapshot_id = m.snapshot_id AND f.user_key = m.user_key
+                    WHERE m.snapshot_id = ?
+                      AND m.privacy_hidden = 0
+                      AND COALESCE(m.weight, 1.0) > 0
+                      AND f.level >= ?
+                      AND f.fname != ''
+                    GROUP BY f.fname
+                    """,
+                    (snapshot_id, level_to_valid),
+                ):
+                    tw = float(total_w)
+                    axis_counts[fname] = tw
+                    if sw and fname in sw:
+                        hit_stopwords.add(fname)
+                    if fname not in excl:
+                        ext_counts[fname] = tw
+
+                # Compute exact axis_valid_weight and ext_valid_weight via SQLite EXISTS
+                row_av = raw_cur.execute(
+                    """
+                    SELECT COALESCE(SUM(COALESCE(m.weight, 1.0)), 0.0)
+                    FROM snapshot_members m
+                    WHERE m.snapshot_id = ?
+                      AND m.privacy_hidden = 0
+                      AND COALESCE(m.weight, 1.0) > 0
+                      AND EXISTS (
+                          SELECT 1 FROM snapshot_member_follows f
+                          WHERE f.snapshot_id = m.snapshot_id
+                            AND f.user_key = m.user_key
+                            AND f.level >= ?
+                            AND f.fname != ''
+                      )
+                    """,
+                    (snapshot_id, level_to_valid),
+                ).fetchone()
+                axis_valid_weight = float(row_av[0] or 0.0) if row_av else 0.0
+
+                if not excl:
+                    ext_valid_weight = axis_valid_weight
+                else:
+                    excl_list = list(excl)
+                    excl_ph = ",".join("?" * len(excl_list))
+                    row_ev = raw_cur.execute(
+                        f"""
+                        SELECT COALESCE(SUM(COALESCE(m.weight, 1.0)), 0.0)
+                        FROM snapshot_members m
+                        WHERE m.snapshot_id = ?
+                          AND m.privacy_hidden = 0
+                          AND COALESCE(m.weight, 1.0) > 0
+                          AND EXISTS (
+                              SELECT 1 FROM snapshot_member_follows f
+                              WHERE f.snapshot_id = m.snapshot_id
+                                AND f.user_key = m.user_key
+                                AND f.level >= ?
+                                AND f.fname != ''
+                                AND f.fname NOT IN ({excl_ph})
+                          )
+                        """,
+                        [snapshot_id, level_to_valid, *excl_list],
+                    ).fetchone()
+                    ext_valid_weight = float(row_ev[0] or 0.0) if row_ev else 0.0
+            else:
+                # Subsampled or legacy unscoped snapshot: stream only active_weights keys in chunks
+                active_keys = list(active_weights.keys())
+                axis_seen_users: set[str] = set()
+                ext_seen_users: set[str] = set()
+                for start in range(0, len(active_keys), 500):
+                    chunk = active_keys[start : start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    if has_scoped:
+                        q = (
+                            f"SELECT user_key, fname FROM snapshot_member_follows "
+                            f"WHERE snapshot_id = ? AND level >= ? AND fname != '' "
+                            f"AND user_key IN ({placeholders})"
+                        )
+                        params: list[Any] = [snapshot_id, level_to_valid, *chunk]
+                    else:
+                        q = (
+                            f"SELECT user_key, fname FROM user_follow_forums "
+                            f"WHERE level >= ? AND fname != '' AND user_key IN ({placeholders})"
+                        )
+                        params = [level_to_valid, *chunk]
+                    for ukey, fname in raw_cur.execute(q, params):
+                        w = active_weights[ukey]
+                        axis_seen_users.add(ukey)
+                        axis_counts[fname] = axis_counts.get(fname, 0.0) + w
+                        if sw and fname in sw:
+                            hit_stopwords.add(fname)
+                        if fname not in excl:
+                            ext_seen_users.add(ukey)
+                            ext_counts[fname] = ext_counts.get(fname, 0.0) + w
+                axis_valid_weight = sum(active_weights[k] for k in axis_seen_users)
+                ext_valid_weight = sum(active_weights[k] for k in ext_seen_users)
+
+            return {
+                "ext_counts": axis_counts if not excl else ext_counts,
+                "ext_valid_weight": ext_valid_weight,
+                "axis_counts": axis_counts,
+                "axis_valid_weight": axis_valid_weight,
+                "self_qual_rate": self_qual_rate,
+                "hit_stopwords": hit_stopwords,
+            }
 
 
     def latest_snapshot_for_forum(self, forum_name: str) -> dict[str, Any] | None:

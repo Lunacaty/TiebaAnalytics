@@ -5,7 +5,7 @@ from tieba_analytics.config import AppConfig, TiebaConfig
 from tieba_analytics.collector.gateway import TiebaGateway
 from tieba_analytics.collector.cache import CollectionService
 from tieba_analytics.storage.database import AnalyticsDatabase
-from tieba_analytics.analytics.affinity import analyze_affinity
+from tieba_analytics.analytics.affinity import analyze_affinity_from_snapshots
 
 BDUSS = "N2NW1DN3p-eVZYSVBGbldITXpYb3NZVE9UMURWdVl0UU5EVU9ZdlJQS2xiZTFxRVFBQUFBJCQAAAAAAAAAAAEAAADIFT-TxrW3qQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKXgxWql4MVqQz"
 
@@ -37,7 +37,7 @@ async def main():
                       panel_max_concurrency=16, panel_rate_limit_per_sec=20.0,
                       panel_human_verify=True)
     db = AnalyticsDatabase(base.db_path)
-    samples_by_forum = {}
+    snapshot_ids_by_forum = {}
     stats = {}
     done = {"n": 0}
     log("start forums=" + str(len(FORUMS)) + " member_list pages=500 max_members=12000 fpages=5"
@@ -49,12 +49,13 @@ async def main():
         async def one(name):
             t0 = time.time()
             try:
-                meta, samples = await svc.forum_composition(
+                meta, _ = await svc.forum_composition(
                     name, strategy="member_list", pages=500,
                     level_to_out=1, level_to_valid=1, max_members=12000,
-                    follow_forum_pages=5, refresh=False, restart=False,
+                    follow_forum_pages=5, enrich_profile=False,
+                    refresh=False, restart=False, load_samples=False,
                 )
-                samples_by_forum[name] = samples
+                snapshot_ids_by_forum[name] = meta.snapshot_id
                 secs = round(time.time() - t0, 1)
                 stats[name] = {"sampled": meta.total_sampled_users, "valid": meta.valid_users,
                                "failed": meta.failed_users, "hidden": meta.hidden_users, "seconds": secs}
@@ -69,7 +70,7 @@ async def main():
                     % (done["n"], len(FORUMS), name, type(e).__name__, str(e)[:110]))
             try:
                 with open(OUT, "w", encoding="utf-8") as f:
-                    json.dump({"stats": stats, "forums": list(samples_by_forum)}, f, ensure_ascii=False, indent=2)
+                    json.dump({"stats": stats, "forums": list(snapshot_ids_by_forum)}, f, ensure_ascii=False, indent=2)
             except OSError:
                 pass
 
@@ -78,13 +79,13 @@ async def main():
         for name in FORUMS:
             await one(name)
 
-    log("collect done ok=" + str(len(samples_by_forum)))
-    if len(samples_by_forum) >= 2:
+    log("collect done ok=" + str(len(snapshot_ids_by_forum)))
+    if len(snapshot_ids_by_forum) >= 2:
         try:
             log("computing affinity...")
-            center = "bangdream" if "bangdream" in samples_by_forum else None
+            center = "bangdream" if "bangdream" in snapshot_ids_by_forum else None
             report = await asyncio.to_thread(
-                analyze_affinity, samples_by_forum,
+                analyze_affinity_from_snapshots, db, snapshot_ids_by_forum,
                 level_to_valid=1, distance_metric="hellinger",
                 weight="tfidf", embedding_method="mds",
                 center_forum=center, axes=[],

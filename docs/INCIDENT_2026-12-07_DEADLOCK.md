@@ -404,3 +404,160 @@ CONC 45个: 45成功 0超时 0异常 2.1s
 ```
 
 说明 `PanelFetcher` 在低频场景下本身工作正常。
+
+
+---
+
+## 九、风控页面完整证据（补充）
+
+本节所有原始文件已保存至 `docs/artifacts/`。
+
+### 9.1 保存的产物
+
+| 文件 | 大小 | 内容 |
+|---|---|---|
+| `captcha_tieba_homepage.html` | 10,771 字节 | 首页被拦截后的完整 HTML |
+| `captcha_tieba_homepage.png` | 184,258 字节 | 页面截图（1440×900） |
+| `captcha_panel_response.txt` | 7,931 字节 | 同浏览器内访问 `/home/get/panel` 的响应 |
+| `captcha_member_response.txt` | 400 字节 | 同浏览器内访问成员列表的响应 |
+| `captcha_capture.json` | 1,425 字节 | 本次采集的结构化摘要 |
+
+### 9.2 首页拦截页
+
+```
+URL:   https://tieba.baidu.com/
+TITLE: 百度安全验证
+HTML:  10,771 字节
+```
+
+可见文本（去标签）：
+
+```
+百度安全验证 请完成验证 校验失败，请重试一次 拖动滑块匹配图案 刷新 反馈
+```
+
+加载的脚本（4 个，比首次抓取时的 7 个少）：
+
+```
+https://bioc-static.cdn.bcebos.com/pages/BiocFacade.js
+https://bioc-static.cdn.bcebos.com/pages/bfe_captcha.js
+https://bioc-static.cdn.bcebos.com/1.10.0.1/1a24ea94f3f/BiocPassCaptcha.js?_=249531
+https://bioc-static.cdn.bcebos.com/1.10.0.1/1a24ea94f3f/BiocCaptcha.js?_=249531
+```
+
+HTML 中含 `passMod` 相关 class 139 处、`pass` 相关 class 29 处，含 `ak=MtwiTOYhbgACaxGXidGoCM3MjRimIPL1`。
+
+### 9.3 同一浏览器内接口并未被拦
+
+关键实测：**首页被拦，但接口正常返回**。
+
+在同一 Selenium 会话中直接访问接口：
+
+**`/home/get/panel?un=wkyyaaa`**（7,931 字节）：
+
+```json
+{
+  "no": 0,
+  "error": "成功",
+  "data": {
+    "name": "wkyyaaa",
+    "identity": 0,
+    "name_show": "wkyyaaa",
+    "show_nickname": "wkyyaaa",
+    ...
+    "honor": {
+      "grade": {
+        "6": {"count": 5, "forum_list": ["...", "中国人口"]},
+        "7": {"count": 5, "forum_list": ["...", "ps"]},
+        "8": {"count": 1, "forum_list": ["..."]}
+      }
+    }
+  }
+}
+```
+
+解析 `honor.grade` 结果：
+
+```
+grade 存在: True
+层级: ['6', '7', '8']
+  Lv6: count=5 forums=['...', '中国人口']
+  Lv7: count=5 forums=['...', 'ps']
+  Lv8: count=1 forums=['...']
+```
+
+**`/bawu2/platform/listMemberInfo?word=bangdream&pn=1`**（64,304 字节）：
+
+页面标题为「邦多利会员_bangdream吧」，正常返回成员列表 HTML，未被拦截。
+
+### 9.4 复测 curl_cffi：当前完全正常
+
+在事故取证之后重新测试 `PanelFetcher`：
+
+```
+wkyyaaa -> {'6': 2, '7': 2, '8': 1}
+Q2336943849 -> {'8': 1}
+active tier: 0  degraded: 0
+```
+
+`active tier: 0` 表示停在第一层（curl_cffi），`degraded: 0` 表示无降级。
+
+即：**第一层已恢复正常，不再需要升级到 Playwright / Selenium。**
+
+### 9.5 首页拦截与接口可用的对比
+
+| 目标 | 结果 |
+|---|---|
+| `https://tieba.baidu.com/`（首页） | 返回「百度安全验证」拦截页 |
+| `/home/get/panel?un=...` | 正常，含完整 `honor.grade` |
+| `/bawu2/platform/listMemberInfo?...` | 正常，返回成员列表 HTML |
+
+### 9.6 采集时的脚本清单（首次抓取，7 个）
+
+```
+https://bioc-static.cdn.bcebos.com/pages/BiocFacade.js
+https://bioc-static.cdn.bcebos.com/pages/bfe_captcha.js
+https://wappass.baidu.com/static/touch/js/lib/fingerprint.js
+https://hercules.cdn.bcebos.com/pass/bundle.js
+https://bioc-static.cdn.bcebos.com/1.10.0.1/1a24ea94f3f/BiocPassCaptcha.js?_=249531
+https://bioc-static.cdn.bcebos.com/1.10.0.1/1a24ea94f3f/BiocCaptcha.js?_=249531
+https://passport.baidu.com/static/sdk-machine/js/mkd_v2.js?_=249531
+```
+
+验证服务端：
+
+```
+https://seccaptcha.baidu.com/v1/webapi/static
+https://seccaptcha-1.baidu.com/v1/webapi/static
+```
+
+### 9.7 复现命令
+
+```python
+import time, json
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+
+opts = Options()
+opts.add_argument("--headless=new")
+opts.add_argument("--disable-gpu")
+opts.add_argument("--no-sandbox")
+opts.add_argument("--window-size=1440,900")
+
+d = webdriver.Chrome(options=opts)
+try:
+    d.get("https://tieba.baidu.com/")
+    time.sleep(3)
+    print("TITLE:", d.title)                      # 百度安全验证
+    open("homepage.html", "w", encoding="utf-8").write(d.page_source)
+    d.save_screenshot("homepage.png")
+
+    # 同一会话内直接访问接口
+    d.get("https://tieba.baidu.com/home/get/panel?un=wkyyaaa")
+    time.sleep(1.5)
+    pre = d.find_elements("tag name", "pre")
+    print(pre[0].text[:300] if pre else "no <pre>")
+finally:
+    d.quit()
+```
+

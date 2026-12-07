@@ -1,0 +1,24 @@
+{
+  "url": "https://tieba.baidu.com/",
+  "title": "百度安全验证",
+  "elapsed_s": 3.2,
+  "html_len": 10661,
+  "screenshot": "ok",
+  "visible_text": "百度安全验证 加载中 校验失败，请再试一次 拖动滑块匹配曲线 刷新 反馈",
+  "scripts": [
+    "https://bioc-static.cdn.bcebos.com/pages/BiocFacade.js",
+    "https://bioc-static.cdn.bcebos.com/pages/bfe_captcha.js",
+    "https://bioc-static.cdn.bcebos.com/1.10.0.1/1a24ea94f3f/BiocPassCaptcha.js?_=249531",
+    "https://bioc-static.cdn.bcebos.com/1.10.0.1/1a24ea94f3f/BiocCaptcha.js?_=249531"
+  ],
+  "panel": {
+    "title": "",
+    "len": 8150,
+    "snippet": "{\"no\":0,\"error\":\"\\u6210\\u529f\",\"data\":{\"name\":\"wkyyaaa\",\"identity\":0,\"name_show\":\"wkyyaaa\",\"show_nickname\":\"wkyyaaa\",\"profession_manager_nick_name\":\"\",\"iconinfo\":null,\"new_iconinfo\":{\"1\":{\"slot_no\":\"1\",\"slot_type\":\"0\",\"icon\":\"https:\\/\\/tb1.bdstatic.com\\/tb\\/cms\\/com\\/icon\\/file_1429669987762.png\",\"v"
+  },
+  "member": {
+    "title": "本吧会员_bangdream吧",
+    "len": 64304,
+    "snippet": "<html><head><script async=\"\" src=\"https://passport.baidu.com/channel/unicast?channel_id=f8f32ca5f3064b39d5cabba37ce16f2f&amp;gid=DF1A59D-2C5C-475A-B59F-C9FBE0CD829E&amp;tpl=tb&amp;_sdkFrom=1&amp;callback=tangram_guid_1796623837985&amp;apiver=v3&amp;tt=1796623838630&amp;_=1796623838630\"></script><scr"
+  }
+}

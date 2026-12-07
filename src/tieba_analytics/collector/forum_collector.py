@@ -230,6 +230,9 @@ class ForumCollector:
         existing_samples: list[ForumMemberSample] | None = None,
         on_sample: Callable[[ForumMemberSample], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
+        user_cache_loader: Callable[[list[str]], Any] | None = None,
+        shared_user_cache: dict[str, tuple[UserProfile, list[Any], bool]] | None = None,
+        shared_inflight: dict[str, asyncio.Future[tuple[UserProfile, list[Any], bool] | None]] | None = None,
     ) -> tuple[ForumSnapshotMeta, list[ForumMemberSample]]:
         """Collect forum members, their demographic profiles, and their followed forums."""
         fid = 0
@@ -284,11 +287,73 @@ class ForumCollector:
                     qualified = rng.sample(qualified, remaining)
         total = len(qualified)
 
-        async def _process_member(prof: UserProfile, target_level: int) -> ForumMemberSample | None:
-            id_arg: str | int = prof.portrait or prof.user_id or prof.user_name
+        # 跨吧 / 复查用户级缓存预加载：一次批量读 SQLite，命中成员跳过所有网络请求。
+        db_cached_users: dict[str, tuple[UserProfile, list[Any]]] = {}
+        if user_cache_loader is not None and qualified:
+            candidate_keys = list(
+                dict.fromkeys(
+                    k
+                    for prof, _ in qualified
+                    for k in _profile_keys(prof)
+                )
+            )
+            try:
+                loaded = user_cache_loader(candidate_keys)
+                if asyncio.iscoroutine(loaded):
+                    loaded = await loaded
+                if isinstance(loaded, dict):
+                    db_cached_users = loaded
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("user_cache_loader failed: %s", exc)
+
+        def _merge_profile_fields(base_prof: UserProfile, cached_prof: UserProfile) -> UserProfile:
+            merged = UserProfile(
+                user_id=cached_prof.user_id or base_prof.user_id,
+                portrait=cached_prof.portrait or base_prof.portrait,
+                user_name=cached_prof.user_name or base_prof.user_name,
+                nick_name=cached_prof.nick_name or base_prof.nick_name,
+                tieba_uid=cached_prof.tieba_uid or base_prof.tieba_uid,
+                gender=cached_prof.gender if cached_prof.gender != "unknown" else base_prof.gender,
+                age=cached_prof.age or base_prof.age,
+                ip_location=cached_prof.ip_location or base_prof.ip_location,
+                sign=cached_prof.sign or base_prof.sign,
+                post_num=cached_prof.post_num or base_prof.post_num,
+                thread_num=cached_prof.thread_num or base_prof.thread_num,
+                fan_num=cached_prof.fan_num or base_prof.fan_num,
+                follow_num=cached_prof.follow_num or base_prof.follow_num,
+                forum_num=cached_prof.forum_num or base_prof.forum_num,
+                is_vip=cached_prof.is_vip or base_prof.is_vip,
+                follow_forums_hidden=cached_prof.follow_forums_hidden,
+                follow_forums_fetched=True,
+            )
+            return merged
+
+        def _lookup_cached(prof: UserProfile) -> tuple[UserProfile, list[Any], bool] | None:
+            keys = _profile_keys(prof)
+            if shared_user_cache is not None:
+                for k in keys:
+                    hit = shared_user_cache.get(k)
+                    if hit is not None:
+                        c_prof, c_follows, c_hidden = hit
+                        if not enrich_profile or c_prof.age or c_prof.ip_location or c_prof.gender != "unknown":
+                            return _merge_profile_fields(prof, c_prof), c_follows, c_hidden
+            if db_cached_users:
+                for k in keys:
+                    hit = db_cached_users.get(k)
+                    if hit is not None:
+                        c_prof, c_follows = hit
+                        if not enrich_profile or c_prof.age or c_prof.ip_location or c_prof.gender != "unknown":
+                            return _merge_profile_fields(prof, c_prof), c_follows, bool(c_prof.follow_forums_hidden and not c_follows)
+            return None
+
+        async def _fetch_member_uncached(prof: UserProfile) -> tuple[UserProfile, list[Any], bool] | None:
+            # 优先传 user_id (int)：aiotieba.get_follow_forums 遇到 str 会每页额外发一次 get_user_info!
+            enrich_id_arg: str | int = (
+                prof.user_id if prof.user_id and prof.user_id > 0 else ""
+            ) or prof.portrait or prof.user_name
             if enrich_profile and (not prof.age and not prof.ip_location and prof.gender == "unknown"):
                 try:
-                    enriched = await self.user_collector.resolve_profile(id_arg)
+                    enriched = await self.user_collector.resolve_profile(enrich_id_arg)
                     if enriched.portrait or enriched.user_id:
                         # A partial enrichment may come back without a portrait;
                         # replacing the profile wholesale then downgraded the
@@ -297,13 +362,17 @@ class ForumCollector:
                             if not getattr(enriched, name) and getattr(prof, name):
                                 setattr(enriched, name, getattr(prof, name))
                         prof = enriched
-                        id_arg = prof.user_id or prof.portrait or id_arg
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("Profile enrich failed for %s: %s", id_arg, exc)
+                    logger.debug("Profile enrich failed for %s: %s", enrich_id_arg, exc)
 
+            # user_id 可能为 0（成员列表不带 uid）；传 0 会被 aiotieba 当成
+            # 「当前登录用户」，返回的是我们自己的关注列表。必须显式排除。
+            follow_id_arg: str | int = (
+                prof.user_id if prof.user_id and prof.user_id > 0 else ""
+            ) or prof.portrait or prof.user_name
             try:
                 follows, hidden = await self.user_collector.fetch_follow_forums(
-                    prof.canonical_key, id_arg, max_pages=follow_forum_pages,
+                    prof.canonical_key, follow_id_arg, max_pages=follow_forum_pages,
                     user_name_hint=prof.user_name or "",
                 )
             except asyncio.CancelledError:
@@ -312,75 +381,116 @@ class ForumCollector:
                 # R16-H01: 单用户永久错误（封禁/注销/无权查看）不可重试。若返回
                 # None 会计入失败数——小吧或续采尾部只剩这类成员时失败率必然
                 # >= 阈值，采集永久卡死在 running。按「关注列表不可见」正常落盘。
-                logger.debug("permanent follow error for %s: %s", id_arg, exc)
+                logger.debug("permanent follow error for %s: %s", follow_id_arg, exc)
                 prof.follow_forums_fetched = True
                 prof.follow_forums_hidden = True
-                return ForumMemberSample(
-                    profile=prof,
-                    target_forum_level=target_level,
-                    followed_forums=[],
-                    privacy_hidden=True,
-                    weight=float(getattr(self, "_member_weights", {}).get(prof.canonical_key, 1.0)),
-                )
+                return (prof, [], True)
             except Exception as exc:  # noqa: BLE001
                 # 瞬态错误返回 None：计入失败数并要求续采重试该成员。
-                logger.debug("follow fetch failed for %s: %s", id_arg, exc)
+                logger.debug("follow fetch failed for %s: %s", follow_id_arg, exc)
                 return None
             prof.follow_forums_fetched = True
             prof.follow_forums_hidden = hidden
+            return (prof, follows, hidden)
+
+        async def _process_member(prof: UserProfile, target_level: int) -> ForumMemberSample | None:
+            weight = float(getattr(self, "_member_weights", {}).get(prof.canonical_key, 1.0))
+            cached = _lookup_cached(prof)
+            if cached is not None:
+                c_prof, c_follows, c_hidden = cached
+                return ForumMemberSample(
+                    profile=c_prof,
+                    target_forum_level=target_level,
+                    followed_forums=c_follows,
+                    privacy_hidden=c_hidden,
+                    weight=weight,
+                )
+
+            ukey = prof.canonical_key
+            if shared_inflight is not None:
+                existing_fut = shared_inflight.get(ukey)
+                if existing_fut is not None:
+                    res = await asyncio.shield(existing_fut)
+                    if res is None:
+                        return None
+                    r_prof, r_follows, r_hidden = res
+                    return ForumMemberSample(
+                        profile=_merge_profile_fields(prof, r_prof),
+                        target_forum_level=target_level,
+                        followed_forums=r_follows,
+                        privacy_hidden=r_hidden,
+                        weight=weight,
+                    )
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[tuple[UserProfile, list[Any], bool] | None] = loop.create_future()
+                shared_inflight[ukey] = fut
+                try:
+                    res = await _fetch_member_uncached(prof)
+                    if res is not None and shared_user_cache is not None:
+                        for k in _profile_keys(res[0]):
+                            shared_user_cache[k] = res
+                    if not fut.done():
+                        fut.set_result(res)
+                except BaseException as exc:
+                    if not fut.done():
+                        fut.set_result(None)
+                    raise
+                finally:
+                    if shared_inflight.get(ukey) is fut:
+                        shared_inflight.pop(ukey, None)
+            else:
+                res = await _fetch_member_uncached(prof)
+                if res is not None and shared_user_cache is not None:
+                    for k in _profile_keys(res[0]):
+                        shared_user_cache[k] = res
+
+            if res is None:
+                return None
+            r_prof, r_follows, r_hidden = res
             return ForumMemberSample(
-                profile=prof,
+                profile=r_prof,
                 target_forum_level=target_level,
-                followed_forums=follows,
-                privacy_hidden=hidden,
-                weight=float(getattr(self, "_member_weights", {}).get(prof.canonical_key, 1.0)),
+                followed_forums=r_follows,
+                privacy_hidden=r_hidden,
+                weight=weight,
             )
 
-        # Process members in bounded batches: many profiles fetched concurrently,
-        # but never thousands of pending tasks at once, and one failure never
-        # aborts the whole collection.
-        concurrency_cfg = int(getattr(self.gateway.config, "max_concurrency", 8))
-        # max_concurrency <= 0 = 不限并发：批大小取成员总数，run_bounded 内部
-        # 的信号量同样设为上限极大，等价于全部同时发起。
-        batch_size = max(1, total if concurrency_cfg <= 0 else concurrency_cfg * 4)
+        # Sliding-window concurrency: replaces fixed-wave batching so one slow
+        # member never stalls the other workers in its wave.
+        concurrency_cfg = int(getattr(self.gateway.config, "max_concurrency", 32))
+        worker_limit = max(1, total if concurrency_cfg <= 0 else concurrency_cfg * 2)
+        sem = asyncio.Semaphore(worker_limit)
         samples: list[ForumMemberSample] = []
         failures = 0
-        consecutive_all_failed = 0
+        done_count = 0
         follow_degraded = False
-        for start in range(0, total, batch_size):
-            batch = qualified[start : start + batch_size]
-            results = await run_bounded(
-                batch,
-                lambda item: _process_member(item[0], item[1]),
-                limit=batch_size,
-            )
-            new_samples = [s for s in results if s is not None]
-            batch_failures = len(batch) - len(new_samples)
-            failures += batch_failures
+
+        async def _run_one(item: tuple[UserProfile, int]) -> None:
+            nonlocal failures, done_count, follow_degraded
+            async with sem:
+                sample = await _process_member(item[0], item[1])
+            done_count += 1
+            if sample is None:
+                failures += 1
+            else:
+                if on_sample is not None:
+                    on_sample(sample)
+                samples.append(sample)
             # 关注吧接口整体不可用时（如 tiebac.baidu.com 不可达），继续重试
             # 只会把整个采集熔断掉，拿不到任何成员。此时降级：保留成员资料、
             # 关注吧置空，并在快照 note 里标明成分数据缺失。
-            processed_so_far = sum(1 for s in samples)
-            attempted_so_far = processed_so_far + failures
-            # 失败率超过一半且已有足够样本量时，判定关注吧接口整体不可用
-            if (
-                not follow_degraded
-                and attempted_so_far >= 5
-                and failures / attempted_so_far > 0.5
-            ):
-                consecutive_all_failed = 99
-            if consecutive_all_failed >= 99 and not follow_degraded:
+            if not follow_degraded and done_count >= 5 and failures / done_count > 0.5:
                 follow_degraded = True
                 logger.warning(
-                    "关注吧接口连续 %d 批全部失败，降级为仅成员资料（成分数据将缺失）",
-                    consecutive_all_failed,
+                    "关注吧接口失败率过高（%d/%d），降级为仅成员资料（成分数据将缺失）",
+                    failures,
+                    done_count,
                 )
-            if on_sample is not None:
-                for sample in new_samples:
-                    on_sample(sample)
-            samples.extend(new_samples)
             if progress_cb is not None:
-                progress_cb(min(total, start + len(batch)), total)
+                progress_cb(done_count, total)
+
+        if qualified:
+            await asyncio.gather(*(_run_one(item) for item in qualified))
         # A wave of failures must not be cached as a legitimate snapshot. The old
         # ceiling allowed up to 50% of members to vanish silently and then cached
         # the result for days with no trace; anything above 5% aborts so the

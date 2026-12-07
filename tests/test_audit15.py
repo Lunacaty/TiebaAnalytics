@@ -349,7 +349,7 @@ class TestM08ConfigFallback(unittest.TestCase):
         # 0 现在明确表示「不限速」（见 config.py 注释），不再回退到默认值；
         # 负值仍然回退，避免误传负数时变成另一种语义。
         self.assertEqual(TiebaConfig(rate_limit_per_sec=0.0).rate_limit_per_sec, 0.0)
-        self.assertEqual(TiebaConfig(rate_limit_per_sec=-1.0).rate_limit_per_sec, 8.0)
+        self.assertEqual(TiebaConfig(rate_limit_per_sec=-1.0).rate_limit_per_sec, 40.0)
         env = {"TIEBA_REQUEST_TIMEOUT": "0"}
         with patch.dict("os.environ", env):
             cfg = AppConfig.from_env("/nonexistent/.env")

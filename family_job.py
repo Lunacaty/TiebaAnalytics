@@ -28,14 +28,15 @@ def log(msg):
 
 async def main():
     base = AppConfig.from_env("nonexistent.env")
+    # 并发 32 / 限速 40 是优化后实测最稳的组合（见 gateway 的 panel 独立限速）
     cfg = TiebaConfig(bduss=BDUSS, proxy=None, proxy_bypass=True,
-                      max_concurrency=0, rate_limit_per_sec=0.0, request_timeout=180.0)
+                      max_concurrency=32, rate_limit_per_sec=40.0, request_timeout=180.0)
     db = AnalyticsDatabase(base.db_path)
     samples_by_forum = {}
     stats = {}
     done = {"n": 0}
     log("start forums=" + str(len(FORUMS)) + " member_list pages=500 max_members=12000 fpages=5"
-        + " proxy=DIRECT conc=unlimited rate=unlimited")
+        + " proxy=DIRECT conc=32 rate=40 enrich=False parallel")
 
     async with TiebaGateway(cfg) as gw:
         svc = CollectionService(db, gw)
@@ -47,6 +48,8 @@ async def main():
                     name, strategy="member_list", pages=500,
                     level_to_out=1, level_to_valid=1, max_members=12000,
                     follow_forum_pages=5, refresh=False, restart=False,
+                    # 圈子分析只用关注吧，不需要性别/吧龄/IP，关掉省 40% 请求
+                    enrich_profile=False,
                 )
                 samples_by_forum[name] = samples
                 secs = round(time.time() - t0, 1)

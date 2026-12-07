@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterator
@@ -1844,6 +1845,73 @@ class AnalyticsDatabase:
                         )
                     )
         return {k: (profiles[k], follows[k]) for k in keys if k in profiles}
+
+    def load_fresh_profiles_and_follows(
+        self,
+        user_keys: list[str],
+        *,
+        max_age_seconds: int = 7 * 24 * 3600,
+    ) -> dict[str, tuple[UserProfile, list[FollowForumRecord]]]:
+        """Batch-load recently fetched user profiles + follows for cross-forum reuse.
+
+        Only returns users whose ``fetched_at`` is within ``max_age_seconds`` and
+        whose follow list was actually fetched (either non-empty follows or
+        explicitly marked ``follow_forums_hidden``).
+        """
+        keys = list(dict.fromkeys(k for k in user_keys if k))
+        if not keys or max_age_seconds <= 0:
+            return {}
+        now = datetime.now(timezone.utc)
+        profiles: dict[str, UserProfile] = {}
+        follows: dict[str, list[FollowForumRecord]] = {}
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            for start in range(0, len(keys), 500):
+                chunk = keys[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                fresh_chunk: list[str] = []
+                for row in conn.execute(
+                    f"SELECT * FROM users WHERE user_key IN ({placeholders})", chunk
+                ).fetchall():
+                    raw_ts = row["fetched_at"]
+                    try:
+                        dt = datetime.fromisoformat(str(raw_ts))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        age = (now - dt).total_seconds()
+                    except (ValueError, TypeError):
+                        continue
+                    if age > max_age_seconds:
+                        continue
+                    ukey = row["user_key"]
+                    prof = self._row_to_user(row)
+                    profiles[ukey] = prof
+                    follows[ukey] = []
+                    fresh_chunk.append(ukey)
+                if not fresh_chunk:
+                    continue
+                f_placeholders = ",".join("?" * len(fresh_chunk))
+                for row in conn.execute(
+                    f"SELECT * FROM user_follow_forums WHERE user_key IN ({f_placeholders})",
+                    fresh_chunk,
+                ).fetchall():
+                    follows[row["user_key"]].append(
+                        FollowForumRecord(
+                            user_key=row["user_key"],
+                            fname=row["fname"],
+                            fid=row["fid"],
+                            level=row["level"],
+                            exp=row["exp"],
+                            source=row["source"],
+                        )
+                    )
+        out: dict[str, tuple[UserProfile, list[FollowForumRecord]]] = {}
+        for k, prof in profiles.items():
+            f_list = follows.get(k, [])
+            if f_list or prof.follow_forums_hidden:
+                prof.follow_forums_fetched = True
+                out[k] = (prof, f_list)
+        return out
 
     def load_profile_and_follows(
         self, user_key: str

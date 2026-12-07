@@ -151,8 +151,10 @@ class TiebaConfig:
     # 凭据字段不进 repr：日志/堆栈中的 dataclass 打印曾会明文泄露凭证。
     bduss: str = field(default="", repr=False)
     stoken: str = field(default="", repr=False)
-    max_concurrency: int = 12
-    rate_limit_per_sec: float = 8.0
+    max_concurrency: int = 32
+    rate_limit_per_sec: float = 40.0
+    panel_max_concurrency: int = 6
+    panel_rate_limit_per_sec: float = 6.0
     request_timeout: float = 15.0
     max_retries: int = 3
     retry_base_delay: float = 0.6
@@ -176,8 +178,10 @@ class TiebaConfig:
         # numeric field is coerced to a finite value and falls back to default.
         # 0 表示「不限制」：速率与并发都由用户按网络情况自行决定。
         # 0 会被下游解释为「跳过令牌桶 / 不建信号量」，不再有隐式下限。
-        self.max_concurrency = _finite_int(self.max_concurrency, 12, minimum=0)
-        self.rate_limit_per_sec = _finite_float(self.rate_limit_per_sec, 8.0, minimum=0.0)
+        self.max_concurrency = _finite_int(self.max_concurrency, 32, minimum=0)
+        self.rate_limit_per_sec = _finite_float(self.rate_limit_per_sec, 40.0, minimum=0.0)
+        self.panel_max_concurrency = _finite_int(self.panel_max_concurrency, 6, minimum=0)
+        self.panel_rate_limit_per_sec = _finite_float(self.panel_rate_limit_per_sec, 6.0, minimum=0.0)
         self.request_timeout = _finite_float(self.request_timeout, 15.0, minimum=1.0)
         self.max_retries = _finite_int(self.max_retries, 3, minimum=0)
         self.retry_base_delay = _finite_float(self.retry_base_delay, 0.6, minimum=0.0)
@@ -293,8 +297,10 @@ class AppConfig:
             tieba=TiebaConfig(
                 bduss=bduss,
                 stoken=stoken,
-                max_concurrency=_env_int("TIEBA_MAX_CONCURRENCY", 12, minimum=0),
-                rate_limit_per_sec=_env_float("TIEBA_RATE_LIMIT_PER_SEC", 8.0, minimum=0.0),
+                max_concurrency=_env_int("TIEBA_MAX_CONCURRENCY", 32, minimum=0),
+                rate_limit_per_sec=_env_float("TIEBA_RATE_LIMIT_PER_SEC", 40.0, minimum=0.0),
+                panel_max_concurrency=_env_int("TIEBA_PANEL_MAX_CONCURRENCY", 6, minimum=0),
+                panel_rate_limit_per_sec=_env_float("TIEBA_PANEL_RATE_LIMIT_PER_SEC", 6.0, minimum=0.0),
                 request_timeout=_env_float("TIEBA_REQUEST_TIMEOUT", 15.0, minimum=1.0),
                 max_retries=_env_int("TIEBA_MAX_RETRIES", 3, minimum=0),
                 retry_base_delay=_env_float("TIEBA_RETRY_BASE_DELAY", 0.6, minimum=0.0),

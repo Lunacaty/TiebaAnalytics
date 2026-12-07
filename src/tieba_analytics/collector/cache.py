@@ -215,6 +215,9 @@ class CollectionService:
         self.db = db
         self.gateway = gateway
         self._locks: dict[tuple[Any, ...], list[Any]] = {}
+        # 跨吧共享的用户关注缓存与在途去重表（圈子查询并发抓取多吧时，重合用户只抓一次）。
+        self._shared_user_cache: dict[str, tuple[Any, list[Any], bool]] = {}
+        self._shared_inflight: dict[str, asyncio.Future[Any]] = {}
 
     @staticmethod
     async def _off_loop(fn, *args, **kwargs):
@@ -284,6 +287,7 @@ class CollectionService:
         level_to_valid: int = 4,
         max_members: int | None = DEFAULT_SAMPLE_CAP,
         follow_forum_pages: int = 5,
+        enrich_profile: bool = True,
         refresh: bool = False,
         restart: bool = False,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
@@ -314,6 +318,19 @@ class CollectionService:
             "level_to_out": level_to_out, "level_to_valid": level_to_valid, "max_members": max_members,
         }, cursor={"partial": len(existing)})
         buffer = _PartialSampleBuffer(self.db, run_key)
+        # 控制内存缓存上限，避免长驻服务无限增长。
+        if len(self._shared_user_cache) > 25000:
+            self._shared_user_cache.clear()
+        use_user_cache = (not refresh) and (not restart) and (max_age_seconds > 0)
+        cache_loader = (
+            (lambda keys: self._off_loop(
+                self.db.load_fresh_profiles_and_follows,
+                keys,
+                max_age_seconds=max_age_seconds,
+            ))
+            if use_user_cache
+            else None
+        )
         try:
             meta, samples = await ForumCollector(self.gateway).collect_forum_composition(
                 forum_name,
@@ -321,10 +338,14 @@ class CollectionService:
                 pages=pages,
                 level_to_out=level_to_out,
                 level_to_valid=level_to_valid,
+                enrich_profile=enrich_profile,
                 max_members=max_members,
                 follow_forum_pages=follow_forum_pages,
                 existing_samples=existing,
                 on_sample=buffer.add,
+                user_cache_loader=cache_loader,
+                shared_user_cache=self._shared_user_cache if use_user_cache else None,
+                shared_inflight=self._shared_inflight,
             )
         except BaseException as exc:
             # flush() can itself fail on a locked database; letting it escape would

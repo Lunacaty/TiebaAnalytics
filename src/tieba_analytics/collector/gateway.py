@@ -91,6 +91,7 @@ class _SessionNetCore:
                 limit=0,
                 keepalive_timeout=getattr(self.timeout, "http_keepalive", 30.0),
                 ttl_dns_cache=getattr(self.timeout, "dns_ttl", 600),
+                enable_cleanup_closed=True,
             )
             self._session = aiohttp.ClientSession(
                 connector=connector,
@@ -133,20 +134,18 @@ class _SessionNetCore:
             sock_connect=min(self._total_timeout, 15.0),
             sock_read=self._total_timeout,
         )
-        # 共享 session 在高并发下会互相干扰（实测并发 4 时 8/10 成员失败，
-        # 串行则 0 失败）。aiohttp 的连接池与 aiotieba 的一次性请求语义不匹配，
-        # 这里串行化发送，代价可接受（请求本身还是并发的，只在发送段排队）。
-        async with self._lock:
-            return await session.request(
-                request.method,
-                request.url,
-                headers=headers,
-                data=data,
-                proxy=proxy,
-                proxy_auth=proxy_auth,
-                allow_redirects=True,
-                timeout=client_timeout,
-            )
+        # aiohttp.ClientSession.request() 是协程安全的；移除全局串行锁以释放
+        # 真正的多协程并发吞吐（此前串行化导致并发度被锁死为 1）。
+        return await session.request(
+            request.method,
+            request.url,
+            headers=headers,
+            data=data,
+            proxy=proxy,
+            proxy_auth=proxy_auth,
+            allow_redirects=True,
+            timeout=client_timeout,
+        )
 
     async def send(self, request: Any, headers_checker: Any = None) -> bytes:
         if headers_checker is None:
@@ -209,11 +208,20 @@ class TiebaGateway:
         self._client_factory = client_factory
         self._client: Any = None
         self._session_net_core: _SessionNetCore | None = None
+        self._panel_session: Any = None
+        self._panel_inflight: dict[str, asyncio.Future[dict[str, list[str]]]] = {}
         # max_concurrency <= 0 表示不限制并发：用一个足够大的上限代替信号量，
         # 避免为「无限」单独写一条代码路径。
         concurrency = int(self.config.max_concurrency)
         self._semaphore = asyncio.Semaphore(concurrency if concurrency > 0 else 10000)
         self._limiter = AsyncRateLimiter(self.config.rate_limit_per_sec)
+        panel_concurrency = int(getattr(self.config, "panel_max_concurrency", 6))
+        self._panel_semaphore = asyncio.Semaphore(
+            panel_concurrency if panel_concurrency > 0 else 10000
+        )
+        self._panel_limiter = AsyncRateLimiter(
+            float(getattr(self.config, "panel_rate_limit_per_sec", 6.0))
+        )
 
     async def __aenter__(self) -> "TiebaGateway":
         is_real_client = self._client_factory is None
@@ -260,21 +268,27 @@ class TiebaGateway:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         client = self._client
         session_net_core = self._session_net_core
+        panel_session = self._panel_session
         self._client = None
         self._session_net_core = None
+        self._panel_session = None
         try:
-            if session_net_core is not None:
-                await session_net_core.aclose()
+            if panel_session is not None and not panel_session.closed:
+                await panel_session.close()
         finally:
-            if client is not None:
-                try:
-                    if hasattr(client, "__aexit__"):
-                        await client.__aexit__(exc_type, exc, tb)
-                    elif hasattr(client, "close"):
-                        await client.close()
-                except BaseException:
-                    logger.warning("failed to close aiotieba client", exc_info=True)
-                    raise
+            try:
+                if session_net_core is not None:
+                    await session_net_core.aclose()
+            finally:
+                if client is not None:
+                    try:
+                        if hasattr(client, "__aexit__"):
+                            await client.__aexit__(exc_type, exc, tb)
+                        elif hasattr(client, "close"):
+                            await client.close()
+                    except BaseException:
+                        logger.warning("failed to close aiotieba client", exc_info=True)
+                        raise
 
     @property
     def client(self) -> Any:
@@ -283,50 +297,111 @@ class TiebaGateway:
         return self._client
 
 
+    def _ensure_panel_session(self) -> Any:
+        import aiohttp
+
+        if self._panel_session is None or self._panel_session.closed:
+            panel_conc = int(getattr(self.config, "panel_max_concurrency", 6))
+            conn = aiohttp.TCPConnector(
+                ssl=_build_permissive_ssl_context(),
+                family=socket.AF_UNSPEC,
+                limit=max(16, panel_conc * 2) if panel_conc > 0 else 0,
+                keepalive_timeout=30.0,
+                ttl_dns_cache=600,
+                enable_cleanup_closed=True,
+            )
+            self._panel_session = aiohttp.ClientSession(
+                connector=conn,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                trust_env=False,
+            )
+        return self._panel_session
+
     async def fetch_honor_grade(self, user_name: str) -> dict[str, list[str]]:
         """抓 /home/get/panel 的 honor.grade —— 隐藏关注用户也能看到的高等级关注吧。
 
         该接口必须用**用户名**（un=），传数字 uid 会返回 no=1130025。
+        复用了持久化 HTTP keep-alive 连接池、独立限流器与并发去重，
+        避免每用户新建 TCPConnector/TLS 握手带来的延迟与连接开销。
         返回 {等级: [吧名...]}，失败返回空 dict。
         """
-        if not user_name or not str(user_name).strip():
+        clean_name = str(user_name or "").strip()
+        if not clean_name:
             return {}
-        import ssl as _ssl
+        # 并发去重：圈子查询中多个吧同时命中同一隐藏用户时只发一次请求。
+        existing_fut = self._panel_inflight.get(clean_name)
+        if existing_fut is not None:
+            result = await asyncio.shield(existing_fut)
+            return {k: list(v) for k, v in result.items()}
 
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, list[str]]] = loop.create_future()
+        self._panel_inflight[clean_name] = fut
+        try:
+            result = await self._fetch_honor_grade_once(clean_name)
+            if not fut.done():
+                fut.set_result(result)
+            return {k: list(v) for k, v in result.items()}
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_result({})
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return {}
+        finally:
+            if self._panel_inflight.get(clean_name) is fut:
+                self._panel_inflight.pop(clean_name, None)
+
+    async def _fetch_honor_grade_once(self, clean_name: str) -> dict[str, list[str]]:
         import aiohttp
 
-        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = _ssl.CERT_NONE
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             ),
             "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
             "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"https://tieba.baidu.com/home/main?un={user_name}",
+            "Referer": f"https://tieba.baidu.com/home/main?un={clean_name}",
         }
         cookie = f"BDUSS={self.config.bduss}" if self.config.bduss else ""
         if cookie:
             headers["Cookie"] = cookie
         proxy = None if self.config.proxy_bypass else self.config.proxy
-        await self._limiter.acquire()
-        try:
-            conn = aiohttp.TCPConnector(ssl=ctx)
-            async with aiohttp.ClientSession(connector=conn, trust_env=False) as session:
-                async with session.get(
-                    "https://tieba.baidu.com/home/get/panel",
-                    params={"un": str(user_name).strip()},
-                    headers=headers,
-                    proxy=proxy,
-                    timeout=aiohttp.ClientTimeout(total=self.config.request_timeout),
-                ) as resp:
-                    if resp.status != 200:
-                        return {}
-                    payload = await resp.json(content_type=None)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("honor grade failed for %r: %s", user_name, exc)
+        session = self._ensure_panel_session()
+        timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
+
+        payload: Any = None
+        for attempt in range(2):
+            async with self._panel_semaphore:
+                await self._panel_limiter.acquire()
+                try:
+                    async with session.get(
+                        "https://tieba.baidu.com/home/get/panel",
+                        params={"un": clean_name},
+                        headers=headers,
+                        proxy=proxy,
+                        timeout=timeout,
+                    ) as resp:
+                        if resp.status == 429 or resp.status >= 500:
+                            if attempt == 0:
+                                await asyncio.sleep(random.uniform(0.8, 1.5))
+                                continue
+                            return {}
+                        if resp.status != 200:
+                            return {}
+                        payload = await resp.json(content_type=None)
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("honor grade failed for %r (attempt %d): %s", clean_name, attempt + 1, exc)
+                    if attempt == 0:
+                        await asyncio.sleep(random.uniform(0.3, 0.7))
+                        continue
+                    return {}
+        if not isinstance(payload, dict):
             return {}
         grade = ((payload.get("data") or {}).get("honor") or {}).get("grade")
         out: dict[str, list[str]] = {}

@@ -71,6 +71,7 @@ class ForumAnalyzeRequest(BaseModel):
     level_to_valid: int = Field(4, ge=1, le=18, description="关联吧准入等级")
     max_members: int = Field(7000, ge=0, le=12000, description="成员采样上限，0=不限（仍受 12000 硬上限）")
     follow_forum_pages: int = Field(5, ge=1, le=200, description="每个成员最多抓取关注吧页数；查吧成分默认只取前 5 页")
+    enrich_profile: bool = Field(False, description="是否额外拉取成员主页资料（性别/吧龄/IP）；关闭可显著提速")
     with_ai: bool = True
     refresh: bool = Field(False, description="忽略缓存重新采集（仍可断点续采）")
     restart: bool = Field(False, description="忽略断点从头采集")
@@ -751,6 +752,7 @@ def create_app(
                     level_to_valid=req.level_to_valid,
                     max_members=(req.max_members or None),
                     follow_forum_pages=req.follow_forum_pages,
+                    enrich_profile=req.enrich_profile,
                     refresh=req.refresh,
                     restart=req.restart,
                     max_age_seconds=req.max_age_hours * 3600,
@@ -843,7 +845,7 @@ def create_app(
         # M-14: gateway/runtime init failures must map to the unified 502.
         try:
             async with _shared_service() as runtime:
-                sem = asyncio.Semaphore(4)  # cap concurrent forum fan-out
+                sem = asyncio.Semaphore(8)  # concurrent forum fan-out
 
                 async def _collect(name: str):
                     async with sem:
@@ -856,6 +858,7 @@ def create_app(
                             level_to_valid=req.level_valid,
                             max_members=(req.sample_per_forum or None),
                             follow_forum_pages=req.follow_forum_pages,
+                            enrich_profile=False,
                             refresh=req.refresh,
                             restart=req.restart,
                             max_age_seconds=req.max_age_hours * 3600,

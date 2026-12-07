@@ -172,6 +172,32 @@ class CompositionTable:
         }
 
 
+
+
+def subsample_forums(
+    samples_by_forum: dict[str, Sequence[ForumMemberSample]],
+    max_per_forum: int,
+) -> dict[str, Sequence[ForumMemberSample]]:
+    """Uniformly downsample each forum member list to at most max_per_forum.
+
+    Deterministic stride-based sampling so reruns on the same data produce
+    identical results. Empty/hidden follow lists are kept with the same
+    stride, otherwise the distribution gets biased toward users with
+    richer follow lists.
+    """
+    if max_per_forum <= 0:
+        return samples_by_forum
+    out: dict[str, Sequence[ForumMemberSample]] = {}
+    for name, samples in samples_by_forum.items():
+        n = len(samples)
+        if n <= max_per_forum:
+            out[name] = samples
+            continue
+        step = math.ceil(n / max_per_forum)
+        out[name] = list(samples[::step])[:max_per_forum]
+    return out
+
+
 def build_composition_table(
     samples_by_forum: dict[str, Sequence[ForumMemberSample]],
     *,
@@ -1263,10 +1289,14 @@ def analyze_affinity(
     centrifugality_k: float = 3.0,
     exclude_stopwords: bool = True,
     extra_stopwords: Sequence[str] | None = None,
+    max_samples_per_forum: int = 0,
 ) -> AffinityReport:
     """Full affinity + distance + family-structure + internal-relations + axis + centrifugality analysis."""
     if embedding_method not in {"ca", "mds"}:
         raise ValueError(f"unsupported embedding method: {embedding_method!r}")
+    # 每吧均匀抽样到上限，成分表按比例归一化与样本绝对量无关；
+    # 1000 样本的分布估计误差约 ±3%，重心与离心度判定已足够稳定。
+    samples_by_forum = subsample_forums(samples_by_forum, max_samples_per_forum)
     requested_axes = list(axes) if axes else []
     targets = set(samples_by_forum.keys())
     raw_stopwords: set[str] = set()

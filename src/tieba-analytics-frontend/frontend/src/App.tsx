@@ -435,7 +435,7 @@ export const App: React.FC = () => {
                       discover: 0, match: '', pages: 500, sample_per_forum: 12000, level_valid: 4,
                       distance_metric: famMetric, weight: famWeight, embedding_method: famEmbed,
                       cluster_threshold: 0.25, manual_center: '', axes: famAxes.split(',').map((s) => s.trim()).filter(Boolean),
-                      dims: 0, min_share: 0.02, min_count: 0, centrifugality_k: 3.0, exclude_stopwords: famStopwords, extra_stopwords: [], refresh: false, restart: false, max_age_hours: 168,
+                      dims: 0, min_share: 0.02, min_count: 0, centrifugality_k: 3.0, exclude_stopwords: famStopwords, extra_stopwords: [], refresh: false, restart: false, max_age_hours: 168, max_samples_per_forum: 0,
                     });
                     setFamilyData(res); notify('家族亲和与降维分析完成');
                   })}><span>分析家族图谱</span></button>

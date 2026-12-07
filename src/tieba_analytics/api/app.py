@@ -126,6 +126,10 @@ class FamilyAnalyzeRequest(BaseModel):
     min_count: int = Field(0, ge=0)
     centrifugality_k: float = Field(3.0, ge=0.0, le=1000.0, description="离心度阈值 k")
     exclude_stopwords: bool = Field(True, description="是否过滤全站跨圈大吧黑名单（自动豁免成员吧与 axes）")
+    max_samples_per_forum: int = Field(
+        0, ge=0, le=12000,
+        description="每个吧参与计算的最大样本数（均匀抽样，0=不限，默认不限）",
+    )
     extra_stopwords: list[str] = Field(default_factory=list, description="额外过滤的自定义黑名单吧名")
     refresh: bool = False
     restart: bool = False
@@ -929,6 +933,7 @@ def create_app(
                 centrifugality_k=req.centrifugality_k,
                 exclude_stopwords=req.exclude_stopwords,
                 extra_stopwords=req.extra_stopwords,
+                max_samples_per_forum=req.max_samples_per_forum,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

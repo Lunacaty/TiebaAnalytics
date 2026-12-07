@@ -407,13 +407,15 @@ class ForumCollector:
             cached = _lookup_cached(prof)
             if cached is not None:
                 c_prof, c_follows, c_hidden = cached
-                return ForumMemberSample(
+                s = ForumMemberSample(
                     profile=c_prof,
                     target_forum_level=target_level,
                     followed_forums=c_follows,
                     privacy_hidden=c_hidden,
                     weight=weight,
                 )
+                s._from_cache = True   # 已在库中，跳过断点写库
+                return s
 
             ukey = prof.canonical_key
             if shared_inflight is not None:
@@ -430,13 +432,15 @@ class ForumCollector:
                     if res is None:
                         return None
                     r_prof, r_follows, r_hidden = res
-                    return ForumMemberSample(
+                    s = ForumMemberSample(
                         profile=_merge_profile_fields(prof, r_prof),
                         target_forum_level=target_level,
                         followed_forums=r_follows,
                         privacy_hidden=r_hidden,
                         weight=weight,
                     )
+                    s._from_cache = True
+                    return s
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[tuple[UserProfile, list[Any], bool] | None] = loop.create_future()
                 shared_inflight[ukey] = fut
@@ -488,7 +492,10 @@ class ForumCollector:
             if sample is None:
                 failures += 1
             else:
-                if on_sample is not None:
+                # 缓存命中（user_cache_loader 命中 / shared cache 命中）的成员
+                # 本来就已经在 users + user_follow_forums 表里了，再走 buffer
+                # 会让断点写库从 0 次变成 12000 次事务（batch=1 时实测 +40s/吧）。
+                if on_sample is not None and not getattr(sample, "_from_cache", False):
                     on_sample(sample)
                 samples.append(sample)
             # 关注吧接口整体不可用时（如 tiebac.baidu.com 不可达），继续重试

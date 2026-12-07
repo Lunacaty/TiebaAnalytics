@@ -49,6 +49,7 @@ export interface FamilyAnalyzeRequest {
   centrifugality_k: number;
   exclude_stopwords?: boolean;
   extra_stopwords?: string[];
+  max_samples_per_forum?: number;
   refresh: boolean;
   restart: boolean;
   max_age_hours: number;
